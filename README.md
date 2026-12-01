@@ -39,8 +39,8 @@ the broker; hub environment variables are not visible to the app.
 
 The hub's assistant (voice/chat, bdh-sdk 0.46+ `tools` / `run_tool`) can use the scenes,
 the Shades tab's blinds, the Lights and Garage tabs' lights, the Deck tab's heaters and the
-Fans tab's bathroom exhaust fans. Every tool is offered in every mode
-(guest, dashboard and owner), the same as those tabs and the homepage scene shortcuts. The scene
+Fans tab's bathroom exhaust fans. Every tool is offered to both roles
+(guest and admin), the same as those tabs and the homepage scene shortcuts. The scene
 tools only see the scenes the **Scenes to show** setting allows.
 
 | Tool | Read-only | Params | Does |
@@ -90,12 +90,12 @@ a named mood.
 reach the Deck Heaters; a fan by its room ("master bath fan"); a bare "bathroom fan" asks
 which one. The tool descriptions name the devices so the model maps "deck heater" to them.
 
-**Deck heaters auto-off.** When the assistant turns the deck heaters on in guest or dashboard
-mode they are switched off again after **Deck heaters auto-off** (`heater_auto_off_minutes`,
+**Deck heaters auto-off.** When the assistant turns the deck heaters on for a guest (anyone
+not signed in) they are switched off again after **Deck heaters auto-off** (`heater_auto_off_minutes`,
 admin only, default 120, 0 = never), and the reply gives the time. The deadline is kept in the
 app's state (so it survives restarts) and a background worker (`device_control/worker.py`,
 every 30 s; `BDH_DEVICE_CONTROL_WORKER=0` disables it) turns them off when due, retrying while
-Home Assistant is down. Turning them on in owner mode, turning them off, or using the Controls
+Home Assistant is down. Turning them on as an admin, turning them off, or using the Controls
 page cancels the pending auto-off.
 
 **Not offered to the assistant**: the TVs tab's TV power sockets and the Sonos tab's PDU

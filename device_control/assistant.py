@@ -1,13 +1,14 @@
 """Assistant tools: Home Assistant scenes, the blinds, the lights (Lights and Garage tabs) and the
 deck heaters and exhaust fans (Deck and Fans tabs).
 
-They mirror those Controls tabs and the homepage scene shortcuts, which every mode (guest,
-dashboard, owner) can use. The TVs and Sonos tabs (power sockets and amp outlets) are left out on
+They mirror those Controls tabs and the homepage scene shortcuts, which both roles (guest and
+admin) can use. The TVs and Sonos tabs (power sockets and amp outlets) are left out on
 purpose: see :data:`NOT_FOR_ASSISTANT`.
 """
 import logging
 
-from bdh_sdk import ALL_MODES, OWNER
+from bdh_sdk import ADMIN, ALL_MODES
+from bdh_sdk.plugins import normalize_mode
 from bdh_sdk.tools import MAX_ENUM, Tool, ToolError
 
 from . import appliances, blinds, lights
@@ -119,7 +120,7 @@ def _heaters_fans_param(required):
 
 
 def _auto_off_note(mode):
-    if mode == OWNER or not appliances.AUTO_OFF_IDS:
+    if normalize_mode(mode) == ADMIN or not appliances.AUTO_OFF_IDS:
         return ""
     minutes = appliances.auto_off_minutes()
     if not minutes:
@@ -530,12 +531,12 @@ def _set_heaters_fans(args, mode):
     for d in done:
         if d["entity_id"] not in appliances.AUTO_OFF_IDS:
             continue
-        if on and mode != OWNER:
+        if on and normalize_mode(mode) != ADMIN:
             at = appliances.schedule_off(d["entity_id"])
             if at is not None:
                 timed.append(d)
         else:
-            # Off, or the owner turning it on: no auto-off pending.
+            # Off, or an admin turning it on: no auto-off pending.
             appliances.cancel_off(d["entity_id"])
     named, plural = _light_names(done)
     text = f"{_cap(named)} {'are' if plural else 'is'} {'on' if on else 'off'}."

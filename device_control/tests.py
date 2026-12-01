@@ -701,6 +701,7 @@ class AssistantToolTests(TestCase):
         listed = hooks.run(spec, "tools", mode="guest")
         self.assertEqual([t["id"] for t in listed], ["list_scenes", "activate_scene", "list_blinds", "set_blinds", "list_lights", "set_lights",
                                        "list_heaters_fans", "set_heaters_fans"])
+        # Sent under both the role names and the ones hubs before SDK 0.57 know.
         self.assertEqual(listed[1]["modes"], ["dashboard", "guest", "owner"])
         self.assertEqual(listed[3]["modes"], ["dashboard", "guest", "owner"])
         self.assertEqual(hooks.run(spec, "run_tool", tool_id="list_scenes", args={}, mode="guest"),
@@ -1216,7 +1217,7 @@ class AssistantHeaterFanToolTests(TestCase):
                 names = tools["set_heaters_fans"].params["properties"]["devices"]["description"]
                 for name in ("Deck Heaters", "Powder Room Exhaust Fan", "Basement Master Ensuite Exhaust Fan"):
                     self.assertIn(name, names)
-                if mode == "owner":
+                if mode in ("admin", "owner"):
                     self.assertNotIn("switch themselves off", description)
                 else:
                     self.assertIn("switch themselves off after 2 hours", description)
@@ -1234,7 +1235,7 @@ class AssistantHeaterFanToolTests(TestCase):
         import datetime as dt
 
         from device_control import worker
-        for mode in ("guest", "dashboard"):
+        for mode in ("guest", "dashboard"):  # "dashboard": a hub before SDK 0.57
             with self.subTest(mode=mode):
                 from device_control import appliances
                 appliances.cancel_off(self.HEATERS)
@@ -1258,11 +1259,15 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)] * 2)
         self.assertEqual(self.pending(), {})
 
-    def test_owner_has_no_auto_off_and_clears_a_guest_one(self):
+    def test_admin_has_no_auto_off_and_clears_a_guest_one(self):
         self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
         self.assertEqual(list(self.pending()), [self.HEATERS])
-        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="owner"),
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin"),
                          {"ok": True, "result": "The Deck Heaters are on."})
+        self.assertEqual(self.pending(), {})
+        # A hub before SDK 0.57 says "owner".
+        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="owner")
         self.assertEqual(self.pending(), {})
 
     def test_turning_off_cancels_the_auto_off(self):
