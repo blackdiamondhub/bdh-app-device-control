@@ -5,8 +5,8 @@ Both are plain on/off switches. Matching is shared with the blinds and lights
 heaters" find the Deck Heaters; "powder room fan" finds that exhaust fan and
 "bathroom fan" (several floors) asks which.
 
-Devices flagged ``auto_off`` (the deck heaters) that a guest or dashboard
-session turns on go off again after the ``heater_auto_off_minutes`` setting.
+Devices flagged ``auto_off`` (the deck heaters) that a guest session
+(anyone not signed in) turns on go off again after the ``heater_auto_off_minutes`` setting.
 The deadline is kept in the app's state, so a restart doesn't lose it, and
 :mod:`device_control.worker` turns the device off when it is due.
 """
