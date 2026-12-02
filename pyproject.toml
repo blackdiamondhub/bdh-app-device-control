@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-device-control"
-version = "2.6.0b2"
+version = "2.6.0b3"
 description = "Black Diamond Hub app: lodge device controls (scenes, lights, blinds, heaters, fans) via Home Assistant"
 readme = "README.md"
 license = { text = "MIT" }
