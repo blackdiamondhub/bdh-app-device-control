@@ -8,7 +8,6 @@ purpose: see :data:`NOT_FOR_ASSISTANT`.
 import logging
 
 from bdh_sdk import ADMIN, ALL_MODES
-from bdh_sdk.plugins import normalize_mode
 from bdh_sdk.tools import MAX_ENUM, Tool, ToolError
 
 from . import appliances, blinds, lights
@@ -120,7 +119,7 @@ def _heaters_fans_param(required):
 
 
 def _auto_off_note(mode):
-    if normalize_mode(mode) == ADMIN or not appliances.AUTO_OFF_IDS:
+    if mode == ADMIN or not appliances.AUTO_OFF_IDS:
         return ""
     minutes = appliances.auto_off_minutes()
     if not minutes:
@@ -531,7 +530,7 @@ def _set_heaters_fans(args, mode):
     for d in done:
         if d["entity_id"] not in appliances.AUTO_OFF_IDS:
             continue
-        if on and normalize_mode(mode) != ADMIN:
+        if on and mode != ADMIN:
             at = appliances.schedule_off(d["entity_id"])
             if at is not None:
                 timed.append(d)
