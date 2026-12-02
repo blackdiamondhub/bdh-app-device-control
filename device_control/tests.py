@@ -701,9 +701,8 @@ class AssistantToolTests(TestCase):
         listed = hooks.run(spec, "tools", mode="guest")
         self.assertEqual([t["id"] for t in listed], ["list_scenes", "activate_scene", "list_blinds", "set_blinds", "list_lights", "set_lights",
                                        "list_heaters_fans", "set_heaters_fans"])
-        # Every role (SDK 0.57 also sends the old names; 0.58 the roles only).
         for i in (1, 3):
-            self.assertTrue({"guest"} <= set(listed[i]["modes"]) and {"admin", "owner"} & set(listed[i]["modes"]))
+            self.assertEqual(listed[i]["modes"], ["admin", "guest"])
         self.assertEqual(hooks.run(spec, "run_tool", tool_id="list_scenes", args={}, mode="guest"),
                          "Scenes: Movie, Party.")
 
