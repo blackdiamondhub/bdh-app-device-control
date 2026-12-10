@@ -9,6 +9,7 @@ import copy
 import logging
 
 from django.db import transaction
+from django.db.models import Subquery
 from django.utils import timezone
 
 from ..models import Plan, PlanCounter, PlanMedia, PlanRevision
@@ -76,18 +77,20 @@ def save_draft(doc, base_revision, user=None):
     """Replace the draft. Raises PlanInvalid (nothing changes) or Stale."""
     schema.validate(doc, media_exists)
     with transaction.atomic():
-        d = Plan.objects.select_for_update().filter(state=Plan.DRAFT).first()
+        # Don't load the stored doc (up to 1 MB of JSON, several times that
+        # as objects); SQLite compares it for the no-op check.
+        d = Plan.objects.select_for_update().filter(state=Plan.DRAFT).defer("doc").first()
         current = d.revision if d else None
         if d is None or base_revision != current:
             raise Stale(current)
-        if d.doc == doc:
+        if Plan.objects.filter(pk=d.pk, doc=doc).exists():
             # Nothing changed: keep the revision and the row as they are.
             return d
         d.doc = doc
         d.schema_version = schema.SCHEMA_VERSION
         d.revision = _next_revision()
         d.updated_by = _user(user)
-        d.save()
+        d.save(update_fields=["doc", "schema_version", "revision", "updated_by", "updated_at"])
     return d
 
 
@@ -102,10 +105,10 @@ def publish(draft_revision, user=None):
         now = timezone.now()
         Plan.objects.update_or_create(
             state=Plan.PUBLISHED,
-            defaults={"doc": copy.deepcopy(d.doc), "schema_version": d.schema_version,
+            defaults={"doc": d.doc, "schema_version": d.schema_version,
                       "revision": rev, "updated_by": _user(user)},
         )
-        PlanRevision.objects.create(revision=rev, doc=copy.deepcopy(d.doc),
+        PlanRevision.objects.create(revision=rev, doc=d.doc,
                                     schema_version=d.schema_version,
                                     published_at=now, published_by=_user(user))
         old = list(PlanRevision.objects.order_by("-revision")
@@ -113,7 +116,7 @@ def publish(draft_revision, user=None):
         if old:
             PlanRevision.objects.filter(pk__in=old).delete()
     transaction.on_commit(_collect_media_safely)
-    return published()
+    return Plan.objects.filter(state=Plan.PUBLISHED).defer("doc").first()
 
 
 def restore(revision, base_revision, user=None):
@@ -155,16 +158,20 @@ def remove(user=None):
 
 
 def has_unpublished_changes():
-    d, pub = draft(), published()
-    if d is None:
+    """Compared in the database: the docs are up to 1 MB of JSON each, and
+    this runs after every save."""
+    drafts = Plan.objects.filter(state=Plan.DRAFT)
+    if not drafts.exists():
         return False
-    if pub is None:
-        return d.doc != schema.empty_doc()
-    return d.doc != pub.doc
+    pub = Plan.objects.filter(state=Plan.PUBLISHED).values("doc")[:1]
+    if not pub.exists():
+        return not drafts.filter(doc=schema.empty_doc()).exists()
+    return not drafts.filter(doc=Subquery(pub)).exists()
 
 
 def status():
-    pub, d = published(), draft()
+    pub = Plan.objects.filter(state=Plan.PUBLISHED).defer("doc").first()
+    d = Plan.objects.filter(state=Plan.DRAFT).defer("doc").first()
     return {
         "published": bool(pub),
         "published_revision": pub.revision if pub else None,

@@ -234,11 +234,22 @@ def api_remove(request):
     return JsonResponse({"status": store.status()})
 
 
+def _read_body(request, *limits):
+    """Copy the upload to a file under /data, then close the request's own
+    copy at once: under ASGI, Django spools the body into /tmp, a tmpfs
+    that counts against the app's 96 MB, and would otherwise hold it (up to
+    20 MB) while the photos are decoded."""
+    try:
+        return plan_media.read_limited(request, request.META.get("CONTENT_LENGTH"), *limits)
+    finally:
+        request.close()
+
+
 @admin_only
 @require_POST
 def api_media_upload(request):
     try:
-        tmp = plan_media.read_limited(request, request.META.get("CONTENT_LENGTH"))
+        tmp = _read_body(request)
     except plan_media.MediaError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
     try:
@@ -322,8 +333,7 @@ def api_import(request):
     except ValueError:
         return JsonResponse({"error": "base_revision is required"}, status=400)
     try:
-        tmp = plan_media.read_limited(request, request.META.get("CONTENT_LENGTH"),
-                                      archive.MAX_ARCHIVE_BYTES, archive.TOO_BIG)
+        tmp = _read_body(request, archive.MAX_ARCHIVE_BYTES, archive.TOO_BIG)
     except plan_media.MediaError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
     try:

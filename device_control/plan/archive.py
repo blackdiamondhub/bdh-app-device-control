@@ -113,6 +113,16 @@ def _check_archive(fileobj):
     return zf, plan_info, media_infos
 
 
+def _parse_plan(raw):
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ArchiveError("plan.json isn't valid JSON")
+    if not isinstance(doc, dict) or not isinstance(doc.get("floors"), list):
+        raise ArchiveError("plan.json isn't a floor plan")
+    return doc
+
+
 def import_zip(fileobj, base_revision, user=None):
     """Replace the draft with the archive's plan. Returns the new draft.
 
@@ -120,14 +130,10 @@ def import_zip(fileobj, base_revision, user=None):
     store.Stale; in every case nothing has changed.
     """
     zf, plan_info, media_infos = _check_archive(fileobj)
-    try:
-        # Room for a hand-formatted plan.json; validate() then applies the
-        # real (compact) size limit.
-        doc = json.loads(_read_entry(zf, plan_info, MAX_PLAN_JSON_BYTES).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise ArchiveError("plan.json isn't valid JSON")
-    if not isinstance(doc, dict) or not isinstance(doc.get("floors"), list):
-        raise ArchiveError("plan.json isn't a floor plan")
+    # Room for a hand-formatted plan.json; validate() then applies the
+    # real (compact) size limit.
+    raw = _read_entry(zf, plan_info, MAX_PLAN_JSON_BYTES)
+    doc = _parse_plan(raw)
 
     # Resolve every reference before touching any photo.
     wanted = set()
@@ -141,6 +147,9 @@ def import_zip(fileobj, base_revision, user=None):
     extra = sorted(set(media_infos) - wanted)
     if extra:
         raise ArchiveError(f"media/{extra[0]} isn't used by the plan")
+    # The parsed plan is several times its JSON size; don't hold it while
+    # photos are decoded (96 MB app). It's parsed again afterwards.
+    del doc
 
     written, rows, mapping = [], [], {}
     try:
@@ -150,18 +159,21 @@ def import_zip(fileobj, base_revision, user=None):
             out, ctype, w, h = plan_media.reencode(io.BytesIO(data))
             del data
             row = plan_media.write_new(out, ctype, w, h)
+            del out
             written.append(plan_media.path_for(row))
             rows.append(row)
             mapping[old_id] = str(row.pk)
         if plan_media.total_bytes() + sum(r.size for r in rows) > plan_media.MAX_TOTAL_BYTES:
             raise plan_media.MediaError(plan_media.STORAGE_FULL)
+        doc = _parse_plan(raw)
+        del raw
         for f in doc["floors"]:
             if isinstance(f, dict) and f.get("background"):
                 f["background"]["media_id"] = mapping[f["background"]["media_id"]]
         new_ids = set(mapping.values())
         schema.validate(doc, lambda mid: mid in new_ids)
         with transaction.atomic():
-            d = Plan.objects.select_for_update().filter(state=Plan.DRAFT).first()
+            d = Plan.objects.select_for_update().filter(state=Plan.DRAFT).defer("doc").first()
             if d is None or d.revision != base_revision:
                 raise store.Stale(d.revision if d else None)
             for row in rows:
@@ -170,7 +182,7 @@ def import_zip(fileobj, base_revision, user=None):
             d.schema_version = schema.SCHEMA_VERSION
             d.revision = store._next_revision()
             d.updated_by = store._user(user)
-            d.save()
+            d.save(update_fields=["doc", "schema_version", "revision", "updated_by", "updated_at"])
     except BaseException:
         for path in written:
             plan_media.unlink(path)

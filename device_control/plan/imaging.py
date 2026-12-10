@@ -105,11 +105,63 @@ def reencode(fileobj):
         im.thumbnail((MAX_OUTPUT_SIDE, MAX_OUTPUT_SIDE), Image.Resampling.LANCZOS,
                      reducing_gap=2.0)
         data, ctype = _encode_within(im, fmt, Image)
+        size = im.size
     except MediaError:
         raise
     except Exception:  # noqa: BLE001 - truncated or corrupt data
         raise MediaError(BAD_PHOTO)
-    return data, ctype, im.size[0], im.size[1]
+    finally:
+        im.close()
+        del im
+        release_memory()
+    return data, ctype, size[0], size[1]
+
+
+def release_memory():
+    """Give freed pixel buffers back to the OS.
+
+    glibc raises its mmap threshold after the first big block is freed, so
+    later decodes come from the heap, and the heap keeps them: without this
+    a 96 MB app kept about 25 MB after one photo (measured in the runtime
+    image), which then left too little for an import. Not glibc: no-op.
+    """
+    libc = _libc()
+    if libc is not None:
+        libc.malloc_trim(0)
+
+
+M_MMAP_THRESHOLD = -3
+MMAP_THRESHOLD = 256 * 1024
+
+
+def tune_malloc():
+    """Fix glibc's mmap threshold at 256 KB for this process (the app's own
+    container). Big buffers (decoded photos, request bodies, the plan's
+    JSON) are then mapped and unmapped, so they go back to the OS when
+    freed instead of staying in the heap. Measured in the runtime image at
+    96 MB: anon after ten photos and three 1 MB saves fell from 69 MB to
+    57 MB, which is what lets the largest plan download import again."""
+    libc = _libc()
+    if libc is not None:
+        libc.mallopt(M_MMAP_THRESHOLD, MMAP_THRESHOLD)
+
+
+_LIBC = []
+
+
+def _libc():
+    if not _LIBC:
+        lib = None
+        try:
+            import ctypes
+
+            lib = ctypes.CDLL("libc.so.6")
+            lib.malloc_trim.argtypes = [ctypes.c_size_t]
+            lib.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+        except (OSError, AttributeError):
+            lib = None
+        _LIBC.append(lib)
+    return _LIBC[0]
 
 
 def _flatten(im, Image):

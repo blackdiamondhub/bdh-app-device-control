@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1198,6 +1199,43 @@ class MediaTests(PlanTestBase):
         self.assertEqual(ctype, "image/png")
         self.assertEqual(Image.open(io.BytesIO(stored)).info.get("transparency"), 0)
 
+    def test_pixel_buffers_are_handed_back_after_every_photo(self):
+        # Freed decode buffers stayed in the heap (25 MB per photo in 96 MB),
+        # so an import after uploads ran out of memory.
+        with patch.object(imaging, "release_memory") as rel:
+            imaging.reencode(io.BytesIO(make_image("JPEG", (300, 200))))
+            self.assertEqual(rel.call_count, 1)
+            truncated = make_image("PNG", (300, 200))[:400]
+            with self.assertRaises(imaging.MediaError):
+                imaging.reencode(io.BytesIO(truncated))
+            self.assertEqual(rel.call_count, 2)
+        imaging.release_memory()   # the real one runs here (glibc) without error
+
+    def test_malloc_is_tuned_only_in_the_app_container(self):
+        from django.apps import apps as django_apps
+        config = django_apps.get_app_config("device_control")
+        runtime = "/usr/local/lib/python3.13/site-packages/bdh_sdk/runtime/__main__.py"
+        with patch.object(imaging, "tune_malloc") as tune, \
+                patch("device_control.worker.should_start", return_value=False):
+            with patch("sys.argv", ["manage.py", "test"]):
+                config.ready()
+            tune.assert_not_called()   # never inside the hub
+            with patch("sys.argv", [runtime]):
+                config.ready()
+            tune.assert_called_once()
+
+    def test_unpublished_changes_compared_in_the_database(self):
+        self.publish_doc()
+        self.assertFalse(store.has_unpublished_changes())
+        d = store.draft()
+        doc = copy.deepcopy(d.doc)
+        doc["floors"][0]["name"] = "Renamed"
+        store.save_draft(doc, d.revision)
+        self.assertTrue(store.has_unpublished_changes())
+        doc["floors"][0]["name"] = d.doc["floors"][0]["name"]
+        store.save_draft(doc, store.draft().revision)
+        self.assertFalse(store.has_unpublished_changes())
+
     def test_too_large_body(self):
         r = self.upload(b"\xff" * (imaging.MAX_UPLOAD_BYTES + 1))
         self.assertEqual(r.status_code, 400)
@@ -1379,6 +1417,10 @@ class PhotoMemoryTests(TestCase):
         self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
 
 def asgi_get(client, path):
+    return asgi_request(client, "GET", path)
+
+
+def asgi_request(client, method, path, body=b"", headers=()):
     """GET ``path`` through Django's real ASGIHandler (what uvicorn calls),
     with ``client``'s session cookie. Returns (status, headers, body parts
     in the order they were sent)."""
@@ -1389,9 +1431,11 @@ def asgi_get(client, path):
     from django.db import close_old_connections
 
     cookie = "; ".join(f"{k}={m.value}" for k, m in client.cookies.items()).encode()
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
-             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
-             "root_path": "", "headers": [(b"host", b"testserver"), (b"cookie", cookie)],
+    path, _, query = path.partition("?")
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
+             "root_path": "", "headers": [(b"host", b"testserver"), (b"cookie", cookie),
+                                                     (b"content-length", str(len(body)).encode()), *headers],
              "server": ("testserver", 80), "client": ("127.0.0.1", 5000)}
     sent = []
     asked = []
@@ -1399,7 +1443,7 @@ def asgi_get(client, path):
     async def receive():
         if not asked:
             asked.append(1)
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": body, "more_body": False}
         await asyncio.Event().wait()   # no disconnect; cancelled when the response is done
 
     async def send(message):
@@ -1567,6 +1611,37 @@ class ArchiveTests(PlanTestBase):
         data = b"".join(bodies)
         self.assertEqual(int(headers[b"content-length"]), len(data))
         self.assertIn("plan.json", zipfile.ZipFile(io.BytesIO(data)).namelist())
+
+    def test_request_body_is_released_before_photos_are_decoded(self):
+        # Under ASGI the body is spooled to /tmp (tmpfs, counted in the
+        # app's 96 MB); holding it while photos decoded left 4 MB spare.
+        from django.core.handlers.asgi import ASGIRequest
+        page = self.client.get(reverse("device_control_plan_editor")).content.decode()
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1).encode()
+        data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
+        order = []
+        real_close, real_reencode = ASGIRequest.close, plan_media.reencode
+
+        def close(req):
+            order.append("decode-after-close" if req._stream.closed else "close")
+            real_close(req)
+
+        def reencode(f):
+            order.append("decode")
+            return real_reencode(f)
+
+        with patch.object(ASGIRequest, "close", close), patch.object(plan_media, "reencode", reencode):
+            url = reverse("device_control_plan_import") + f"?base_revision={store.draft().revision}"
+            status, _h, body = asgi_request(self.client, "POST", url, data,
+                                            [(b"x-csrftoken", token), (b"content-type", b"application/zip")])
+            self.assertEqual(status, 200, body)
+            self.assertEqual(order[:2], ["close", "decode"])
+            order.clear()
+            status, _h, body = asgi_request(self.client, "POST", reverse("device_control_plan_media_upload"),
+                                            make_image("JPEG", (300, 200)),
+                                            [(b"x-csrftoken", token), (b"content-type", b"image/jpeg")])
+            self.assertEqual(status, 200, body)
+            self.assertEqual(order[:2], ["close", "decode"])
 
     def test_expanded_size_limit(self):
         before = self.snapshot()
