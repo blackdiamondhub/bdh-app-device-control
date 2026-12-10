@@ -551,12 +551,14 @@
         Store.mutate(() => { f.name = (name || '').trim() || 'Main floor'; f.bdh = { kind: 'indoor', wall_screen: null, background: null }; }, 'create floor');
         started = true;
         card.remove();
+        document.body.classList.remove('xstarting');
         rail = 'rooms';
         palOpen = true;
         Store.setTool('rect');
         paintAll();
       }),
       h('div', { class: 'row note', html: ic('picture') + '<span>Have a drawing or photo of the plan? You can trace over it later. It\u2019s optional.</span>' }));
+    document.body.classList.add('xstarting');
     ov.append(card);
   }
 

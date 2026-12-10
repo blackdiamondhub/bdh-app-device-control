@@ -76,9 +76,15 @@ window.API = (function () {
       // Nothing changed: don't write (a no-op save leaves the draft as it was).
       return { savedAt: String(state.revision) };
     }
-    const r = await req(url('draftUrl'), {
-      method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }),
-    });
+    let r;
+    try {
+      r = await req(url('draftUrl'), {
+        method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }),
+      });
+    } catch (e) {
+      e.doc = doc;  // the validator's paths point into this one, not the last saved
+      throw e;
+    }
     state.doc = doc;
     state.revision = r.revision;
     state.status = r.status;

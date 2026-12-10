@@ -711,10 +711,52 @@ window.BDHAdapter = (function () {
         if (!colinear) return;
         // overlapping, not just touching end to end
         const ta = projT(fe, oe.a), tb = projT(fe, oe.b);
-        if (Math.min(Math.max(ta, tb), 1) - Math.max(Math.min(ta, tb), 0) > 1e-3) res.push({ room: o, index: oe.index });
+        if (Math.min(Math.max(ta, tb), 1) - Math.max(Math.min(ta, tb), 0) > 1e-3) res.push({ room: o, index: oe.index, t0: Math.min(ta, tb), t1: Math.max(ta, tb) });
       });
     }
     return res;
+  }
+  /* One validator error in plain words. `path` is the server's JSON path
+   * ("$.devices[3].entity_id"), `error` its message. Messages about the
+   * document's shape mean an editor bug, not something the admin did, so
+   * they get one plain line instead of schema words. */
+  const PLAIN_THING = { floors: 'Floor', vertices: 'A corner', edges: 'A wall', rooms: 'Room', devices: 'Device',
+    pins: 'A device pin', openings: 'A door or window', furniture: 'Furniture' };
+  const PLAIN_FIELD = { entity_id: 'Home Assistant entity', loop: 'outline', edge: 'wall', media_id: 'photo',
+    floor: 'floor', device: 'device', opens_into: 'opens into', name: 'name', label: 'name', icon: 'icon',
+    kind: 'type', width: 'width', offset: 'position', x: 'position', y: 'position', w: 'width', h: 'depth',
+    rotation: 'turn', counts_as: 'counts as', v1: 'corner', v2: 'corner' };
+  const SHAPE_ERR = /UUID|known field|is required|must be (an object|a string|an integer|a number|true or false|a list|plain text|one of)|must not be empty|must be at most \d+ characters/;
+  function plainError(path, error, doc) {
+    const m = /^\$?\.?([a-z_]+)(?:\[(\d+)\])?(?:\.([a-z_0-9]+))?/.exec(path || '');
+    const sec = m && m[1], idx = m && m[2] !== undefined ? Number(m[2]) : null, field = m && m[3];
+    const o = sec && idx !== null && doc && Array.isArray(doc[sec]) ? doc[sec][idx] : null;
+    let who = (o && (o.label || o.name)) || '';
+    if (!who && o && sec === 'pins' && doc && Array.isArray(doc.devices)) {
+      const d = doc.devices.find((x) => x.id === o.device);
+      if (d && d.label) who = d.label + ' pin';
+    }
+    if (!who) who = (sec && PLAIN_THING[sec]) || 'The plan';
+    if (error === 'must not be empty' && (field === 'name' || field === 'label')) return who + ' needs a name.';
+    if (error && /characters$/.test(error) && (field === 'name' || field === 'label')) return who + '\u2019s name is too long.';
+    if (!error || SHAPE_ERR.test(error)) return who + ': the editor sent something the hub didn\u2019t expect. Reload and try again.';
+    error = error.replace(/\bedge [0-9a-f]{8}-[0-9a-f-]{27}\b/g, 'a wall');
+    if (idx === null) return error.charAt(0).toUpperCase() + error.slice(1) + (/[.!?]$/.test(error) ? '' : '.');
+    const f = field && PLAIN_FIELD[field];
+    return who + (f ? ' (' + f + ')' : '') + ' ' + error + (/[.!?]$/.test(error) ? '' : '.');
+  }
+  // The room on the far side of an opening. A wall can be shared with
+  // several rooms, each over part of it: pick the one at the opening's
+  // centre, or none when the opening sits on an unshared part.
+  function facingRoom(pf, r, op) {
+    const edges = fpsEdges(fpsPoints(r));
+    const fe = (op.edge !== undefined && op.edge !== null) ? edges.find((e) => e.index === op.edge) : edges.find((e) => e.wall === op.wall);
+    if (!fe) return null;
+    const sh = sharedSides(pf, r, fe.index);
+    const c = fpsPointOn(fe, (Number(op.at) || 0) + (Number(op.w) || 2.5) / 2);
+    const t = projT(fe, c);
+    const hit = sh.find((s) => t >= s.t0 - 1e-3 && t <= s.t1 + 1e-3);
+    return hit ? hit.room : null;
   }
   function projT(fe, p) {
     const dx = fe.b[0] - fe.a[0], dy = fe.b[1] - fe.a[1], ll = dx * dx + dy * dy || 1;
@@ -726,6 +768,6 @@ window.BDHAdapter = (function () {
   }
 
   return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff,
-    sideBoundaries, sharedSides, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
+    sideBoundaries, sharedSides, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
     _test: { dropCollinear, fpsEdges, signedArea } };
 }());

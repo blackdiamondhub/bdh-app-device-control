@@ -1478,6 +1478,15 @@ class MediaTests(PlanTestBase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("Use a JPEG or PNG under 8 MB", r.json()["error"])
 
+    def test_too_many_pixels_says_what_to_do(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("L", (2100, 2100)).save(buf, "PNG")
+        r = self.upload(buf.getvalue(), "image/png")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Save it as a JPEG", r.json()["error"])
+        self.assertNotIn("8 MB", r.json()["error"])
+
     def test_declared_length_checked_before_reading(self):
         class Boom(io.BytesIO):
             def read(self, *a):

@@ -154,6 +154,32 @@ function adapterTests(A, doc) {
     check('sides: no boundary overrides for plain walls', p.floors[0].boundaries.length === 0, canon(p.floors[0].boundaries));
     const shared = A.sharedSides(p.floors[0], office, 3);
     check('sides: Office west is shared with Living', shared.length === 1 && shared[0].room === living, canon(shared.map((s) => s.index)));
+    // Partly shared wall: the span says which part, so an opening on the
+    // unshared part is not named as facing the other room.
+    const ls = A.sharedSides(p.floors[0], living, 1);
+    check('sides: shared span covers only the shared part', ls.length === 1 && ls[0].t1 - ls[0].t0 > 0.45 && ls[0].t1 - ls[0].t0 < 0.55,
+      canon(ls.map((s) => [s.t0, s.t1])));
+    check('facingRoom: opening on the shared part faces Office', A.facingRoom(p.floors[0], living, { edge: 1, at: 1, w: 2 }) === office);
+    check('facingRoom: opening on the unshared part faces nobody', A.facingRoom(p.floors[0], living, { edge: 1, at: 7, w: 2 }) === null);
+    // Validator errors read as plain words: the thing's own name, a field
+    // word, never a JSON path or schema term.
+    {
+    const pd = { devices: [{ id: 'd1', label: 'Kitchen lights' }], pins: [{ device: 'd1' }], rooms: [{ name: 'Office' }] };
+    const cases = [
+      ['$.devices[0].entity_id', 'a shade can\'t be linked to light.*', 'Kitchen lights (Home Assistant entity) a shade can\'t be linked to light.*.'],
+      ['$.pins[0].device', 'is not a device in this plan', 'Kitchen lights pin (device) is not a device in this plan.'],
+      ['$.rooms[0].name', 'must not be empty', 'Office needs a name.'],
+      ['$.rooms[0].loop', 'crosses itself or has no area', 'Office (outline) crosses itself or has no area.'],
+      ['$.devices[0].id', 'must be a lower-case UUID', 'Kitchen lights: the editor sent something the hub didn\u2019t expect. Reload and try again.'],
+      ['$.furniture[4].kind', 'must be one of sofa, bed', 'Furniture: the editor sent something the hub didn\u2019t expect. Reload and try again.'],
+      ['$.rooms', 'edge 0b3c1f6e-1d2a-4c3b-9a8e-7f6d5c4b3a21 belongs to 3 rooms; at most 2 can share a wall', 'A wall belongs to 3 rooms; at most 2 can share a wall.'],
+    ];
+    for (const [path, err, want] of cases) {
+      const got = A.plainError(path, err, pd);
+      check('plainError ' + path, got === want, got);
+      check('plainError no path in ' + path, !/\$|\[\d+\]|_id\b|UUID/.test(got.replace(/light\.\*/, '')), got);
+    }
+    }
     office.bdh.sides[3] = 'open';
     const d = save(p, clone(doc));
     const bc = d.edges.find((e) => e.id === edgeByVerts(doc, V['120,0'], V['120,60']).id);

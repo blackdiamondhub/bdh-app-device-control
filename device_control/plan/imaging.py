@@ -63,10 +63,10 @@ def check_header(fileobj):
         raise MediaError(BAD_PHOTO)
     if im.format == "JPEG":
         if w > MAX_JPEG_SIDE or h > MAX_JPEG_SIDE or w * h > MAX_JPEG_PIXELS:
-            raise MediaError("That photo is too large. " + BAD_PHOTO)
+            raise MediaError("That photo has too many pixels. Use one under 8000 px on each side.")
     elif im.format == "PNG":
         if w * h > MAX_PNG_PIXELS:
-            raise MediaError("That PNG is too large. " + BAD_PHOTO)
+            raise MediaError("That PNG has too many pixels to read here. Save it as a JPEG, or make it smaller, and try again.")
     else:
         raise MediaError(BAD_PHOTO)
     return im

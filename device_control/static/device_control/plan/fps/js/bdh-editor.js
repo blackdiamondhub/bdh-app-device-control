@@ -346,26 +346,16 @@
       btn('pbtn pri', 'reload', 'Reload', () => { S().dirty = false; window.location.reload(); })));
   }
 
-  /* Validator answers in plain words. The server's messages are already
-   * plain; the path says which thing, so name it. */
-  function plainErrors(errors) {
-    const doc = API.state.doc || {};
-    return (errors || []).slice(0, 3).map((x) => {
-      const m = /^(devices|rooms|floors|openings|furniture|pins)\[(\d+)\]/.exec(x.path || '');
-      let what = '';
-      if (m) {
-        const list = doc[m[1]] || [];
-        const o = list[Number(m[2])];
-        if (o) what = (o.label || o.name || '') + (o.label || o.name ? ': ' : '');
-      }
-      return what + (x.error || 'not accepted');
-    });
+  /* Validator answers in plain words: the server names the field by a JSON
+   * path; say which room, device or door it is and what's wrong. */
+  function plainErrors(errors, doc) {
+    return (errors || []).slice(0, 3).map((x) => BDHAdapter.plainError(x.path, x.error, doc || API.state.doc || {}));
   }
 
   function saveFailed(e) {
     if (e.status === 409) { staleBanner(); paintStatus(); return; }
     if (e.status === 400 && e.body && e.body.errors) {
-      toast('Not saved. ' + plainErrors(e.body.errors).join(' \u00b7 '), true);
+      toast('Not saved. ' + plainErrors(e.body.errors, e.doc).join(' \u00b7 '), true);
       return;
     }
     if (e.status === 422) { toast(e.message, true); return; }
@@ -677,11 +667,7 @@
   function openingRoom(floor, op) { return (floor.rooms || []).find((r) => r.id === op.room) || null; }
   function otherSide(floor, op) {
     const r = openingRoom(floor, op);
-    if (!r) return null;
-    const edges = BDHAdapter.fpsEdges(BDHAdapter.fpsPoints(r));
-    const i = Number.isInteger(op.edge) ? op.edge : edges.findIndex((e) => e.wall === op.wall);
-    const sh = i >= 0 ? BDHAdapter.sharedSides(floor, r, i) : [];
-    return sh.length ? sh[0].room : null;
+    return r ? BDHAdapter.facingRoom(floor, r, op) : null;
   }
 
   function openingPanel(box, floor, op) {
@@ -735,8 +721,8 @@
       st === 'missing' ? h('span', { class: 'tag amb' }, 'Lost') : h('span', { class: 'tag ok', html: ic('link') + 'Linked' })));
     if (st === 'missing') bd.append(h('div', { class: 'badbox' }, 'Home Assistant no longer has ', h('b', null, sh.entity_id), '. Choose its new entity, or remove the shade.'));
     bd.append(h('div', { class: 'row' },
-      btn('pbtn', 'link', 'Change', () => entityPicker('Shade for this window', ['cover'], (e) => bindShade(op, e)), { style: 'flex:1' }),
-      btn('pbtn', 'unlink', 'Remove shade', () => Store.mutate(() => { op.bdh.shade = null; }, 'remove shade'), { style: 'flex:1' })));
+      btn('pbtn', 'link', 'Change', () => entityPicker('Shade for this ' + (opKind(op) === 'window' ? 'window' : 'door'), ['cover'], (e) => bindShade(op, e)), { style: 'flex:1;min-width:0' }),
+      btn('pbtn', 'unlink', 'Remove', () => Store.mutate(() => { op.bdh.shade = null; }, 'remove shade'), { style: 'flex:1;min-width:0', 'aria-label': 'Remove shade' })));
     bd.append(trow('Also list in More controls', 'For guests, beside the plan', !!sh.in_more_controls,
       (on) => Store.mutate(() => { sh.in_more_controls = on; }, 'more controls')));
   }
