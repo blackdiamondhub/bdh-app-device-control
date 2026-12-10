@@ -405,6 +405,7 @@
   const names = (list, key) => list.slice(0, 6).map((x) => x[key || 'label'] || x.name || x.entity_id).join(', ') + (list.length > 6 ? ` and ${list.length - 6} more` : '');
 
   async function publish() {
+    if (window.BDHShell && BDHShell.stopDrags) BDHShell.stopDrags();
     if (S().dirty || saveState !== 'clean') { toast('Wait for the draft to save, then publish.', true); return; }
     // The sheet describes API.state.doc, the draft this window last saved, so
     // the check and Publish both name that revision. If another window has

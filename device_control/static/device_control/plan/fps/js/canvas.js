@@ -1376,6 +1376,7 @@ window.Canvas = (function () {
      * pointer capture was refused. Left uncleared, the next press counts as a
      * second finger and the canvas answers a tap with a pinch. */
     if (ev.isPrimary && pointers.size) { pointers.clear(); settle(); }
+    if (!drag) dragFloor = Store.floor();
     pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, type: ev.pointerType });
     setPointerKind(ev.pointerType);
 
@@ -2054,6 +2055,31 @@ window.Canvas = (function () {
     }
     released();
   }
+  /* BDH: the floor a drag began on. Switching floors (a second finger on a
+   * floor tab), a project that arrives from elsewhere or an undo all swap
+   * what the drag is editing or how the pointer maps to feet, and the next
+   * pointer move would land on the wrong floor in the wrong place. The drag
+   * is settled first, on its own floor, where it was last drawn; one whose
+   * floor is gone with the old project is dropped. Events after that find
+   * no drag and do nothing. */
+  let dragFloor = null;
+  function onStoreChange(reason) {
+    if (!drag || !['floor', 'remote', 'project'].includes(reason)) return;
+    const alive = !!dragFloor && !!S.project && (S.project.floors || []).includes(dragFloor);
+    if (!alive) {
+      const d = drag; drag = null;
+      if (d.mode === 'marquee' || d.mode === 'rect') ghost(null);
+      svg.classList.remove('panning');
+      alignGuides = null; lockGuide = null; dimLabel = null;
+      released();
+      return;
+    }
+    if (reason === 'project') return;
+    const now = S.activeFloorId;
+    S.activeFloorId = dragFloor.id;
+    try { settle(); } finally { S.activeFloorId = now; }
+    if (now !== dragFloor.id) Store.emit('floor');
+  }
 
   function endDrag(ev) {
     cancelHold();
@@ -2431,9 +2457,18 @@ window.Canvas = (function () {
         const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
         c = [e.a[0] + (e.b[0] - e.a[0]) * mid / len, e.a[1] + (e.b[1] - e.a[1]) * mid / len];
       } else c = e.horizontal ? [mid, e.fixed] : [e.fixed, mid];
-      out.push({ op, at: op.at, w, c });
+      out.push({ op, at: op.at, w, c, d: alongDir(e) });
     }
     return out;
+  }
+  /* The direction a wall's `at` grows in: a straight wall's runs along its
+   * axis, a diagonal one's from its first end. */
+  function alongDir(e) {
+    if (e.diagonal) {
+      const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
+      return [dx / len, dy / len];
+    }
+    return e.horizontal ? [1, 0] : [0, 1];
   }
   /* The openings on one wall are placed together, as a block: each keeps
    * its place in the house, and if the block no longer fits between the
@@ -2447,17 +2482,33 @@ window.Canvas = (function () {
     for (const o of list) {
       const e = edgeFor(edges, o.op);
       if (!e) return null;
-      let lo, hi, t;
+      if (!walls.has(e.index)) walls.set(e.index, { e, list: [] });
+      walls.get(e.index).list.push(o);
+    }
+    /* One reference point per wall is projected onto the wall as it is now;
+     * every other opening keeps its distance from it, measured along the
+     * wall as it was. Projected one by one onto a wall that had turned, the
+     * gaps shrank with the angle's cosine and the openings ran into each
+     * other. The wall's direction can only flip if it turns past a right
+     * angle, and then the block keeps its order in the house. */
+    for (const w of walls.values()) {
+      const e = w.e, dn = alongDir(e);
+      let lo, hi, tOf;
       if (e.diagonal) {
-        const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
-        lo = 0; hi = len;
-        t = ((o.c[0] - e.a[0]) * dx + (o.c[1] - e.a[1]) * dy) / len - o.w / 2;
+        lo = 0; hi = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
+        tOf = (c) => (c[0] - e.a[0]) * dn[0] + (c[1] - e.a[1]) * dn[1];
       } else {
         lo = e.lo; hi = e.hi;
-        t = (e.horizontal ? o.c[0] : o.c[1]) - o.w / 2;
+        tOf = (c) => (e.horizontal ? c[0] : c[1]);
       }
-      if (!walls.has(e.index)) walls.set(e.index, { lo, hi, ops: [] });
-      walls.get(e.index).ops.push({ o, t });
+      const ref = w.list[0];
+      const sign = (ref.d[0] * dn[0] + ref.d[1] * dn[1]) < 0 ? -1 : 1;
+      const tRef = tOf(ref.c);
+      w.lo = lo; w.hi = hi;
+      w.ops = w.list.map((o) => {
+        const s = (o.c[0] - ref.c[0]) * ref.d[0] + (o.c[1] - ref.c[1]) * ref.d[1];
+        return { o, t: tRef + sign * s - o.w / 2 };
+      });
     }
     const next = new Map();
     for (const w of walls.values()) {
@@ -2791,6 +2842,7 @@ window.Canvas = (function () {
       if (drag && pointers.size === 1 && pointers.has(ev.pointerId)) { pointers.delete(ev.pointerId); settle(); }
     });
     window.addEventListener('blur', cancelHold);
+    Store.on(onStoreChange);
     svg.addEventListener('keydown', ev => { if (ev.target.dataset.annotation && ['Enter',' '].includes(ev.key)) { ev.preventDefault(); ev.stopPropagation(); NotesUI.edit(ev.target.dataset.annotation); } });
 
     /* Hold Space to pan — promised by the Pan tool's own tooltip since the
@@ -2888,6 +2940,6 @@ window.Canvas = (function () {
     },
     placeType: (typeKey, ft) => { flushPaint(); return placeType(typeKey, ft); },
     /* BDH: autosave holds while a drag is in progress (main.js). */
-    busy: () => busy(), holdSave, onRelease: (f) => { releaseHooks.push(f); },
+    busy: () => busy(), holdSave, settle: () => settle(), onRelease: (f) => { releaseHooks.push(f); },
   };
 }());

@@ -66,6 +66,7 @@
   }
 
   function setPreview(on) {
+    if (on) stopDrags();
     if (on && (S().dirty || E().saveStateNow !== 'clean')) { UI().toast('Wait for the draft to save, then preview it.', true); return; }
     preview = on;
     $('bdhModeEdit').setAttribute('aria-pressed', String(!on));
@@ -570,6 +571,7 @@
   /* ---------- trace photo ---------- */
 
   function openTrace() {
+    stopDrags();
     stopPlacing(true);
     Store.select(null);
     if (S().tool !== 'select') Store.setTool('select');
@@ -579,6 +581,7 @@
     Canvas.paint();
   }
   function closeTrace(quiet) {
+    stopDrags();
     trace = false;
     clearHandles();
     if (!quiet) { paintAll(); Canvas.paint(); }
@@ -749,10 +752,18 @@
    * and every way it can end (up, cancel, a mouse back with no button down,
    * the window losing focus) goes through one finish: commit what moved,
    * then let autosave go. */
+  let handleDrag = null;       // the handle drag in progress, see dragEl
+  /* Preview, Publish and the trace photo change what a drag is editing or
+   * hide it: any drag still going is finished first, as a pointerup would. */
+  function stopDrags() {
+    if (handleDrag) handleDrag.stop();
+    if (window.Canvas && Canvas.settle && Canvas.busy()) Canvas.settle();
+  }
   function dragEl(el, apply, what, snapshot) {
     el.addEventListener('pointerdown', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      if (handleDrag) handleDrag.stop();
       const fl = floor();
       const before = snapshot ? snapshot() : JSON.parse(JSON.stringify(fl.bdh.background));
       const key = snapshot ? 'wall_screen' : 'background';
@@ -765,17 +776,23 @@
       const finish = () => {
         if (done) return;
         done = true;
+        if (handleDrag === me) handleDrag = null;
         window.removeEventListener('pointermove', mv, opts);
         window.removeEventListener('pointerup', up, opts);
         window.removeEventListener('pointercancel', up, opts);
         window.removeEventListener('blur', finish);
         try {
-          if (!moved) { placeHandles(); return; }
+          /* A floor that left the project with it (an undo, a project from
+           * elsewhere) has nothing to commit to: the drag is dropped. */
+          const alive = (S().project.floors || []).includes(fl);
+          if (!moved || !alive) { placeHandles(); return; }
           const after = JSON.parse(JSON.stringify(fl.bdh[key]));
           fl.bdh[key] = before;
           Store.mutate(() => { fl.bdh[key] = after; }, what);
         } finally { Canvas.holdSave(false); }
       };
+      const me = { stop: finish };
+      handleDrag = me;
       const mv = (e2) => {
         if (e2.pointerId !== pid) return;
         if (e2.pointerType === 'mouse' && e2.buttons === 0) { finish(); return; }
@@ -1027,6 +1044,10 @@
     else palOpen = !tablet();
 
     Store.on((reason) => {
+      /* A handle drag is finished, on its own floor where it was last drawn,
+       * before anything that swaps the floor or the project is acted on;
+       * see dragEl. */
+      if (handleDrag && (reason === 'floor' || reason === 'remote' || reason === 'project')) handleDrag.stop();
       if (reason === 'tool' && pend && !pend.shade && S().tool !== 'place') { pend = null; }
       if (reason === 'selection') onSelection();
       if (reason === 'project' || reason === 'floor' || reason === 'selection' || reason === 'tool' || reason === 'remote') paintAll();
@@ -1050,6 +1071,7 @@
 
   window.BDHShell = {
     ready,
+    stopDrags,
     refreshChrome: () => { if (S().project) paintUndo(); },
     mode: () => (trace ? 'trace' : 'edit'),
     tracePanel,

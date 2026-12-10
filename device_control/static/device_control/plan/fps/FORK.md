@@ -43,14 +43,15 @@ and that this list and the manifest agree.
   left them behind. A corner drag stays on its own side of the opposite corner,
   keeps the doors and windows on each wall where they are in the house,
   slides them onto the wall together (same order, same gaps) when they no
-  longer fit, and stops before a wall gets shorter than they need. Align
+  longer fit (on a wall that turns, the gaps are kept along the wall), and stops before a wall gets shorter than they need. Align
   settles which room carries each pin and piece of furniture before
   anything moves, so each moves once. Pointer positions are
   read against the painted frame only (upstream mixed in the next frame's
   projection while a paint was pending). `busy()` and `holdSave` hold
   autosave while a drag is in progress; a drag that loses its pointer (lost
   capture, a pointerup elsewhere, a mouse back with no button) is committed
-  as one undo step before autosave is let go. When the board grows
+  as one undo step before autosave is let go; so is one whose floor is
+  switched or whose project is replaced mid-drag, on its own floor. When the board grows
   left or up to take in something moved past the origin, the scroll moves
   with it so the drawing stays put under the pointer. Fit frames
   the floor's content, or a 40 by 30 ft patch at the origin on an empty
@@ -79,12 +80,13 @@ and that this list and the manifest agree.
   the doors and windows a BDH plan can hold (`filterLibrary`,
   `filterBoundaries`). A door or window it can't place on a wall is
   refused with a message, never dropped.
-- `js/bdh-editor.js`: dark theme, top bar, Publish check, device fields,
-  icon picker.
+- `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
+  progress is finished first), device fields, icon picker.
 - `js/bdh-shell.js`: the editor frame (floor tabs, left rail, Floors window,
   trace photo, wall-screen marker, Snap menu, status bar, item toolbar). Its
   handle drags listen on the window, so a handle rebuilt mid-drag doesn't
-  strand them, and hold autosave until they commit.
+  strand them, and hold autosave until they commit. A floor switch, a new
+  project, Preview, Publish or the trace photo commits them first.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer.

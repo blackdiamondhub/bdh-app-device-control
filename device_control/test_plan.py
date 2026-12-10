@@ -3345,9 +3345,10 @@ class EditorBrowserTests(StaticLiveServerTestCase):
 
     @staticmethod
     def rooms_doc(rooms, pins=(), furniture=(), openings=(), wall_screen=None):
-        """A one-floor plan from feet. rooms: (name, x, y, w, h); pins:
+        """A one-floor plan from feet. rooms: (name, x, y, w, h), or (name,
+        [corners]) for a polygon; pins:
         (entity, x, y); furniture: (x, y, w, h); openings: (room index,
-        'top' | 'bottom', where the opening starts along the wall, width, kind, shade
+        'top' | 'bottom' | edge index, where the opening starts along the wall, width, kind, shade
         entity or None)."""
         fl, ft = U(), 12
         doc = {"schema_version": 1,
@@ -3355,13 +3356,19 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                            "wall_screen": ({"x": wall_screen[0] * ft, "y": wall_screen[1] * ft} if wall_screen else None)}],
                "vertices": [], "edges": [], "rooms": [], "openings": [], "furniture": [], "devices": [], "pins": []}
         tops = []
-        for name, x, y, w, h in rooms:
-            v = [U() for _ in range(4)]
-            for vid, (px, py) in zip(v, ((x, y), (x + w, y), (x + w, y + h), (x, y + h))):
+        for room in rooms:
+            if len(room) == 2:
+                name, corners = room
+            else:
+                name, x, y, w, h = room
+                corners = ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
+            n = len(corners)
+            v = [U() for _ in range(n)]
+            for vid, (px, py) in zip(v, corners):
                 doc["vertices"].append({"id": vid, "floor": fl, "x": round(px * ft), "y": round(py * ft)})
-            e = [U() for _ in range(4)]
-            for k in range(4):
-                doc["edges"].append({"id": e[k], "floor": fl, "v1": v[k], "v2": v[(k + 1) % 4], "kind": "wall"})
+            e = [U() for _ in range(n)]
+            for k in range(n):
+                doc["edges"].append({"id": e[k], "floor": fl, "v1": v[k], "v2": v[(k + 1) % n], "kind": "wall"})
             rid = U()
             doc["rooms"].append({"id": rid, "floor": fl, "name": name, "outdoor": False,
                                  "loop": [{"edge": x_, "reversed": False} for x_ in e]})
@@ -3383,7 +3390,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 d = dev(shade, "shade")
                 doc["devices"].append(d)
                 device = d["id"]
-            doc["openings"].append({"id": U(), "edge": e[0 if wall == "top" else 2], "offset": round((off + w / 2) * ft), "width": round(w * ft),
+            doc["openings"].append({"id": U(), "edge": e[wall if isinstance(wall, int) else (0 if wall == "top" else 2)], "offset": round((off + w / 2) * ft), "width": round(w * ft),
                                     "kind": kind, "hinge": "start", "swing": "left",
                                     "opens_into": rid if kind == "door" else None, "device": device})
         return doc
@@ -3692,6 +3699,162 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self.assertLess(v["wrap"][2] - v["wrap"][0], 60, "expected the very narrow strip: %r" % v)
             self._assert_in_view(v, label="768, both panels, " + how)
         self._shot("b2-g-768-fit-100ft-both-panels.png")
+
+    # ---- Review round on f8ddde5 ----
+
+    def test_a_polygon_wall_that_turns_keeps_its_openings_apart(self):
+        """Reviewer: reshaping a polygon projected each opening on its own
+        onto the turned wall, which shrank the gaps (5 ft apart became 0.82
+        ft) and the openings could overlap. One reference point is
+        projected; the others keep their distance from it along the wall."""
+        corners = [(0, 0), (20, 0), (20, 15), (5, 15), (0, 10)]
+        doc = self.rooms_doc([("Studio", corners)],
+                             openings=[(0, 0, 2, 3, "window", "cover.drag_shade"),
+                                       (0, 0, 7, 3, "window", None)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        w0 = self.browser.execute_script(self.OPS_JS, "Studio")
+        self.assertEqual(w0["saved"], {"openings": 2, "shaded": ["cover.drag_shade"]}, w0)
+        gap0 = abs(w0["ops"][1]["at"] - w0["ops"][0]["at"])
+        self.assertAlmostEqual(gap0, 5, 3, w0)
+        ix = [i for i, p in enumerate(w0["pts"]) if abs(p[0] - 20) < 1e-6 and abs(p[1]) < 1e-6]
+        self.assertEqual(len(ix), 1, w0)
+        for down in (10, 20):
+            with self.subTest(turn="(20, 0) down %d ft" % down):
+                h = self._corner_handle("Studio", ix[0])
+                self._drag(h["at"], [(0, down * h["px"])])
+                w1 = self.browser.execute_script(self.OPS_JS, "Studio")
+                self.assertTrue(any(abs(p[0] - 20) < 0.3 and abs(p[1] - down) < 0.3 for p in w1["pts"]),
+                                "the corner didn't move: %r" % w1)
+                self._ops_ok(w1, w0, "turned %d ft" % down)
+                ops = sorted(w1["ops"], key=lambda o: o["at"])
+                self.assertAlmostEqual(ops[1]["at"] - ops[0]["at"], gap0, 3,
+                                       "the gap along the turned wall changed: %r" % w1)
+                self.assertEqual(w1["undo"], w0["undo"] + 1, w1)
+                self.browser.execute_script("Store.undo()")
+                wu = self.browser.execute_script(self.OPS_JS, "Studio")
+                self.assertEqual((wu["pts"], wu["ops"]), (w0["pts"], w0["ops"]), "undo didn't put it back")
+
+    def two_floor_doc(self):
+        a = self.rooms_doc([("Great room", 0, 0, 20, 15)], wall_screen=(5, 5))
+        b = self.rooms_doc([("Loft", 40, 0, 30, 20)], wall_screen=(60, 10))
+        b["floors"][0].update({"name": "Upper floor", "order": 2})
+        for k in ("floors", "vertices", "edges", "rooms"):
+            a[k] = a[k] + b[k]
+        return a
+
+    FLOORS_JS = """
+        const P = Store.S.project, last = (window.__saves || []).slice(-1)[0];
+        const per = (proj) => Object.fromEntries(proj.floors.map((f) => [f.name, {
+            ws: f.bdh && f.bdh.wall_screen ? f.bdh.wall_screen.slice() : null,
+            room: f.rooms.length ? PlanScene.roomPoints(f.rooms[0])[0] : null}]));
+        return {floors: per(P), active: Store.floor().name, busy: Canvas.busy(), undo: Store.S.undoStack.length,
+                label: (Store.S.undoStack.slice(-1)[0] || {}).label || null,
+                saves: (window.__saves || []).length, saved: last ? per(last) : null};
+    """
+    TAB_JS = """
+        const b = [...document.querySelectorAll('#xfloors button')].find((x) => x.textContent.trim() === arguments[0]);
+        if (!b) return null;
+        if (arguments[1]) { b.click(); return true; }
+        const r = b.getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    """
+
+    def _touch(self, kind, points):
+        self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {
+            "type": kind, "touchPoints": [{"x": x, "y": y, "id": i} for i, (x, y) in points]})
+
+    def _floors_saved(self, s0):
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 10).until(
+            lambda br: (lambda s: s["saves"] > s0["saves"] and not s["busy"])(br.execute_script(self.FLOORS_JS)))
+        return self.browser.execute_script(self.FLOORS_JS)
+
+    def test_a_drag_spanning_a_floor_switch_stays_on_its_floor(self):
+        """Reviewer: a wall-screen drag that went on through a floor switch
+        kept writing to the old floor through the new floor's projection;
+        the last position seen on floor A, [7, 5], was committed as [38, 5].
+        A drag is committed where it was last drawn, on its own floor,
+        before the floor changes; nothing after that moves anything. The
+        same holds for a room drag on the canvas."""
+        d = store.ensure_draft()
+        store.save_draft(self.two_floor_doc(), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        with self.subTest(case="touch drag on the wall-screen marker, second finger on a floor tab"):
+            self.browser.execute_script("Store.select(null)")
+            time.sleep(0.3)
+            self.browser.execute_script(self.SAVES_JS)
+            s0 = self.browser.execute_script(self.FLOORS_JS)
+            self.assertEqual(s0["active"], "Main floor", s0)
+            g = self.browser.execute_script(self.GRAB_JS, "wall screen")
+            x, y = g["at"]["x"], g["at"]["y"]
+            self._touch("touchStart", [(1, (x, y))])
+            for k in range(1, 7):
+                self._touch("touchMove", [(1, (x + 8 * k, y))])
+            time.sleep(0.2)
+            seen = self.browser.execute_script(self.FLOORS_JS)["floors"]["Main floor"]["ws"]
+            self.assertNotEqual(seen, s0["floors"]["Main floor"]["ws"], "the marker didn't follow the finger")
+            fx = x + 48
+            tab = self.browser.execute_script(self.TAB_JS, "Upper floor", False)
+            self.assertTrue(tab, "no floor tab")
+            self._touch("touchStart", [(1, (fx, y)), (2, (tab["x"], tab["y"]))])
+            self._touch("touchMove", [(1, (fx, y))])
+            time.sleep(0.3)
+            if self.browser.execute_script(self.FLOORS_JS)["active"] != "Upper floor":
+                # Chrome doesn't make a click of a second finger's tap; the
+                # tab's own click is what that tap would have done.
+                self.browser.execute_script(self.TAB_JS, "Upper floor", True)
+            time.sleep(0.3)
+            self.assertEqual(self.browser.execute_script(self.FLOORS_JS)["active"], "Upper floor")
+            for k in range(1, 6):
+                self._touch("touchMove", [(1, (fx + 10 * k, y + 6 * k))])
+            self._touch("touchEnd", [])
+            s1 = self._floors_saved(s0)
+            self.assertEqual(s1["floors"]["Main floor"]["ws"], seen, "committed somewhere other than where it was last drawn: %r" % s1)
+            self.assertEqual(s1["floors"]["Upper floor"], s0["floors"]["Upper floor"], "the other floor changed: %r" % s1)
+            self.assertEqual(s1["undo"], s0["undo"] + 1, "%r -> %r" % (s0, s1))
+            self.assertEqual(s1["label"], "move wall screen", s1)
+            self.assertEqual(s1["saved"]["Main floor"]["ws"], seen, s1)
+            self.browser.execute_script("Store.undo()")
+            self.assertEqual(self.browser.execute_script(self.FLOORS_JS)["floors"], s0["floors"], "undo didn't put it back")
+            self.browser.execute_script(self.TAB_JS, "Main floor", True)
+            time.sleep(0.4)
+            self._settled()
+        with self.subTest(case="mouse drag of a room, floor switched mid-drag"):
+            if self.browser.execute_script(self.FLOORS_JS)["active"] != "Main floor":
+                self.browser.execute_script(self.TAB_JS, "Main floor", True)
+                time.sleep(0.4)
+            self.browser.execute_script("Store.select(null)")
+            time.sleep(0.3)
+            self.browser.execute_script(self.SAVES_JS)
+            s0 = self.browser.execute_script(self.FLOORS_JS)
+            self.assertEqual(s0["active"], "Main floor", s0)
+            g = self.browser.execute_script(self.GRAB_JS, "room")
+            x, y = g["at"]["x"], g["at"]["y"]
+            self._mouse("mouseMoved", x, y, 0)
+            self._mouse("mousePressed", x, y)
+            for k in range(1, 9):
+                self._mouse("mouseMoved", x + 12 * k, y)
+            time.sleep(0.2)
+            seen = self.browser.execute_script(self.FLOORS_JS)["floors"]["Main floor"]["room"]
+            self.assertNotEqual(seen, s0["floors"]["Main floor"]["room"], "the room didn't follow")
+            self.browser.execute_script(self.TAB_JS, "Upper floor", True)
+            time.sleep(0.3)
+            for k in range(1, 6):
+                self._mouse("mouseMoved", x + 96 + 10 * k, y + 8 * k)
+            self._mouse("mouseReleased", x + 146, y + 40, 0)
+            s1 = self._floors_saved(s0)
+            self.assertEqual(s1["active"], "Upper floor", s1)
+            self.assertEqual(s1["floors"]["Main floor"]["room"], seen, "committed somewhere other than where it was last drawn: %r" % s1)
+            self.assertEqual(s1["floors"]["Upper floor"], s0["floors"]["Upper floor"], "the other floor changed: %r" % s1)
+            self.assertEqual(s1["undo"], s0["undo"] + 1, "%r -> %r" % (s0, s1))
+            self.assertEqual(s1["label"], "move room", s1)
+            self.assertEqual(s1["saved"]["Main floor"]["room"], seen, s1)
+            self.browser.execute_script("Store.undo()")
+            self.assertEqual(self.browser.execute_script(self.FLOORS_JS)["floors"], s0["floors"], "undo didn't put it back")
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):
     """The guest plan on a 390 px phone, in a real browser."""
