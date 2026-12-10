@@ -742,7 +742,13 @@
     b.w = w; b.h = hh; b.x = cx - w / 2; b.y = cy - hh / 2;
   }
   /* Drag a handle: the plan follows live, and one undo step is recorded at
-   * the end (the original is put back first, then changed through Store). */
+   * the end (the original is put back first, then changed through Store).
+   * The handles are rebuilt whenever the plan repaints or scrolls, so the
+   * element pressed may be gone before the pointer lifts, and its capture
+   * with it. The drag therefore listens on the window, for its own pointer,
+   * and every way it can end (up, cancel, a mouse back with no button down,
+   * the window losing focus) goes through one finish: commit what moved,
+   * then let autosave go. */
   function dragEl(el, apply, what, snapshot) {
     el.addEventListener('pointerdown', (ev) => {
       ev.preventDefault();
@@ -750,27 +756,38 @@
       const fl = floor();
       const before = snapshot ? snapshot() : JSON.parse(JSON.stringify(fl.bdh.background));
       const key = snapshot ? 'wall_screen' : 'background';
-      try { el.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
+      const pid = ev.pointerId;
+      try { el.setPointerCapture(pid); } catch (e) { /* fine: the window listens */ }
       Canvas.holdSave(true);
       apply(Canvas.feetAt(ev), true);
-      let moved = false;
-      const mv = (e2) => { moved = true; apply(Canvas.feetAt(e2), false); Canvas.paint(); const p = Canvas.screenOf(0, 0); void p; };
-      const up = () => {
-        el.removeEventListener('pointermove', mv);
-        el.removeEventListener('pointerup', up);
-        el.removeEventListener('pointercancel', up);
-        if (!moved) { Canvas.holdSave(false); placeHandles(); return; }
-        const after = JSON.parse(JSON.stringify(fl.bdh[key]));
-        fl.bdh[key] = before;
-        Store.mutate(() => { fl.bdh[key] = after; }, what);
-        Canvas.holdSave(false);
+      let moved = false, done = false;
+      const opts = { capture: true };
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('pointermove', mv, opts);
+        window.removeEventListener('pointerup', up, opts);
+        window.removeEventListener('pointercancel', up, opts);
+        window.removeEventListener('blur', finish);
+        try {
+          if (!moved) { placeHandles(); return; }
+          const after = JSON.parse(JSON.stringify(fl.bdh[key]));
+          fl.bdh[key] = before;
+          Store.mutate(() => { fl.bdh[key] = after; }, what);
+        } finally { Canvas.holdSave(false); }
       };
-      el.addEventListener('pointermove', mv);
-      el.addEventListener('pointerup', up);
-      el.addEventListener('pointercancel', up);
+      const mv = (e2) => {
+        if (e2.pointerId !== pid) return;
+        if (e2.pointerType === 'mouse' && e2.buttons === 0) { finish(); return; }
+        moved = true; apply(Canvas.feetAt(e2), false); Canvas.paint();
+      };
+      const up = (e2) => { if (e2.pointerId === pid) finish(); };
+      window.addEventListener('pointermove', mv, opts);
+      window.addEventListener('pointerup', up, opts);
+      window.addEventListener('pointercancel', up, opts);
+      window.addEventListener('blur', finish);
     });
   }
-
   function placeWallScreen() {
     const { h, btn, ic } = UI();
     const ov = $('xov');

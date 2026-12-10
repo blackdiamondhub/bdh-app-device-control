@@ -32,9 +32,7 @@ and that this list and the manifest agree.
   waits while a drag is in progress and runs when it commits or is dropped.
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
-  hook) and `pickEntity` exported for the BDH link button. A rectangle
-  room's x, y, width and height fields go through `Canvas.setRoomRect`, so
-  they follow the same rules as dragging.
+  hook) and `pickEntity` exported for the BDH link button.
 - `js/canvas.js`: after the upstream align snap, dragged furniture calls
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
   Moving a room, item or group follows the pointer on both axes (grid snap
@@ -42,17 +40,23 @@ and that this list and the manifest agree.
   for corner drags only, and its diagonal latch now lets go. A room that
   moves (drag, group drag, arrow keys, align) carries its doors and windows
   with it, and the pins and furniture whose centre is inside it; upstream
-  left them behind. A corner drag keeps each door and window where it is in
-  the house, slides one that no longer fits onto its wall, and stops before
-  a wall gets shorter than a door or window on it. Pointer positions are
+  left them behind. A corner drag stays on its own side of the opposite corner,
+  keeps the doors and windows on each wall where they are in the house,
+  slides them onto the wall together (same order, same gaps) when they no
+  longer fit, and stops before a wall gets shorter than they need. Align
+  settles which room carries each pin and piece of furniture before
+  anything moves, so each moves once. Pointer positions are
   read against the painted frame only (upstream mixed in the next frame's
   projection while a paint was pending). `busy()` and `holdSave` hold
-  autosave while a drag is in progress. When the board grows
+  autosave while a drag is in progress; a drag that loses its pointer (lost
+  capture, a pointerup elsewhere, a mouse back with no button) is committed
+  as one undo step before autosave is let go. When the board grows
   left or up to take in something moved past the origin, the scroll moves
   with it so the drawing stays put under the pointer. Fit frames
   the floor's content, or a 40 by 30 ft patch at the origin on an empty
   floor, at no more than 2x, in the part of the pane the tablet's floating
-  palette and inspector leave uncovered (however narrow), and every floor
+  palette and inspector leave uncovered (however narrow, at whatever zoom
+  that takes), and every floor
   switch fits.
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
@@ -79,7 +83,8 @@ and that this list and the manifest agree.
   icon picker.
 - `js/bdh-shell.js`: the editor frame (floor tabs, left rail, Floors window,
   trace photo, wall-screen marker, Snap menu, status bar, item toolbar). Its
-  handle drags hold autosave until they finish.
+  handle drags listen on the window, so a handle rebuilt mid-drag doesn't
+  strand them, and hold autosave until they commit.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer.
