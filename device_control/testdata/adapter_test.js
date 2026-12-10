@@ -131,6 +131,18 @@ function adapterTests(A, doc) {
     check('outside-floor light defaults to not floor off', by('n-deck') && by('n-deck').in_floor_off === false);
     check('defaultInFloorOff: heaters never', A.defaultInFloorOff('heater', null, 'indoor') === false);
   }
+  // 6. The floor's wall-screen marker survives a save, and removing it in
+  //    the editor removes it.
+  {
+    const withWs = clone(doc);
+    withWs.floors[0].wall_screen = { x: 24, y: 36 };
+    const d = save(A.toFps(clone(withWs)), clone(withWs));
+    check('wall screen kept', canon(d.floors[0].wall_screen) === canon({ x: 24, y: 36 }), canon(d.floors[0].wall_screen));
+    const p = A.toFps(clone(withWs));
+    p.floors[0].bdh.wall_screen = null;
+    const gone = save(p, clone(withWs));
+    check('wall screen removed', !gone.floors[0].wall_screen, canon(gone.floors[0].wall_screen));
+  }
   return fails;
 }
 if (typeof module !== 'undefined') module.exports = adapterTests;

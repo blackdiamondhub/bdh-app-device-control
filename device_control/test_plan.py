@@ -1095,6 +1095,80 @@ class GuestPageTests(PlanTestBase):
         r = self.client.get(reverse("device_control"))
         self.assertNotIn("plan/plan-view.js", r.content.decode())
 
+    def test_opens_on_lights_with_a_plan_and_on_the_first_tab_without(self):
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("currentTab = 'scenes'", html)
+        self.publish_doc()
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("currentTab = 'lights'", html)
+
+    def test_preview_shows_the_draft_to_admins_only(self):
+        admin = admin_client(self)
+        d = store.ensure_draft(admin)
+        store.save_draft(self.doc, d.revision, admin)
+        html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.assertIn("plan/plan-view.js", html)
+        self.assertIn("currentTab = 'lights'", html)
+        self.client.logout()
+        html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.assertNotIn("plan/plan-view.js", html)
+
+
+class PlanTabsTests(PlanTestBase):
+    """Once a plan is published, Shades, Fans, Garage and Deck lose the devices
+    the plan binds and vanish when nothing is left; other tabs stay."""
+
+    TABS = [
+        {"key": "scenes", "label": "Scenes", "devices": {}},
+        {"key": "lights", "label": "Lights", "devices": {"Main": [{"entity_id": CATALOG_LIGHT}]}},
+        {"key": "shades", "label": "Shades", "devices": {"Living": [{"entity_id": "cover.living_shade"}]}},
+        {"key": "deck", "label": "Deck", "devices": {
+            "Deck": [{"entity_id": "switch.patio_deck_heaters"}, {"entity_id": "switch.deck_string"}],
+            "Hot tub": [{"entity_id": "light.upstairs"}]}},
+        {"key": "tv", "label": "TV", "devices": {"TV": [{"entity_id": "media_player.tv"}]}},
+    ]
+
+    def test_no_plan_keeps_every_tab(self):
+        from .views import plan_tabs
+        self.assertEqual([t["key"] for t in plan_tabs(self.TABS, None)], ["scenes", "lights", "shades", "deck", "tv"])
+
+    def test_fully_bound_tab_goes_and_partly_bound_tab_keeps_the_rest(self):
+        from .views import plan_tabs
+        out = plan_tabs(self.TABS, self.doc)
+        self.assertEqual([t["key"] for t in out], ["scenes", "lights", "deck", "tv"])
+        deck = next(t for t in out if t["key"] == "deck")
+        self.assertEqual(deck["devices"], {"Deck": [{"entity_id": "switch.deck_string"}]})
+        # The source list isn't changed.
+        self.assertEqual(len(self.TABS[3]["devices"]["Deck"]), 2)
+
+    def test_real_tabs_render_with_the_plan(self):
+        from .device_config import TABS
+        from .views import plan_tabs
+        keys = [t["key"] for t in plan_tabs(TABS, self.doc)]
+        self.assertIn("lights", keys)
+        self.assertIn("scenes", keys)
+
+
+class WallScreenTests(PlanTestBase):
+    def test_valid_marker_saves_and_reaches_the_guest_doc(self):
+        self.doc["floors"][0]["wall_screen"] = {"x": 30, "y": 40}
+        self.doc["floors"][1]["wall_screen"] = None
+        schema.validate(self.doc, lambda m: False)
+        self.publish_doc()
+        r = self.client.get(reverse("device_control_plan"))
+        self.assertEqual(r.status_code, 200)
+        floors = r.json()["floors"]
+        self.assertEqual(floors[0]["wall_screen"], {"x": 30, "y": 40})
+        self.assertIsNone(floors[1]["wall_screen"])
+
+    def test_bad_markers_are_refused(self):
+        for bad in ({"x": "1", "y": 2}, {"x": 1}, [1, 2], {"x": 1, "y": 2, "z": 3}, {"x": 1.5, "y": 2}, "here"):
+            with self.subTest(bad=bad):
+                doc = copy.deepcopy(self.doc)
+                doc["floors"][0]["wall_screen"] = bad
+                with self.assertRaises(schema.PlanInvalid):
+                    schema.validate(doc, lambda m: False)
+
 
 def make_image(fmt, size, noise=False):
     from PIL import Image

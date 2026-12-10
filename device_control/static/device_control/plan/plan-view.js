@@ -34,7 +34,8 @@
     var busy = {};            // device_id -> until (ms), skip poll overwrite
     var pollTimer = null;
     var openPanel = null;     // {device, el}
-    var view = null;          // {minX, minY, w, h} in plan units
+    var view = null;          // {minX, minY, w, h} in plan units: what the stage shows
+    var floorView = null;     // the whole floor's bounds
     var devById = {};
 
     // ── helpers ────────────────────────────────────────────────────────
@@ -96,7 +97,8 @@
     }
     function isDead(id) {
         var s = states[id];
-        return !!s && (s.state === 'missing' || s.state === 'unavailable');
+        return !!s && (s.state === 'missing' || s.state === 'unavailable' || s.state === 'offline' ||
+            s.state === 'needs_permission');
     }
     function lightsOnFloor(fid, inFloorOffOnly) {
         return plan.devices.filter(function (d) {
@@ -108,57 +110,88 @@
     // ── shell ──────────────────────────────────────────────────────────
 
     var ui = {};
+    var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
+    // "You are here" shows only on the BDH Display kiosk (the APK puts
+    // window.BDHDisplay in every frame and adds BDHDisplay/<v> to the UA).
+    var KIOSK = ('BDHDisplay' in window) || /\bBDHDisplay\//.test(navigator.userAgent || '');
+    var zoomRoom = null;      // phone: the room zoomed into, or null for the whole floor
+    var rooms = [];           // this floor's rooms: {id, name, pts}
+
     function buildShell() {
         root.textContent = '';
         root.classList.add('dcp-ready');
+        ui.cell = el('div', 'dcp-cell');
         ui.stage = el('div', 'dcp-stage');
+        ui.cell.appendChild(ui.stage);
         ui.svg = svg('svg', { 'class': 'dcp-svg', role: 'img', 'aria-label': 'Floor plan' });
         ui.stage.appendChild(ui.svg);
+        ui.names = el('div', 'dcp-layer dcp-names');
+        ui.stage.appendChild(ui.names);
         ui.layer = el('div', 'dcp-layer');
         ui.stage.appendChild(ui.layer);
+        ui.back = el('button', 'dcp-back', '‹ Whole floor');
+        ui.back.type = 'button';
+        ui.back.hidden = true;
+        ui.back.addEventListener('click', function (e) { e.stopPropagation(); zoomTo(null); });
+        ui.stage.appendChild(ui.back);
         ui.status = el('div', 'dcp-stage-msg');
         ui.status.hidden = true;
         ui.stage.appendChild(ui.status);
 
         ui.side = el('div', 'dcp-side');
+        ui.tabsRow = el('div', 'dcp-tabsrow');
         ui.seg = el('div', 'dcp-card dcp-seg');
         ui.floorTabs = el('div', 'dcp-card dcp-seg dcp-floors');
+        ui.tabsRow.appendChild(ui.seg);
+        ui.tabsRow.appendChild(ui.floorTabs);
         ui.summary = el('div', 'dcp-card dcp-summary');
         ui.more = el('button', 'dcp-card dcp-more');
         ui.more.type = 'button';
         ui.more.addEventListener('click', openMore);
         ui.legend = buildLegend();
 
-        // Phone order: segments, floors, plan, summary, more, legend (CSS grid areas).
-        ui.side.appendChild(ui.seg);
-        ui.side.appendChild(ui.floorTabs);
+        // Phone order: tabs row, plan, summary, more, legend (CSS order).
+        ui.side.appendChild(ui.tabsRow);
         ui.side.appendChild(ui.summary);
         ui.side.appendChild(ui.more);
         ui.side.appendChild(ui.legend);
-        root.appendChild(ui.stage);
+        root.appendChild(ui.cell);
         root.appendChild(ui.side);
 
         ui.stage.addEventListener('click', function (e) {
-            if (e.target === ui.stage || e.target === ui.svg || e.target.closest('svg.dcp-svg')) closePanel();
+            if (e.target.closest && e.target.closest('.dcp-btn, .dcp-panel, .dcp-back')) return;
+            if (openPanel) { closePanel(); return; }
+            if (PHONE.matches && !zoomRoom) {
+                var room = roomAtClient(e.clientX, e.clientY);
+                if (room) zoomTo(room);
+            }
         });
-        if (window.ResizeObserver) new ResizeObserver(layoutButtons).observe(ui.stage);
-        else window.addEventListener('resize', layoutButtons);
+        if (window.ResizeObserver) new ResizeObserver(layout).observe(ui.cell);
+        else window.addEventListener('resize', layout);
+        if (PHONE.addEventListener) PHONE.addEventListener('change', function () { zoomRoom = null; renderAll(); });
     }
 
     function buildLegend() {
         var c = el('div', 'dcp-card dcp-legend');
-        function row(btnCls, iconName, text) {
-            var r = el('div', 'dcp-legend-row');
-            var b = el('span', 'dcp-btn dcp-legend-btn ' + btnCls);
-            b.innerHTML = ICON.svg(iconName);
-            r.appendChild(b);
+        function row(d, st, text, cls) {
+            var r = el('div', 'dcp-legend-row' + (cls ? ' ' + cls : ''));
+            if (d) {
+                var b = makeButton(d, 'dcp-legend-btn', st);
+                b.disabled = true;
+                b.setAttribute('aria-hidden', 'true');
+                r.appendChild(b);
+            }
             r.appendChild(el('span', '', text));
             c.appendChild(r);
         }
-        row('round on', 'ceiling', 'On');
-        row('round', 'ceiling', 'Off');
-        row('round on dim', 'ceiling', "Tap a light that's off to turn it on. Tap a light that's on to dim it or turn it off. The ring shows how bright.");
-        row('square on', 'fan', 'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down.');
+        var lamp = { id: '', label: '', kind: 'light', icon: 'ceiling' };
+        row(lamp, { state: 'on' }, 'On');
+        row(lamp, { state: 'off' }, 'Off');
+        row(lamp, { state: 'on', brightness: 60, dimmable: true },
+            "Tap a light that's off to turn it on. Tap a light that's on to dim it or turn it off. The ring shows how bright.", 'dcp-wide-only');
+        row({ id: '', label: '', kind: 'fan', icon: 'fan' }, { state: 'on' },
+            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down.');
+        row(null, null, 'Tap a room to zoom in.', 'dcp-phone-only');
         return c;
     }
 
@@ -177,6 +210,7 @@
             b.addEventListener('click', function () {
                 if (group === g[0]) return;
                 group = g[0];
+                zoomRoom = null;
                 closePanel();
                 pickDefaultFloor();
                 renderAll();
@@ -187,11 +221,15 @@
         ui.floorTabs.textContent = '';
         ui.floorTabs.hidden = fl.length < 2;
         fl.forEach(function (f) {
-            var b = el('button', 'dcp-seg-btn' + (f.id === floorId ? ' active' : ''), f.name);
+            var b = el('button', 'dcp-seg-btn' + (f.id === floorId ? ' active' : ''));
+            b.appendChild(el('span', 'dcp-long', f.name));
+            // Phone: the floor tabs share a row with Inside/Outside.
+            b.appendChild(el('span', 'dcp-short', f.name.replace(/\s+(floor|level)$/i, '')));
             b.type = 'button';
             b.addEventListener('click', function () {
                 if (floorId === f.id) return;
                 floorId = f.id;
+                zoomRoom = null;
                 closePanel();
                 renderAll();
             });
@@ -228,7 +266,7 @@
         var edges = plan.edges.filter(function (e) { return e.floor === floorId; });
         var E = {};
         edges.forEach(function (e) { E[e.id] = e; });
-        var rooms = plan.rooms.filter(function (r) { return r.floor === floorId; });
+        var floorRooms = plan.rooms.filter(function (r) { return r.floor === floorId; });
         var furn = plan.furniture.filter(function (f) { return f.floor === floorId; });
         var openings = plan.openings.filter(function (o) { return E[o.edge]; });
 
@@ -244,10 +282,13 @@
         var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
         var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
         var pad = Math.max(maxX - minX, maxY - minY) * 0.03 + 12;
-        view = { minX: minX - pad, minY: minY - pad, w: maxX - minX + 2 * pad, h: maxY - minY + 2 * pad };
+        floorView = { minX: minX - pad, minY: minY - pad, w: maxX - minX + 2 * pad, h: maxY - minY + 2 * pad };
+        view = zoomRoom ? zoomView(zoomRoom) : floorView;
         s.setAttribute('viewBox', [view.minX, view.minY, view.w, view.h].join(' '));
         s.setAttribute('preserveAspectRatio', 'xMidYMid meet');
         ui.stage.style.setProperty('--dcp-aspect', String(view.w / view.h));
+        root.classList.toggle('dcp-zoomed', !!zoomRoom);
+        ui.back.hidden = !zoomRoom;
 
         var defs = svg('defs', {}, s);
         var hatch = svg('pattern', { id: 'dcp-hatch', width: 12, height: 12, patternUnits: 'userSpaceOnUse',
@@ -258,21 +299,17 @@
         var gFurn = svg('g', { 'class': 'dcp-furn' }, s);
         var gWalls = svg('g', { 'class': 'dcp-walls' }, s);
         var gOpen = svg('g', { 'class': 'dcp-openings' }, s);
-        var gLabels = svg('g', { 'class': 'dcp-labels' }, s);
 
-        rooms.forEach(function (r) {
+        rooms = [];
+        floorRooms.forEach(function (r) {
             var pts = r.loop.map(function (st) {
                 var e = E[st.edge];
                 return V[st.reversed ? e.v2 : e.v1];
             });
             if (pts.some(function (p) { return !p; })) return;
             var d = 'M' + pts.map(function (p) { return p.x + ' ' + p.y; }).join('L') + 'Z';
-            svg('path', { d: d, 'class': 'dcp-room' + (r.outdoor ? ' outdoor' : '') }, gRooms);
-            if (r.name) {
-                var c = labelPoint(pts);
-                var t = svg('text', { x: c.x, y: c.y, 'class': 'dcp-room-name' }, gLabels);
-                t.textContent = r.name.toUpperCase();
-            }
+            svg('path', { d: d, 'class': 'dcp-room' + (r.outdoor ? ' outdoor' : '') + (zoomRoom && zoomRoom.id === r.id ? ' zoomed' : '') }, gRooms);
+            rooms.push({ id: r.id, name: r.name, pts: pts, at: labelPoint(pts) });
         });
 
         furn.forEach(function (f) { drawFurniture(gFurn, f); });
@@ -426,30 +463,51 @@
 
     function renderButtons() {
         ui.layer.textContent = '';
+        ui.names.textContent = '';
         if (!floorId) return;
+        var overview = PHONE.matches && !zoomRoom;
         var spots = plan.pins.filter(function (p) { return p.floor === floorId; })
             .map(function (p) { return { device: p.device, x: p.x, y: p.y }; })
             .concat(shadeSpots());
         spots.forEach(function (sp) {
             var d = devById[sp.device];
             if (!d) return;   // not linked or hidden: the server already left it out
-            var b = makeButton(d);
+            // Phone whole-floor view: status dots; the rooms are the tap targets.
+            var b = makeButton(d, overview ? 'dot' : '');
+            if (overview) { b.tabIndex = -1; b.setAttribute('aria-hidden', 'true'); }
             b._pos = sp;
             ui.layer.appendChild(b);
         });
-        layoutButtons();
+        rooms.forEach(function (r) {
+            if (!r.name) return;
+            var n = el('div', 'dcp-room-name', r.name);
+            n._room = r;
+            ui.names.appendChild(n);
+        });
+        var fl = plan.floors.filter(function (f) { return f.id === floorId; })[0];
+        if (KIOSK && fl && fl.wall_screen) {
+            var here = el('div', 'dcp-here');
+            here.appendChild(el('i'));
+            here.appendChild(el('span', '', 'You are here'));
+            here._pos = fl.wall_screen;
+            ui.layer.appendChild(here);
+        }
+        layout();
     }
 
-    function makeButton(d, extraCls) {
+    var RING = '<svg class="dcp-ring" viewBox="0 0 44 44" aria-hidden="true"><circle class="trk" cx="22" cy="22" r="20"/>' +
+        '<circle class="lvl" cx="22" cy="22" r="20" pathLength="100" stroke-dasharray="0 100"/></svg>';
+
+    function makeButton(d, extraCls, st) {
         var b = el('button', 'dcp-btn ' + (ROUND[d.kind] ? 'round' : 'square') + (extraCls ? ' ' + extraCls : ''));
         b.type = 'button';
         b.dataset.device = d.id;
-        b.innerHTML = ICON.svg(d.icon || defaultIcon(d));
+        b.innerHTML = ICON.svg(d.icon || defaultIcon(d)) + (ROUND[d.kind] ? RING : '');
         b.addEventListener('click', function (e) {
             e.stopPropagation();
             tap(d, b);
         });
-        paintButton(b, d);
+        paintButton(b, d, st);
         return b;
     }
 
@@ -457,14 +515,17 @@
         return { light: 'ceiling', shade: 'shade', fan: 'fan', heater: 'heater' }[d.kind] || 'switch';
     }
 
-    function paintButton(b, d) {
-        var s = states[d.id] || {};
-        var on = isOn(d.id), dead = isDead(d.id);
+    function paintButton(b, d, st) {
+        var s = st || states[d.id] || {};
+        var on = st ? st.state === 'on' : isOn(d.id), dead = !st && isDead(d.id);
         // Shades stay neutral: open/closed isn't "on" (the title says which).
         b.classList.toggle('on', on && !dead && d.kind !== 'shade');
         b.classList.toggle('dead', dead);
-        b.classList.toggle('dim', d.kind === 'light' && on && s.dimmable && s.brightness != null);
-        b.style.setProperty('--b', on && s.brightness != null ? s.brightness : 100);
+        var dim = d.kind === 'light' && on && s.dimmable && s.brightness != null;
+        b.classList.toggle('dim', !!dim);
+        var lvl = b.querySelector('.dcp-ring .lvl');
+        if (lvl) lvl.setAttribute('stroke-dasharray', (dim ? s.brightness : 0) + ' 100');
+        if (st) return;
         var what = d.label + ': ' + stateText(d);
         b.setAttribute('aria-label', what);
         b.title = what;
@@ -473,7 +534,8 @@
     function stateText(d) {
         var s = states[d.id];
         if (!s) return haDown ? 'Not responding right now' : '';
-        if (s.state === 'missing' || s.state === 'unavailable') return 'Not responding right now';
+        if (s.state === 'missing' || s.state === 'unavailable' || s.state === 'offline') return 'Not responding right now';
+        if (s.state === 'needs_permission') return 'Needs permission';
         if (d.kind === 'shade') {
             if (s.position != null) return s.position >= 95 ? 'Up' : s.position <= 5 ? 'Down' : s.position + '% open';
             return { open: 'Up', closed: 'Down', opening: 'Going up', closing: 'Going down' }[s.state] || s.state;
@@ -482,34 +544,197 @@
         return s.state === 'off' ? 'Off' : s.state;
     }
 
-    function layoutButtons() {
-        if (!view) return;
+    // ── layout: fit, pins, names ───────────────────────────────────────
+
+    var INSET = 16;           // the drawing's margin inside the stage (CSS .dcp-svg inset)
+
+    // Size the plan's card to the drawing, so it fills its panel at any width
+    // (wide screens only; the phone stage takes its height from the aspect).
+    function fitStage() {
+        if (!floorView || PHONE.matches) {
+            ui.stage.style.width = ui.stage.style.height = '';
+            return;
+        }
+        var cw = ui.cell.clientWidth, ch = ui.cell.clientHeight;
+        if (!cw || !ch) return;
+        var a = floorView.w / floorView.h;
+        var w = cw, h = (cw - 2 * INSET) / a + 2 * INSET;
+        if (h > ch) { h = ch; w = (ch - 2 * INSET) * a + 2 * INSET; }
+        ui.stage.style.width = Math.round(w) + 'px';
+        ui.stage.style.height = Math.round(h) + 'px';
+    }
+
+    function toScreen() {
         var r = ui.layer.getBoundingClientRect();
         var sc = Math.min(r.width / view.w, r.height / view.h);
         var ox = (r.width - view.w * sc) / 2, oy = (r.height - view.h * sc) / 2;
-        ui.layer.querySelectorAll('.dcp-btn').forEach(function (b) {
-            var p = b._pos;
-            b.style.left = (ox + (p.x - view.minX) * sc) + 'px';
-            b.style.top = (oy + (p.y - view.minY) * sc) + 'px';
+        return {
+            sc: sc, rect: r,
+            x: function (x) { return ox + (x - view.minX) * sc; },
+            y: function (y) { return oy + (y - view.minY) * sc; },
+            px: function (sx) { return (sx - ox) / sc + view.minX; },
+            py: function (sy) { return (sy - oy) / sc + view.minY; }
+        };
+    }
+
+    function btnSize() {
+        var b = ui.layer.querySelector('.dcp-btn');
+        return b ? b.offsetWidth : 56;
+    }
+
+    // Pull overlapping pins apart (on screen, at this size) so every hit
+    // area keeps GAP px from its neighbours. Positions in the plan stay put.
+    // Hit areas are boxes, so the gap is measured box to box: the larger of
+    // the x and y gaps must reach GAP. Pins move apart along that axis.
+    var GAP = 8;
+    function spread(items, size) {
+        var min = size + GAP + 0.5;
+        for (var it = 0; it < 60; it++) {
+            var moved = false;
+            for (var i = 0; i < items.length; i++) {
+                for (var j = i + 1; j < items.length; j++) {
+                    var a = items[i], b = items[j];
+                    var dx = b.sx - a.sx, dy = b.sy - a.sy;
+                    if (Math.max(Math.abs(dx), Math.abs(dy)) >= min) continue;
+                    if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) dx = 0.01;
+                    if (Math.abs(dx) >= Math.abs(dy)) {
+                        var px = (min - Math.abs(dx)) / 2, sx = dx < 0 ? -1 : 1;
+                        a.sx -= sx * px; b.sx += sx * px;
+                    } else {
+                        var py = (min - Math.abs(dy)) / 2, sy = dy < 0 ? -1 : 1;
+                        a.sy -= sy * py; b.sy += sy * py;
+                    }
+                    moved = true;
+                }
+            }
+            if (!moved) break;
+        }
+    }
+
+    function overlap(a, b) {
+        var w = Math.min(a.r, b.r) - Math.max(a.l, b.l), h = Math.min(a.b, b.b) - Math.max(a.t, b.t);
+        return w > 0 && h > 0 ? w * h : 0;
+    }
+
+    // Put each room name where no pin (or other name) covers it, inside its room.
+    function placeNames(T, pinBoxes) {
+        var taken = pinBoxes.slice();
+        ui.names.querySelectorAll('.dcp-room-name').forEach(function (n) {
+            var r = n._room;
+            n.hidden = false;
+            var w = n.offsetWidth, h = n.offsetHeight;
+            var cx = T.x(r.at.x), cy = T.y(r.at.y), s = btnSize();
+            var dy1 = s / 2 + h / 2 + 6, dy2 = s + h + 10, dx1 = w / 2 + s / 2 + 8;
+            var tries = [[0, 0], [0, -dy1], [0, dy1], [0, -dy2], [0, dy2], [-dx1, 0], [dx1, 0],
+                [-dx1, -dy1], [dx1, -dy1], [-dx1, dy1], [dx1, dy1]];
+            var best = null;
+            tries.forEach(function (t, k) {
+                var x = cx + t[0], y = cy + t[1];
+                var box = { l: x - w / 2, r: x + w / 2, t: y - h / 2, b: y + h / 2 };
+                var cost = 0;
+                taken.forEach(function (o) { cost += overlap(box, o); });
+                var hit = cost;
+                // The whole name stays inside its room, clear of the walls.
+                [[box.l, box.t], [box.r, box.t], [box.l, box.b], [box.r, box.b]].forEach(function (c) {
+                    if (!inside({ x: T.px(c[0]), y: T.py(c[1]) }, r.pts)) cost += w * h * 2;
+                });
+                if (box.l < 0 || box.t < 0 || box.r > T.rect.width || box.b > T.rect.height) cost += w * h * 100;
+                cost += k * 0.01;   // prefer the room's middle when it's clear
+                if (!best || cost < best.cost) best = { cost: cost, hit: hit, x: x, y: y, box: box };
+            });
+            // A name that can't sit clear (a small room on a phone) is left out
+            // rather than drawn over a pin or another name.
+            n.hidden = best.hit >= 1;
+            n.style.left = best.x + 'px';
+            n.style.top = best.y + 'px';
+            if (!n.hidden) taken.push(best.box);
         });
+    }
+
+    function layout() {
+        fitStage();
+        if (!view) return;
+        var T = toScreen();
+        var size = btnSize();
+        var items = [];
+        ui.layer.querySelectorAll('.dcp-btn, .dcp-here').forEach(function (b) {
+            var p = b._pos;
+            items.push({ el: b, sx: T.x(p.x), sy: T.y(p.y), pin: b.classList.contains('dcp-btn') });
+        });
+        var pins = items.filter(function (i) { return i.pin; });
+        // The phone overview draws dots with no hit areas: no need to spread.
+        if (!(PHONE.matches && !zoomRoom)) spread(pins, size);
+        var boxes = [];
+        items.forEach(function (i) {
+            i.el.style.left = i.sx + 'px';
+            i.el.style.top = i.sy + 'px';
+            var half = i.pin ? (PHONE.matches && !zoomRoom ? 7 : size / 2 + 4) : 0;
+            if (i.pin) boxes.push({ l: i.sx - half, r: i.sx + half, t: i.sy - half, b: i.sy + half });
+            else boxes.push({ l: i.sx - i.el.offsetWidth / 2, r: i.sx + i.el.offsetWidth / 2, t: i.sy - 12, b: i.sy + i.el.offsetHeight });
+        });
+        placeNames(T, boxes);
         if (openPanel) placePanel();
     }
 
+    // ── phone: tap a room to zoom ──────────────────────────────────────
+
+    function roomAtClient(cx, cy) {
+        if (!view) return null;
+        var T = toScreen();
+        var p = { x: T.px(cx - T.rect.left), y: T.py(cy - T.rect.top) };
+        for (var i = 0; i < rooms.length; i++) if (inside(p, rooms[i].pts)) return rooms[i];
+        return null;
+    }
+
+    // The room's bounds with a margin, widened to the stage's shape.
+    function zoomView(r) {
+        var xs = r.pts.map(function (p) { return p.x; }), ys = r.pts.map(function (p) { return p.y; });
+        var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
+        var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
+        var m = Math.max(maxX - minX, maxY - minY) * 0.15 + 24;
+        var w = maxX - minX + 2 * m, h = maxY - minY + 2 * m;
+        // The stage takes the room's shape (within reason), so a zoomed
+        // room fills the phone's width and gets taller, as in the mockup.
+        var a = Math.max(0.65, Math.min(1, w / h));
+        if (w / h < a) w = h * a; else h = w / a;
+        var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+        return { minX: cx - w / 2, minY: cy - h / 2, w: w, h: h };
+    }
+
+    function zoomTo(r) {
+        zoomRoom = r;
+        closePanel();
+        drawFloor();
+        renderButtons();
+    }
+
     function repaint() {
-        document.querySelectorAll('#dc-plan .dcp-btn[data-device]').forEach(function (b) {
+        document.querySelectorAll('#dc-plan .dcp-btn[data-device], .dcp-sheet .dcp-btn[data-device]').forEach(function (b) {
             var d = devById[b.dataset.device];
             if (d) paintButton(b, d);
         });
         renderSegments();
         renderSummary();
+        updateBadge();
         if (openPanel) fillPanel();
+    }
+
+    // The Lights tab's badge: lights on, every floor and More controls. The
+    // same count as the summary (lights only, never fans, heaters or shades).
+    function updateBadge() {
+        var badge = document.getElementById('tabcount-lights');
+        if (!badge) return;
+        var n = plan.devices.filter(function (d) { return d.kind === 'light' && isOn(d.id) && !isDead(d.id); }).length;
+        badge.textContent = n;
+        badge.hidden = n === 0;
+        badge.setAttribute('aria-label', n + (n === 1 ? ' light on' : ' lights on'));
     }
 
     // ── tap, panel and actions ─────────────────────────────────────────
 
     function tap(d, b) {
         if (isDead(d.id) || (haDown && !states[d.id])) {
-            toast(d.label + ': not responding right now');
+            toast(d.label + ': ' + stateText(d).replace(/^./, function (c) { return c.toLowerCase(); }));
             return;
         }
         var s = states[d.id] || {};
@@ -541,6 +766,7 @@
     function fillPanel() {
         var d = openPanel.device, p = openPanel.el, s = states[d.id] || {};
         p.textContent = '';
+        p.appendChild(el('span', 'dcp-panel-arrow'));
         p.appendChild(el('div', 'dcp-panel-name', d.label));
         if (d.kind === 'shade') {
             p.appendChild(el('div', 'dcp-panel-value', stateText(d)));
@@ -618,17 +844,52 @@
         });
     }
 
+    // Beside the pin, on the side that covers fewer other pins, with a
+    // pointer at the pin. The phone puts it across the bottom of the plan.
     function placePanel() {
         var p = openPanel.el, b = openPanel.anchor;
         var host = p.parentNode.getBoundingClientRect(), br = b.getBoundingClientRect();
-        var pw = p.offsetWidth, ph = p.offsetHeight;
-        var x = br.right - host.left + 12;
-        if (x + pw > host.width - 8) x = br.left - host.left - pw - 12;
-        x = Math.max(8, x);
-        var y = br.top - host.top + br.height / 2 - ph / 2;
-        y = Math.max(8, Math.min(host.height - ph - 8, y));
-        p.style.left = x + 'px';
-        p.style.top = y + 'px';
+        var pw = p.offsetWidth, ph = p.offsetHeight, gap = 16;
+        var bx = br.left - host.left + br.width / 2, by = br.top - host.top + br.height / 2;
+        var arrow = p.querySelector('.dcp-panel-arrow');
+        var others = [];
+        if (p.parentNode === ui.stage) {
+            ui.layer.querySelectorAll('.dcp-btn').forEach(function (o) {
+                if (o === b) return;
+                var r = o.getBoundingClientRect();
+                others.push({ l: r.left - host.left, r: r.right - host.left, t: r.top - host.top, b: r.bottom - host.top });
+            });
+        }
+        function clampY(y) { return Math.max(8, Math.min(host.height - ph - 8, y)); }
+        function clampX(x) { return Math.max(8, Math.min(host.width - pw - 8, x)); }
+        var cands = [
+            { side: 'right', x: br.right - host.left + gap, y: clampY(by - ph / 2) },
+            { side: 'left', x: br.left - host.left - pw - gap, y: clampY(by - ph / 2) },
+            { side: 'below', x: clampX(bx - pw / 2), y: br.bottom - host.top + gap },
+            { side: 'above', x: clampX(bx - pw / 2), y: br.top - host.top - ph - gap }
+        ];
+        var best = null;
+        cands.forEach(function (c, k) {
+            var box = { l: c.x, r: c.x + pw, t: c.y, b: c.y + ph };
+            var out = Math.max(0, 8 - box.l) + Math.max(0, box.r - (host.width - 8)) +
+                Math.max(0, 8 - box.t) + Math.max(0, box.b - (host.height - 8));
+            var cost = out * 1000 + k * 0.5;
+            others.forEach(function (o) { if (overlap(box, o)) cost += 100; });
+            if (!best || cost < best.cost) best = { cost: cost, c: c };
+        });
+        var c = best.c;
+        p.style.left = c.x + 'px';
+        p.style.top = c.y + 'px';
+        p.dataset.side = c.side;
+        if (arrow) {
+            if (c.side === 'right' || c.side === 'left') {
+                arrow.style.top = Math.max(18, Math.min(ph - 18, by - c.y)) + 'px';
+                arrow.style.left = '';
+            } else {
+                arrow.style.left = Math.max(18, Math.min(pw - 18, bx - c.x)) + 'px';
+                arrow.style.top = '';
+            }
+        }
     }
 
     function closePanel() {
@@ -699,13 +960,46 @@
         var left = plan.devices.filter(function (d) { return d.kind === 'light' && d.floor === floorId && !d.in_floor_off; });
         if (left.length) {
             var lOn = left.filter(function (d) { return isOn(d.id); }).length;
-            var names = left.slice(0, 3).map(function (d) { return d.label; });
-            var txt = names.join(', ') + (left.length > 3 ? ' and ' + (left.length - 3) + ' more' : '') + ' not included' +
-                (lOn ? ' (' + lOn + ' on)' : '');
+            var areas = [];
+            left.forEach(function (d) {
+                var a = areaOf(d);
+                if (areas.indexOf(a) < 0) areas.push(a);
+            });
+            var shown = areas.slice(0, 3);
+            if (areas.length > 3) shown.push((areas.length - 3) + ' more');
+            var txt = joinAnd(shown.map(function (a, i) { return i ? lc(a) : a.charAt(0).toUpperCase() + lc(a).slice(1); })) +
+                ' not included' + (lOn ? ' (' + lOn + ' on)' : '');
             c.appendChild(el('div', 'dcp-sum-sub', txt));
         }
         if (haDown) c.appendChild(el('div', 'dcp-sum-warn', "Home Assistant isn't answering. Showing the last known state."));
         renderMoreRow();
+    }
+
+    function joinAnd(list) {
+        if (list.length < 2) return list.join('');
+        return list.slice(0, -1).join(', ') + ' and ' + list[list.length - 1];
+    }
+
+    // The room a device's pin is in (its "area"), or its own name.
+    var roomCache = {};
+    function roomsOn(fid) {
+        if (roomCache[fid]) return roomCache[fid];
+        var V = verticesById(), E = {};
+        plan.edges.forEach(function (e) { E[e.id] = e; });
+        return (roomCache[fid] = plan.rooms.filter(function (r) { return r.floor === fid && r.name; }).map(function (r) {
+            return { name: r.name, pts: r.loop.map(function (st) {
+                var e = E[st.edge];
+                return e && V[st.reversed ? e.v2 : e.v1];
+            }) };
+        }).filter(function (r) { return r.pts.every(Boolean); }));
+    }
+    function areaOf(d) {
+        var pin = plan.pins.filter(function (p) { return p.device === d.id && p.floor === d.floor; })[0];
+        if (pin) {
+            var hits = roomsOn(pin.floor).filter(function (r) { return inside(pin, r.pts); });
+            if (hits.length) return hits[0].name;
+        }
+        return d.label;
     }
 
     function floorOff(btn) {
@@ -831,6 +1125,7 @@
                 plan = j;
                 devById = {};
                 plan.devices.forEach(function (d) { devById[d.id] = d; });
+                roomCache = {};
                 states = {};
                 if (!ui.stage || !root.contains(ui.stage)) buildShell();
                 if (!floorsOf(group).length) group = floorsOf('indoor').length ? 'indoor' : 'outside';

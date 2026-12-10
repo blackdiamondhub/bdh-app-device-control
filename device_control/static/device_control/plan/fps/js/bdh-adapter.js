@@ -274,7 +274,8 @@ window.BDHAdapter = (function () {
       return { id: f.id, name: f.name, level_ft: fi * 10, icon: 'mdi:floor-plan',
         extent: { w: Math.max(40, Math.ceil(Math.max(...xs)) + 10), h: Math.max(40, Math.ceil(Math.max(...ys)) + 10) },
         grid: { size: 0.5, snap: true, reference: null }, sun: null, popup: null, boundaries: [],
-        rooms, openings, items, bdh: { kind: f.kind || 'indoor' } };
+        rooms, openings, items, bdh: { kind: f.kind || 'indoor',
+          wall_screen: f.wall_screen ? [ft(f.wall_screen.x), ft(f.wall_screen.y)] : null } };
     });
     return { schemaVersion: 2, id: 'bdh-plan', name: name || 'Floor plan', units: 'ft', ppf: 22, origin: [34, 34],
       activeTheme: 'bdh', compass: { up: 'N', right: 'E', down: 'S', left: 'W' },
@@ -326,6 +327,9 @@ window.BDHAdapter = (function () {
       const pfl = prevFloor.get(fid);
       const floor = { id: fid, name: (pf.name || 'Floor').slice(0, 80), order, kind: (pf.bdh && pf.bdh.kind) || (pfl && pfl.kind) || 'indoor' };
       if (pfl && pfl.background) floor.background = pfl.background;
+      const ws = pf.bdh && pf.bdh.wall_screen;
+      if (ws) floor.wall_screen = { x: inch(ws[0]), y: inch(ws[1]) };
+      else if (pfl && pfl.wall_screen && !(pf.bdh && 'wall_screen' in pf.bdh)) floor.wall_screen = pfl.wall_screen;
       out.floors.push(floor);
 
       // 1. Corners: every room corner in inches, close ones merged.

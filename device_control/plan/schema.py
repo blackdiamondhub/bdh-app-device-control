@@ -6,7 +6,7 @@ whole document.
 
     {
       "schema_version": 1,
-      "floors":    [{id, name, order, kind, background?}],
+      "floors":    [{id, name, order, kind, background?, wall_screen?: {x, y}}],
       "vertices":  [{id, floor, x, y}],
       "edges":     [{id, floor, v1, v2, kind}],
       "rooms":     [{id, floor, name, loop: [{edge, reversed}], outdoor}],
@@ -311,12 +311,20 @@ def validate(doc, media_exists=lambda media_id: False):
 
     for i, f in enumerate(doc["floors"]):
         p = f"$.floors[{i}]"
-        if c.obj(f, p, ("id", "name", "order", "kind"), ("background",)) is None:
+        if c.obj(f, p, ("id", "name", "order", "kind"), ("background", "wall_screen")) is None:
             continue
         fid = new_id(f["id"], p + ".id")
         c.text(f["name"], p + ".name")
         c.integer(f["order"], p + ".order", 0, 100)
         c.enum(f["kind"], p + ".kind", FLOOR_KINDS)
+        # "You are here": where the wall screen hangs, at most one per floor
+        # (the field holds one point). Only the BDH Display kiosk shows it.
+        if f.get("wall_screen") is not None:
+            wp = p + ".wall_screen"
+            w = c.obj(f["wall_screen"], wp, ("x", "y"))
+            if w is not None:
+                c.integer(w["x"], wp + ".x")
+                c.integer(w["y"], wp + ".y")
         if "background" in f and f["background"] is not None:
             bp = p + ".background"
             b = c.obj(f["background"], bp, ("media_id", "x", "y", "w", "h", "rotation", "opacity",

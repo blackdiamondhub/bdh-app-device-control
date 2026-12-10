@@ -387,7 +387,8 @@ def _guest_doc(doc, revision):
     """What a guest page gets: geometry, and only guest-set devices with
     their pins. No entity ids, no photos, nothing hidden."""
     devices = store.guest_devices(doc)
-    floors = [{k: f[k] for k in ("id", "name", "order", "kind")}
+    floors = [{**{k: f[k] for k in ("id", "name", "order", "kind")},
+               "wall_screen": f.get("wall_screen")}
               for f in sorted(doc["floors"], key=lambda f: f["order"])]
     return {
         "revision": revision,

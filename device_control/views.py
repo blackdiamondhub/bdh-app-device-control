@@ -63,18 +63,51 @@ def _catalog_ids_for_guests():
     return plan_store.old_route_ids(get_all_entity_ids())
 
 
+# Tabs whose devices move onto the plan. Once every device of one is bound
+# in the plan the tab goes away; a tab still holding devices not on the plan
+# stays, showing only those.
+PLAN_ABSORBS = ("shades", "fans", "garage", "deck")
+
+
+def plan_tabs(tabs, doc):
+    """The tabs to show with ``doc`` (the plan guests see) on the Lights
+    tab: :data:`PLAN_ABSORBS` tabs lose the devices the plan binds (those
+    are refused on the old routes anyway) and disappear when empty."""
+    if doc is None:
+        return list(tabs)
+    bound = plan_store.bound_entities(doc)
+    out = []
+    for tab in tabs:
+        if tab["key"] not in PLAN_ABSORBS:
+            out.append(tab)
+            continue
+        groups = {}
+        for name, devices in tab["devices"].items():
+            left = [d for d in devices if d["entity_id"] not in bound]
+            if left:
+                groups[name] = left
+        if groups:
+            out.append({**tab, "devices": groups})
+    return out
+
+
 def device_control_view(request):
     """Render the device control page shell with tab definitions. With a
     published floor plan the Lights tab shows the plan (plan-view.js, never
-    the editor). An admin's ``?plan_preview=1`` shows the draft the same
-    way, published or not."""
+    the editor) and the page opens on it. An admin's ``?plan_preview=1``
+    shows the draft the same way, published or not, with the tabs guests
+    would get if it were published."""
     preview = request.GET.get("plan_preview") == "1" and is_admin(request)
-    published = plan_store.published() is not None
+    pub = plan_store.published()
+    shown = plan_store.ensure_draft().doc if preview else (pub.doc if pub else None)
+    tabs = plan_tabs(TABS, shown)
+    show_plan = shown is not None
     return render(request, "device_control/device_control.html", {
-        "tabs": TABS,
-        "plan_published": published,
+        "tabs": tabs,
+        "initial_tab": "lights" if show_plan else tabs[0]["key"],
+        "plan_published": pub is not None,
         "plan_preview": preview,
-        "show_plan": published or preview,
+        "show_plan": show_plan,
     })
 
 
