@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zipfile
 from unittest.mock import patch
@@ -2960,7 +2961,14 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 # the switch it sends. Only cluster taps must switch nothing.
                 self.call.reset_mock()
                 b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
-                wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-panel") or self.call.called)
+                try:
+                    wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-panel") or self.call.called)
+                except Exception:
+                    raise AssertionError((x, b.execute_script(
+                        "const e = document.elementFromPoint(arguments[0], arguments[1]);"
+                        "return [e && String(e.className && e.className.baseVal || e.className),"
+                        " e && e.closest('.dcp-btn') && e.closest('.dcp-btn').getAttribute('aria-label'),"
+                        " document.body.innerText.slice(-400)]", x["cx"], x["cy"])))
                 name = x["label"].split(":")[0]
                 if self.call.called:
                     self.assertEqual(self.call.call_count, 1)
@@ -3085,3 +3093,129 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         b.save_screenshot(os.path.join(out, "phone-390-cluster-picked.png"))
         b.execute_script("document.querySelector('.dcp-stage').click()")
         self.call.assert_not_called()
+
+    def _republish(self, doc):
+        d = store.ensure_draft()
+        return store.publish(store.save_draft(doc, d.revision).revision)
+
+    def _open_biggest_cluster(self, b, wait):
+        from selenium.webdriver.common.by import By
+        n = b.execute_script("""
+            const cs = [...document.querySelectorAll('.dcp-cluster')].filter(c => c.getClientRects().length);
+            cs.sort((p, q) => q._devices.length - p._devices.length);
+            cs[0].click();
+            return cs[0]._devices.length;""")
+        wait.until(lambda br: len(br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row")) == n)
+
+    LABELS_JS = """return [...document.querySelectorAll('.dcp-layer .dcp-btn')]
+        .filter(e => e.getClientRects().length).map(e => e.getAttribute('aria-label') || '').join('|');"""
+
+    def test_a_new_plan_closes_open_pickers_and_sheets_and_stale_commands_get_409(self):
+        """Reviewer: a picker or sheet left open across a plan change could
+        control a device ID now bound to another entity, under its old
+        label. A new plan closes every open picker and sheet, and a command
+        always carries the revision its device was drawn from, so a stale
+        one gets a 409 and nothing reaches Home Assistant."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        self._add_lights(doc, self.garden, [(180, 120)] * 10, "Dense")
+        target = next(d for d in doc["devices"] if d["label"] == "Dense 0")   # off, not dimmable
+        self.ha.states["light.rebound"] = {"state": "off", "attributes": {}}
+        rebound = copy.deepcopy(doc)
+        dev = next(d for d in rebound["devices"] if d["id"] == target["id"])
+        dev["entity_id"], dev["label"] = "light.rebound", "Rebound lamp"
+        pick = "document.querySelector('.dcp-picker [data-pick=\"' + arguments[0] + '\"]').click()"
+        turn_on = """const b = [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]
+                       .find(x => x.textContent.trim() === 'Turn on');
+                     if (b) b.click(); return !!b;"""
+        rebound_shown = lambda x: "Rebound lamp" in x.execute_script(self.LABELS_JS)
+        for when in ("picker open", "sheet open"):
+            with self.subTest(when=when):
+                self._republish(doc)
+                self.call.reset_mock()
+                b = self._phone()
+                b.get(self.live_server_url + reverse("device_control"))
+                wait = WebDriverWait(b, 20)
+                wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+                wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-cluster"))
+                self._open_biggest_cluster(b, wait)
+                if when == "picker open":
+                    # The plan changes while the picker is open; the poll sees it.
+                    self._republish(rebound)
+                    wait.until(rebound_shown)
+                    stale = b.find_elements(By.CSS_SELECTOR, ".dcp-picker")
+                    if stale:   # the old code left it open: act through it
+                        b.execute_script(pick, target["id"])
+                        if b.find_elements(By.CSS_SELECTOR, ".dcp-panel"):
+                            b.execute_script(turn_on)
+                        time.sleep(1)
+                    self.call.assert_not_called()
+                    self.assertFalse(stale, "the picker outlived its plan")
+                else:
+                    # The device's sheet is open from the picker; the plan
+                    # changes and the guest acts before the poll sees it.
+                    b.execute_script(pick, target["id"])
+                    wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+                    self._republish(rebound)
+                    acted = b.execute_script(turn_on)
+                    # Either the 409 (stale revision) reloads the plan, or the
+                    # poll got there first and closed the sheet.
+                    wait.until(rebound_shown)
+                    self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-panel"), acted)
+                time.sleep(1)
+                self.call.assert_not_called()
+                self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-picker, .dcp-sheet-back"))
+
+    def _square_room(self, doc, floor, name, x0, y0, side):
+        pts = [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)]
+        vs = [{"id": U(), "floor": floor, "x": x, "y": y} for x, y in pts]
+        es = [{"id": U(), "floor": floor, "v1": vs[k]["id"], "v2": vs[(k + 1) % 4]["id"], "kind": "wall"}
+              for k in range(4)]
+        doc["vertices"] += vs
+        doc["edges"] += es
+        doc["rooms"].append({"id": U(), "floor": floor, "name": name, "outdoor": False,
+                             "loop": [{"edge": e["id"], "reversed": False} for e in es]})
+
+    def test_zooming_into_a_room_shows_none_of_another_rooms_pins(self):
+        """Reviewer: room zoom pulled pins from other rooms into view (they
+        were clamped to the stage edge or counted in a cluster). Two
+        well-separated rooms: zoomed into either, only its own pins show,
+        and no cluster counts the other room's devices."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        floor = U()
+        for f in doc["floors"]:
+            f["order"] += 1
+        doc["floors"].insert(0, {"id": floor, "name": "Annex", "order": 0, "kind": "indoor"})
+        self._square_room(doc, floor, "Den", 0, 0, 100)
+        self._square_room(doc, floor, "Studio", 400, 0, 100)
+        den = self._add_lights(doc, floor, [(30, 30), (70, 30), (50, 70), (50, 50), (50, 50)], "Den")
+        studio = self._add_lights(doc, floor, [(430, 30), (470, 30), (450, 70), (450, 50), (450, 50)], "Studio")
+        self._republish(doc)
+        for mine, other in ((den, studio), (studio, den)):
+            with self.subTest(room=mine[0].split()[0]):
+                b = self._phone()
+                b.get(self.live_server_url + reverse("device_control"))
+                wait = WebDriverWait(b, 15)
+                # On the Annex floor (its tab, if it isn't the one shown).
+                wait.until(lambda x: x.execute_script(
+                    "const sel = '.dcp-btn.dot[aria-label^=\"' + arguments[0] + '\"]';"
+                    "if (document.querySelector(sel)) return true;"
+                    "const t = [...document.querySelectorAll('#dc-plan button')].find(e => e.textContent.trim() === 'Annex');"
+                    "if (t) t.click(); return false;", mine[0]))
+                r = b.execute_script(
+                    "return document.querySelector('.dcp-btn.dot[aria-label^=\"' + arguments[0] + '\"]').getBoundingClientRect().toJSON()",
+                    mine[0])
+                b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+                wait.until(lambda x: x.execute_script("return !!document.querySelector('.dcp-layer .dcp-btn:not(.dot)')"))
+                hits = b.execute_script(self.HIT_JS)
+                self.assert_hit_boxes(hits)
+                shown = " | ".join(h["label"] for h in hits)
+                for name in other:
+                    self.assertNotIn(name, shown)
+                # Each of this room's devices is shown, alone or in a count.
+                for name in mine:
+                    self.assertIn(name, shown)
+                if os.environ.get("DC_SHOTS") and mine is den:
+                    b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "phone-390-zoom-den-only.png"))

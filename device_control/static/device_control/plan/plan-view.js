@@ -724,6 +724,19 @@
             b.style.display = '';
             items.push({ el: b, sx: T.x(p.x), sy: T.y(p.y), pin: b.classList.contains('dcp-btn') });
         });
+        // Kept inside the card (the stage), in layer coordinates.
+        var st = ui.stage.getBoundingClientRect(), lr = T.rect;
+        var bounds = { l: st.left - lr.left, t: st.top - lr.top, r: st.right - lr.left, b: st.bottom - lr.top };
+        // A zoomed room shows only what is in its view: pins off screen (in
+        // other rooms) are left out before the layout, so they are never
+        // clamped to the edge or counted in a cluster.
+        if (zoomRoom) {
+            items = items.filter(function (i) {
+                var shown = i.sx >= bounds.l && i.sx <= bounds.r && i.sy >= bounds.t && i.sy <= bounds.b;
+                if (!shown) i.el.style.display = 'none';
+                return shown;
+            });
+        }
         var pins = items.filter(function (i) { return i.pin; });
         // Phone overview: dots inside rooms take no taps (the room is the
         // target); they are obstacles a loose dot's hit area must stay off.
@@ -732,10 +745,7 @@
         var fixed = pins.filter(function (i) { return tappable.indexOf(i) < 0; })
             .map(function (i) { return { sx: i.sx, sy: i.sy, h: 0 }; });
         tappable.forEach(function (i) { i.h = overview ? LOOSE_HIT / 2 : size / 2; });
-        // Kept inside the card (the stage), in layer coordinates.
-        var st = ui.stage.getBoundingClientRect(), lr = T.rect;
-        var units = arrange(tappable, fixed,
-            { l: st.left - lr.left, t: st.top - lr.top, r: st.right - lr.left, b: st.bottom - lr.top });
+        var units = arrange(tappable, fixed, bounds);
         units.forEach(function (u) {
             // One device drawn twice close together (a shade over two windows)
             // is one pin, not a cluster.
@@ -1020,6 +1030,21 @@
         }
     }
 
+    // Open sheets (the picker, More controls) hold the devices they were
+    // drawn from; a new plan closes them all.
+    var sheets = [];
+    function trackSheet(done) {
+        sheets.push(done);
+        return function () {
+            var i = sheets.indexOf(done);
+            if (i >= 0) sheets.splice(i, 1);
+            done();
+        };
+    }
+    function closeSheets() {
+        sheets.splice(0).forEach(function (done) { done(); });
+    }
+
     function closePanel() {
         if (!openPanel) return;
         openPanel.anchor.classList.remove('selected');
@@ -1034,7 +1059,10 @@
         else if (action === 'off') s.state = 'off';
         busy[d.id] = Date.now() + 4000;
         repaint();
-        return post(URLS.action, { device_id: d.id, plan_revision: plan.revision, action: action, value: value })
+        // Always the revision this device was drawn from, never the current
+        // one: a sheet left open across a plan change gets a 409, not a
+        // command to whatever the device ID is bound to now.
+        return post(URLS.action, { device_id: d.id, plan_revision: d._rev, action: action, value: value })
             .then(function (j) {
                 if (j._status === 409 && j.stale) {
                     toast('Plan updated, try again');
@@ -1082,7 +1110,8 @@
             var btn = el('button', 'dcp-floor-off', 'Turn off ' + lc(name) + ' lights');
             btn.type = 'button';
             btn.disabled = !lightsOnFloor(floorId, true).length;
-            btn.addEventListener('click', function () { floorOff(btn); });
+            var rev = plan.revision;   // the plan this button was drawn from
+            btn.addEventListener('click', function () { floorOff(btn, rev); });
             c.appendChild(btn);
         }
         var left = plan.devices.filter(function (d) { return d.kind === 'light' && d.floor === floorId && !d.in_floor_off; });
@@ -1130,10 +1159,10 @@
         return d.label;
     }
 
-    function floorOff(btn) {
+    function floorOff(btn, rev) {
         btn.disabled = true;
         btn.textContent = 'Turning off…';
-        post(URLS.floorOff, { floor_id: floorId, plan_revision: plan.revision }).then(function (j) {
+        post(URLS.floorOff, { floor_id: floorId, plan_revision: rev }).then(function (j) {
             if (j._status === 409 && j.stale) { toast('Plan updated, try again'); return loadPlan(); }
             if (j.failed && j.failed.length) toast("Couldn't turn off: " + j.failed.join(', '));
             else if (j.skipped && j.skipped.length) toast('Not responding right now: ' + j.skipped.join(', '));
@@ -1202,7 +1231,7 @@
         sh.appendChild(el('p', 'dcp-sheet-foot', "Tap a light to switch it. Tap a light that's on to dim it."));
         back.appendChild(sh);
         document.body.appendChild(back);
-        function done() { closePanel(); back.remove(); document.removeEventListener('keydown', esc); }
+        var done = trackSheet(function () { closePanel(); back.remove(); document.removeEventListener('keydown', esc); });
         function esc(e) { if (e.key === 'Escape') done(); }
         close.addEventListener('click', done);
         back.addEventListener('click', function (e) { if (e.target === back) done(); });
@@ -1226,7 +1255,7 @@
         head.appendChild(close);
         sh.appendChild(head);
         sh.appendChild(el('p', 'dcp-sheet-sub', 'These are too close together to tap one by one. Pick one.'));
-        function done() { back.remove(); document.removeEventListener('keydown', esc); }
+        var done = trackSheet(function () { back.remove(); document.removeEventListener('keydown', esc); });
         function esc(e) { if (e.key === 'Escape') done(); }
         ds.forEach(function (d) {
             var row = el('button', 'dcp-sheet-row dcp-pick-row');
@@ -1297,6 +1326,7 @@
 
     function loadPlan() {
         closePanel();
+        closeSheets();
         return fetch(URLS.plan + (PREVIEW ? '?preview=1' : ''), { credentials: 'same-origin' })
             .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
             .then(function (j) {
@@ -1307,7 +1337,7 @@
                 }
                 plan = j;
                 devById = {};
-                plan.devices.forEach(function (d) { devById[d.id] = d; });
+                plan.devices.forEach(function (d) { d._rev = j.revision; devById[d.id] = d; });
                 roomCache = {};
                 states = {};
                 if (!ui.stage || !root.contains(ui.stage)) buildShell();
