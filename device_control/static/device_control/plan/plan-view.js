@@ -100,6 +100,16 @@
         return !!s && (s.state === 'missing' || s.state === 'unavailable' || s.state === 'offline' ||
             s.state === 'needs_permission');
     }
+    // Not yet known: no state read since the plan loaded (or HA says
+    // "unknown"). Never treated as off: the pin draws as loading, a tap
+    // opens its sheet without switching anything, and the sheet offers no
+    // on/off action until the state arrives.
+    function pending(id) {
+        var s = states[id];
+        if (isDead(id)) return false;
+        if (!s || !s.state) return !haDown;
+        return s.state === 'unknown';
+    }
     function lightsOnFloor(fid, inFloorOffOnly) {
         return plan.devices.filter(function (d) {
             return d.kind === 'light' && d.floor === fid && isOn(d.id) &&
@@ -526,6 +536,7 @@
         // Shades stay neutral: open/closed isn't "on" (the title says which).
         b.classList.toggle('on', on && !dead && d.kind !== 'shade');
         b.classList.toggle('dead', dead);
+        b.classList.toggle('pending', !st && pending(d.id));
         var dim = d.kind === 'light' && on && s.dimmable && s.brightness != null;
         b.classList.toggle('dim', !!dim);
         var lvl = b.querySelector('.dcp-ring .lvl');
@@ -538,7 +549,8 @@
 
     function stateText(d) {
         var s = states[d.id];
-        if (!s) return haDown ? 'Not responding right now' : '';
+        if (!s || !s.state) return haDown ? 'Not responding right now' : 'Checking…';
+        if (s.state === 'unknown') return 'State unknown';
         if (s.state === 'missing' || s.state === 'unavailable' || s.state === 'offline') return 'Not responding right now';
         if (s.state === 'needs_permission') return 'Needs permission';
         if (d.kind === 'shade') {
@@ -801,6 +813,7 @@
         var ds = c._devices.map(function (id) { return devById[id]; }).filter(Boolean);
         var on = ds.filter(function (d) { return d.kind !== 'shade' && isOn(d.id); }).length;
         c.classList.toggle('on', on > 0);
+        c.classList.toggle('pending', !on && ds.some(function (d) { return pending(d.id); }));
         var what = ds.length + ' devices here: ' + ds.map(function (d) { return d.label; }).join(', ') +
             (on ? ' (' + on + ' on)' : '');
         c.setAttribute('aria-label', what);
@@ -866,7 +879,7 @@
             return;
         }
         var s = states[d.id] || {};
-        if (d.kind === 'shade') return showPanel(d, b);
+        if (d.kind === 'shade' || pending(d.id)) return showPanel(d, b);
         if (d.kind === 'light') {
             if (!isOn(d.id)) {
                 act(d, 'on', null);
@@ -904,6 +917,12 @@
                 b.addEventListener('click', function () { act(d, x[1], null); });
                 p.appendChild(b);
             });
+            return;
+        }
+        if (pending(d.id) || isDead(d.id)) {
+            // No on/off action until the state is known (fillPanel runs
+            // again when it arrives).
+            p.appendChild(el('div', 'dcp-panel-value dcp-panel-wait', stateText(d)));
             return;
         }
         var on = isOn(d.id), pct = on ? (s.brightness != null ? s.brightness : 100) : 0;
@@ -1093,23 +1112,33 @@
         if (!floorId) return;
         var name = floorName(floorId);
         var on = lightsOnFloor(floorId);
+        var waiting = function (fid, inFloorOffOnly) {
+            return plan.devices.some(function (d) {
+                return d.kind === 'light' && d.floor === fid && pending(d.id) &&
+                    (inFloorOffOnly == null || d.in_floor_off === inFloorOffOnly);
+            });
+        };
         var head = el('div', 'dcp-sum-head');
         var dot = el('span', 'dcp-sum-dot' + (on.length ? ' on' : ''));
         head.appendChild(dot);
+        // Unknown isn't off: no "All lights off" until every light is known.
         head.appendChild(el('span', '', on.length ? on.length + (on.length === 1 ? ' light on, ' : ' lights on, ') + lc(name)
-            : 'All lights off, ' + lc(name)));
+            : waiting(floorId) ? 'Checking lights, ' + lc(name) + '…' : 'All lights off, ' + lc(name)));
         c.appendChild(head);
         var others = floorsOf(group).filter(function (f) { return f.id !== floorId; });
         if (others.length) {
             c.appendChild(el('div', 'dcp-sum-sub', 'Other floors: ' + others.map(function (f) {
-                return lc(f.name).replace(/ floor$/, '') + ' ' + lightsOnFloor(f.id).length;
+                var n = lightsOnFloor(f.id).length;
+                return lc(f.name).replace(/ floor$/, '') + ' ' + (!n && waiting(f.id) ? '…' : n);
             }).join(' · ')));
         }
         var targets = plan.devices.filter(function (d) { return d.kind === 'light' && d.floor === floorId && d.in_floor_off; });
         if (targets.length) {
             var btn = el('button', 'dcp-floor-off', 'Turn off ' + lc(name) + ' lights');
             btn.type = 'button';
-            btn.disabled = !lightsOnFloor(floorId, true).length;
+            // The server reads each light before switching it off, so a light
+            // whose state isn't known yet keeps the button available.
+            btn.disabled = !lightsOnFloor(floorId, true).length && !waiting(floorId, true);
             var rev = plan.revision;   // the plan this button was drawn from
             btn.addEventListener('click', function () { floorOff(btn, rev); });
             c.appendChild(btn);
@@ -1340,6 +1369,7 @@
                 plan.devices.forEach(function (d) { d._rev = j.revision; devById[d.id] = d; });
                 roomCache = {};
                 states = {};
+                root.dataset.states = 'loading';
                 if (!ui.stage || !root.contains(ui.stage)) buildShell();
                 if (!floorsOf(group).length) group = floorsOf('indoor').length ? 'indoor' : 'outside';
                 pickDefaultFloor();
@@ -1359,16 +1389,20 @@
             return r.json().catch(function () { return {}; }).then(function (j) { return { r: r, j: j }; });
         }).then(function (x) {
             if (x.r.status === 409) return loadPlan();
-            if (!x.r.ok) { haDown = true; repaint(); return; }
+            if (!x.r.ok) { haDown = true; root.dataset.states = 'down'; repaint(); return; }
             haDown = false;
             var now = Date.now();
             Object.keys(x.j.states || {}).forEach(function (id) {
                 if ((busy[id] || 0) > now) return;
                 states[id] = x.j.states[id];
             });
+            // Tests (and anything else) can wait on this: the states for
+            // this plan revision have arrived.
+            root.dataset.states = 'ready';
+            root.dataset.statesRev = String(plan.revision);
             repaint();
             refreshSheetStates();
-        }).catch(function () { haDown = true; repaint(); });
+        }).catch(function () { haDown = true; root.dataset.states = 'down'; repaint(); });
     }
 
     function visible() {

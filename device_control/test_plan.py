@@ -2758,7 +2758,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
         self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
-        b.get(self.live_server_url + reverse("device_control"))
+        self._open_guest(b)
         wait = WebDriverWait(b, 15)
         wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn').length > 0"))
         inside = b.execute_script(
@@ -2866,6 +2866,20 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                             abs(a["cy"] - b2["cy"]) - (a["h"] + b2["h"]) / 2)
                 self.assertGreaterEqual(apart, gap - 0.5, "hit areas closer than %d px: %s / %s" % (gap, a, b2))
 
+    STATES_READY_JS = ("const r = document.getElementById('dc-plan');"
+                       " return !!r && r.dataset.states === 'ready';")
+
+    def _open_guest(self, b, timeout=15):
+        """Load the guest page and wait until the first HA state response has
+        been applied. Every test that measures or taps pins goes through
+        here: before the states arrive a pin is "checking" (a tap opens its
+        sheet and switches nothing), and a fixture device that isn't in
+        FakeHA turns "not responding" when they land, so measuring or
+        tapping earlier races that response."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b.get(self.live_server_url + reverse("device_control"))
+        WebDriverWait(b, timeout).until(lambda x: x.execute_script(self.STATES_READY_JS))
+
     def _phone(self):
         b = self.browser
         b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
@@ -2891,7 +2905,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         d = store.ensure_draft()
         store.publish(store.save_draft(doc, d.revision).revision)
         b = self._phone()
-        b.get(self.live_server_url + reverse("device_control"))
+        self._open_guest(b)
         wait = WebDriverWait(b, 15)
         wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
         wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-btn.dot.loose').length == 5"))
@@ -2919,7 +2933,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
         b = self._phone()
-        b.get(self.live_server_url + reverse("device_control"))
+        self._open_guest(b)
         wait = WebDriverWait(b, 15)
         wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn.dot').length > 0"))
         # Tap the room under a dot (dots inside rooms take no taps).
@@ -3041,7 +3055,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                     d = store.ensure_draft()
                     store.publish(store.save_draft(doc, d.revision).revision)
                     b = self._phone()
-                    b.get(self.live_server_url + reverse("device_control"))
+                    self._open_guest(b)
                     wait = WebDriverWait(b, 15)
                     if where == "overview":
                         wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
@@ -3135,7 +3149,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 self._republish(doc)
                 self.call.reset_mock()
                 b = self._phone()
-                b.get(self.live_server_url + reverse("device_control"))
+                self._open_guest(b)
                 wait = WebDriverWait(b, 20)
                 wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
                 wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-cluster"))
@@ -3196,7 +3210,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         for mine, other in ((den, studio), (studio, den)):
             with self.subTest(room=mine[0].split()[0]):
                 b = self._phone()
-                b.get(self.live_server_url + reverse("device_control"))
+                self._open_guest(b)
                 wait = WebDriverWait(b, 15)
                 # On the Annex floor (its tab, if it isn't the one shown).
                 wait.until(lambda x: x.execute_script(
@@ -3219,3 +3233,86 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                     self.assertIn(name, shown)
                 if os.environ.get("DC_SHOTS") and mine is den:
                     b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "phone-390-zoom-den-only.png"))
+
+    def test_a_tap_before_the_first_states_switches_nothing(self):
+        """Reviewer: a tap before the first state response treated "unknown"
+        as off and sent Turn on. Until a device's state is known its pin is
+        neutral ("checking"), a tap opens its sheet with no on/off action
+        and sends nothing, and the floor summary doesn't claim the lights
+        are off. When the states arrive the open sheet fills in and taps
+        behave as the legend says again."""
+        import threading
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        floor = doc["floors"][0]["id"]
+        lamp = U()
+        doc["devices"].append({"id": lamp, "entity_id": "light.reading", "label": "Reading lamp", "icon": None,
+                               "kind": "light", "floor": floor, "counts_as": "inside", "in_floor_off": True,
+                               "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": lamp, "floor": floor, "x": 100, "y": 100})
+        self.ha.states["light.reading"] = {"state": "off", "attributes": {}}
+        self._republish(doc)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def held(*a, **k):
+            gate.wait(30)
+            return self.ha(*a, **k)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=held)
+        p.start()
+        self.addCleanup(p.stop)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))   # not _open_guest: the states are held
+        wait = WebDriverWait(b, 15)
+        dot = '.dcp-btn.dot[aria-label^="Reading lamp"]'
+        full = '.dcp-layer .dcp-btn:not(.dot)[aria-label^="Reading lamp"]'
+        rect = "return document.querySelector(arguments[0]).getBoundingClientRect().toJSON()"
+        wait.until(lambda x: x.execute_script("return !!document.querySelector(arguments[0])", dot))
+        self.assertEqual(b.execute_script("return document.getElementById('dc-plan').dataset.states"), "loading")
+        cls = b.execute_script("return document.querySelector(arguments[0]).className", dot).split()
+        self.assertIn("pending", cls)
+        self.assertNotIn("on", cls)
+        head = b.execute_script("return document.querySelector('.dcp-sum-head').textContent")
+        self.assertIn("Checking lights", head)
+        self.assertNotIn("All lights off", head)
+        self.assertFalse(b.execute_script("return document.querySelector('.dcp-floor-off').disabled"))
+        # Zoom into the room and tap the lamp: its sheet, no command.
+        r = b.execute_script(rect, dot)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        wait.until(lambda x: x.execute_script("return !!document.querySelector(arguments[0])", full))
+        self.assertIn("pending", b.execute_script("return document.querySelector(arguments[0]).className", full).split())
+        r = b.execute_script(rect, full)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Reading lamp")
+        panel = b.execute_script("return document.querySelector('.dcp-panel').textContent")
+        self.assertIn("Checking", panel)
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-panel-btn, .dcp-panel .dcp-slider"))
+        time.sleep(1)
+        self.call.assert_not_called()
+        # The states arrive: the open sheet offers the action, and a tap on
+        # the (off) lamp turns it on as the legend says.
+        gate.set()
+        wait.until(lambda x: x.execute_script(self.STATES_READY_JS))
+        wait.until(lambda x: x.execute_script(
+            "return [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')].some(e => e.textContent.trim() === 'Turn on')"))
+        self.call.assert_not_called()
+        self.assertNotIn("pending", b.execute_script("return document.querySelector(arguments[0]).className", full).split())
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        wait.until(lambda x: not x.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+        r = b.execute_script(rect, full)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.reading"))
+
+
+class GuestBrowserTestLoadsTests(TestCase):
+    """Every guest browser test loads the page through _open_guest (which
+    waits for the first states), except the one that holds them back."""
+
+    def test_guest_page_loads_go_through_the_helper(self):
+        src = open(__file__, encoding="utf-8").read()
+        body = src.split("class GuestPhoneBrowserTests", 1)[1].split("class GuestBrowserTestLoadsTests", 1)[0]
+        raw = [ln.strip() for ln in body.splitlines() if 'reverse("device_control")' in ln and ".get(" in ln]
+        self.assertEqual(len(raw), 2, raw)   # _open_guest itself, and the held-states test
+        self.assertTrue(any("states are held" in ln for ln in raw), raw)

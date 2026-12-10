@@ -114,6 +114,9 @@
     box-shadow: 0 0 0 3px rgba(120, 184, 255, .25), 0 0 30px 6px rgba(120, 184, 255, .25);
 }
 .dcp-btn.dead { border-style: dashed; opacity: .6; background: #0f1625; box-shadow: none; }
+/* state not known yet: neutral, neither on nor off */
+.dcp-btn.pending, .dcp-cluster.pending { background: #1a2335; color: #7d8aa3; border-color: #34405a; box-shadow: none; }
+.dcp-btn.pending .dcp-ring { display: none; }
 .dcp-btn.selected { z-index: 2; }
 /* the tapped pin: a white ring just outside the brightness ring */
 .dcp-btn.selected::after {
