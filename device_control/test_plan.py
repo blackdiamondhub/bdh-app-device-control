@@ -26,6 +26,7 @@ from .device_config import get_all_entity_ids
 from .models import Plan, PlanCounter, PlanMedia, PlanRevision
 from .plan import archive, imaging, schema, store
 from .plan import media as plan_media
+from .plan import reach as plan_reach
 
 
 def U():
@@ -609,26 +610,134 @@ class GuestSetTests(PlanTestBase):
         doc["pins"] = [p for p in doc["pins"] if p["device"] != shade]
         self.assertIn(shade, store.guest_devices(doc))
         self.assertNotIn(shade, [x["device_id"] for x in
-                                 store.publish_check(doc, None, {})["not_placed"]])
+                                 store.publish_check(doc, None, [])["not_placed"]])
         for o in doc["openings"]:
             o["device"] = None
         self.assertNotIn(shade, store.guest_devices(doc))
-    def test_publish_check_lists_lost_access(self):
-        catalog = {CATALOG_LIGHT: "Main Lights", "light.kitchen": "Kitchen"}
-        check = store.publish_check(self.doc, None, catalog, live_entity_ids={CATALOG_LIGHT})
-        self.assertEqual([x["entity_id"] for x in check["losing_access"]], ["light.kitchen"])
+
+    def test_publish_check_rows(self):
+        check = store.publish_check(self.doc, None, [], live_entity_ids={CATALOG_LIGHT})
         self.assertEqual([x["device_id"] for x in check["not_linked"]], [self.p.dev["unlinked"]])
         self.assertEqual([x["device_id"] for x in check["not_placed"]], [self.p.dev["nopin"]])
         self.assertIn("light.in_more", [x["entity_id"] for x in check["broken_links"]])
-        # Against a published plan: the shade loses its pin and its window,
-        # and isn't in More controls.
+
+
+def card(eid, name, room=None):
+    c = {"entity_id": eid, "name": name}
+    if room:
+        c["room"] = room
+    return c
+
+
+# A Controls catalog in the shape of device_config.TABS, small enough to
+# reason about: the plan's fixture binds CATALOG_LIGHT, cover.living_shade,
+# CATALOG_SWITCH (hidden) and the deck heater switch.
+REACH_TABS = [
+    {"key": "scenes", "label": "Scenes", "devices": {}},
+    {"key": "lights", "label": "Lights", "devices": {
+        "Bedroom": [card(CATALOG_LIGHT, "Main Lights")],
+        "Kitchen": [card("light.kitchen", "Kitchen pendants")]}},
+    {"key": "shades", "label": "Shades", "devices": {
+        "Living": [card("cover.living_shade", "Shade"), card("cover.office_shade", "Office shade")]}},
+    {"key": "deck", "label": "Deck", "devices": {
+        "Deck": [card("switch.patio_deck_heaters", "Heaters")]}},
+    {"key": "tvs", "label": "TVs", "devices": {
+        "Living": [card(CATALOG_SWITCH, "TV socket", room="Living")],
+        "Office": [card("switch.office_tv", "TV", room="Office")]}},
+]
+
+
+class ReachTests(PlanTestBase):
+    """One rule decides what guests reach, before and after a publish: the
+    plan's guest set plus the catalog cards it leaves visible, every kind
+    (reviewer finding 2), and the same rule decides which cards the page
+    shows (finding 3)."""
+
+    def lost(self, current, draft, tabs=REACH_TABS):
+        return [x["entity_id"] for x in store.publish_check(draft, current, tabs)["losing_access"]]
+
+    def test_first_publish_loses_the_old_lights_tab_but_not_other_tabs(self):
+        """With a plan the Lights tab is the plan, so an unbound catalog
+        light is lost. The unbound shade and TV keep their tabs; the bound
+        hidden TV switch is lost."""
+        self.assertEqual(self.lost(None, self.doc), ["light.kitchen", CATALOG_SWITCH])
+
+    def test_an_unbound_shade_is_not_lost(self):
+        """A shade the draft stops binding goes back to its Shades card."""
+        draft = self.p.build()
+        draft["devices"] = [d for d in draft["devices"] if d["id"] != self.p.dev["shade"]]
+        draft["pins"] = [p for p in draft["pins"] if p["device"] != self.p.dev["shade"]]
+        for o in draft["openings"]:
+            o["device"] = None
+        self.assertEqual(self.lost(self.doc, draft), [])
+        self.assertIn("cover.living_shade", plan_reach.reachable(REACH_TABS, draft))
+
+    def test_an_unpinned_bound_shade_is_lost(self):
         draft = self.p.build()
         draft["pins"] = [p for p in draft["pins"] if p["device"] != self.p.dev["shade"]]
         for o in draft["openings"]:
             o["device"] = None
-        check = store.publish_check(draft, self.doc, catalog)
-        self.assertEqual([x["entity_id"] for x in check["losing_access"]], ["cover.living_shade"])
-        self.assertEqual(check["broken_links"], [])
+        self.assertEqual(self.lost(self.doc, draft), ["cover.living_shade"])
+
+    def test_a_hidden_deck_heater_is_lost(self):
+        """The heater's Deck card went when the plan bound it; hiding it now
+        leaves guests no way to reach it."""
+        draft = self.p.build()
+        device_by(draft, self.p.dev["heater"])["hidden"] = True
+        self.assertEqual(self.lost(self.doc, draft), ["switch.patio_deck_heaters"])
+        self.assertNotIn("deck", [t["key"] for t in plan_reach.tabs_for(REACH_TABS, draft)])
+
+    def test_a_bound_tv_switch_leaves_the_tvs_tab_and_is_lost_if_hidden(self):
+        draft = self.p.build()
+        tv = device_by(draft, self.p.dev["light"])
+        tv["entity_id"], tv["kind"] = "switch.office_tv", "switch"
+        keys = [t["key"] for t in plan_reach.tabs_for(REACH_TABS, draft)]
+        # Both TV cards are now bound (the other one is the hidden switch),
+        # so the TVs tab goes.
+        self.assertNotIn("tvs", keys)
+        self.assertIn("switch.office_tv", plan_reach.reachable(REACH_TABS, draft))
+        self.assertEqual(self.lost(self.doc, draft), [])  # still reachable: its pin
+        tv["hidden"] = True
+        self.assertIn("switch.office_tv", self.lost(self.doc, draft))
+
+    def test_unbound_cards_stay_and_an_empty_tab_disappears(self):
+        keys = {t["key"]: t for t in plan_reach.tabs_for(REACH_TABS, self.doc)}
+        self.assertEqual(list(keys), ["scenes", "lights", "shades", "tvs"])  # deck: all bound
+        self.assertEqual([d["entity_id"] for ds in keys["shades"]["devices"].values() for d in ds],
+                         ["cover.office_shade"])
+        self.assertEqual([d["entity_id"] for ds in keys["tvs"]["devices"].values() for d in ds],
+                         ["switch.office_tv"])
+        self.assertEqual(plan_reach.tabs_for(REACH_TABS, None), REACH_TABS)
+
+    def test_every_kind_counts(self):
+        """Fans, heaters and switches in the guest set are reachable, not
+        only lights and shades."""
+        r = plan_reach.reachable(REACH_TABS, self.doc)
+        self.assertIn("switch.patio_deck_heaters", r)
+        self.assertIn("cover.living_shade", r)
+        self.assertIn("light.in_more", r)
+        self.assertNotIn(CATALOG_SWITCH, r)  # bound and hidden
+
+    def test_the_real_catalog_has_no_bound_card_left(self):
+        """Every visible card in the shipped catalog is one the old routes
+        will serve: none is bound by the plan."""
+        from .device_config import TABS
+        bound = store.bound_entities(self.doc)
+        for t in plan_reach.tabs_for(TABS, self.doc):
+            if t["key"] == plan_reach.PLAN_TAB:
+                continue
+            for ds in t["devices"].values():
+                for d in ds:
+                    self.assertNotIn(d["entity_id"], bound, t["key"])
+
+    def test_signature_changes_with_ownership(self):
+        sig = lambda doc: plan_reach.tabs_signature(REACH_TABS, doc)  # noqa: E731
+        none, plan = sig(None), sig(self.doc)
+        self.assertNotEqual(none, plan)
+        draft = self.p.build()
+        device_by(draft, self.p.dev["light"])["entity_id"] = "switch.office_tv"
+        self.assertNotEqual(sig(draft), plan)
+        self.assertEqual(sig(self.p.build()), plan)  # deterministic
 
 
 class PublishCheckApiTests(PlanTestBase):
@@ -645,10 +754,10 @@ class PublishCheckApiTests(PlanTestBase):
         self.publish_doc()
 
     def check(self, draft, live=LIVE, down=False):
-        store.save_draft(draft, store.ensure_draft().revision)
+        d = store.save_draft(draft, store.ensure_draft().revision)
         ha = FakeHA({e: on() for e in live}, down=down)
         with patch("device_control.plan_views.get_entity_states", side_effect=ha):
-            r = self.client.get(reverse("device_control_plan_publish_check"))
+            r = self.client.get(reverse("device_control_plan_publish_check"), {"revision": d.revision})
         self.assertEqual(r.status_code, 200, r.content)
         return r.json()
 
@@ -686,6 +795,44 @@ class PublishCheckApiTests(PlanTestBase):
         c = self.check(self.clean(), down=True)
         self.assertFalse(c["ha_ok"])
         self.assertEqual(c["broken_links"], [])
+
+    def test_two_windows_publish_only_what_was_reviewed(self):
+        """Window A saved revision N; window B then saved N+1. A's check for
+        N is refused (409, with the newer revision), and A's Publish for N
+        is refused, so the draft A never reviewed isn't published (reviewer
+        finding 1)."""
+        url = reverse("device_control_plan_publish_check")
+        a = store.save_draft(self.clean(), store.ensure_draft().revision)
+        other = self.clean()
+        device_by(other, self.p.dev["light"])["label"] = "Renamed in window B"
+        b = store.save_draft(other, a.revision)
+        with patch("device_control.plan_views.get_entity_states", side_effect=FakeHA()):
+            r = self.client.get(url, {"revision": a.revision})
+            self.assertEqual(r.status_code, 409, r.content)
+            self.assertEqual(r.json()["current_revision"], b.revision)
+            self.assertEqual(self.client.get(url).status_code, 400)
+            self.assertEqual(self.client.get(url, {"revision": "x"}).status_code, 400)
+            before = store.published().revision
+            r = self.post("device_control_plan_publish", {"draft_revision": a.revision})
+            self.assertEqual(r.status_code, 409, r.content)
+            self.assertEqual(store.published().revision, before)
+            # B, which reviewed N+1, can.
+            self.assertEqual(self.client.get(url, {"revision": b.revision}).status_code, 200)
+            r = self.post("device_control_plan_publish", {"draft_revision": b.revision})
+            self.assertEqual(r.status_code, 200, r.content)
+
+    def test_editor_publishes_the_revision_it_checked(self):
+        """The editor asks the check for its own saved revision and sends
+        that same revision to Publish, never the one the check returns."""
+        js = open(os.path.join(os.path.dirname(__file__), "static", "device_control", "plan",
+                               "fps", "js", "bdh-editor.js"), encoding="utf-8").read()
+        body = js[js.index("async function publish("):]
+        body = body[:body.index("\n  async function ", 10) if "\n  async function " in body[10:] else len(body)]
+        body = body[:body.index("\n  function ", 10)] if "\n  function " in body[10:] else body
+        self.assertIn("const reviewed = API.state.revision", body)
+        self.assertIn("'?revision=' + encodeURIComponent(reviewed)", body)
+        self.assertIn("draft_revision: reviewed", body)
+        self.assertNotIn("draft_revision: c.", body)
 
 
 class FakeHA:
@@ -874,6 +1021,10 @@ class GuestApiTests(PlanTestBase):
         self.call.assert_not_called()
         # The admin can.
         admin_client(self)
+        self.assertEqual(self.client.get(reverse("device_control_plan") + "?preview=1").status_code, 200)
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={d.revision}&preview=1")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["states"][new]["state"], "on")
         self.assertEqual(self.act(new, revision=d.revision, preview=True).status_code, 200)
         self.assertEqual(self.called(), ["light.draft_only"])
 
@@ -1289,6 +1440,71 @@ class GuestPageTests(PlanTestBase):
         self.client.logout()
         html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
         self.assertNotIn("plan/plan-view.js", html)
+
+    @staticmethod
+    def shell(html):
+        """What the page shell shows: tab keys, the Lights panel's plan flag
+        and the cards in each other tab."""
+        tabs = re.findall(r'data-tab="([^"]+)"', html)
+        plan = re.search(r'id="panel-lights" class="[^"]*dc-has-plan', html) is not None
+        return tabs, plan
+
+    def test_preview_renders_what_guests_get(self):
+        """Preview of a draft equals the guest page once it's published: the
+        same tabs, the plan on Lights and no Lights badge (bdh-ux: preview
+        showed "Lights 9", the guest view no badge)."""
+        admin = admin_client(self)
+        store.save_draft(self.doc, store.ensure_draft(admin).revision, admin)
+        preview = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.client.logout()
+        self.publish_doc()
+        guest = self.client.get(reverse("device_control")).content.decode()
+        self.assertEqual(self.shell(preview), self.shell(guest))
+        self.assertTrue(self.shell(guest)[1])
+        for html in (preview, guest):
+            self.assertRegex(html, r'id="tabcount-lights" hidden')
+
+    @patch("device_control.views.get_entity_states", return_value={})
+    def test_tab_shell_fingerprint_follows_ownership(self, _states):
+        """The states poll carries the tab shell's fingerprint; it matches a
+        fresh page and changes on publish, re-bind and Remove plan, so a
+        mounted guest page reloads instead of showing cards the server now
+        refuses (reviewer finding 3)."""
+        def page_sig():
+            html = self.client.get(reverse("device_control")).content.decode()
+            return re.search(r'const TABS_SIG = "([0-9a-f]*)"', html).group(1)
+
+        def header():
+            r = self.client.get(reverse("device_control_states"))
+            return r["X-DC-Tabs"]
+
+        seen = []
+        none = header()
+        self.assertEqual(page_sig(), none)
+        seen.append(none)
+        self.publish_doc()
+        self.assertNotIn(header(), seen)
+        self.assertEqual(page_sig(), header())
+        seen.append(header())
+        doc = self.p.build()
+        tv = sorted(e for e in get_all_entity_ids() if e.startswith("switch.")
+                    and e not in store.bound_entities(doc))[0]
+        device_by(doc, self.p.dev["light"])["entity_id"] = tv
+        device_by(doc, self.p.dev["light"])["kind"] = "switch"
+        self.publish_doc(doc)
+        self.assertNotIn(header(), seen)
+        self.assertEqual(page_sig(), header())
+        store.remove()
+        self.assertEqual(header(), none)
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("shellChanged(r)", html)
+
+    def test_fingerprint_is_sent_when_ha_is_down(self):
+        from .ha_client import HAError
+        with patch("device_control.views.get_entity_states", side_effect=HAError("down")):
+            r = self.client.get(reverse("device_control_states"))
+        self.assertEqual(r.status_code, 502)
+        self.assertTrue(r["X-DC-Tabs"])
 
 
 class PlanTabsTests(PlanTestBase):
@@ -1836,6 +2052,49 @@ class ArchiveTests(PlanTestBase):
             self.assertIn("error", r.json(), label)
             self.assertEqual(self.snapshot(), before, label)
 
+    def test_central_directory_is_checked_before_zipfile_parses_it(self):
+        """zipfile reads and parses every central-directory record the end
+        record points at, whatever entry count it declares: a 20 MB upload
+        of tiny records is hundreds of thousands of ZipInfo objects. The
+        end record is checked first and ZipFile never sees these."""
+        import struct
+
+        def crafted(n_records, declared, cd_size=None, zip64=False, disk=0):
+            rec = struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"a"
+            cd = rec * n_records
+            loc = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(cd), 1) if zip64 else b""
+            eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", disk, 0, declared, declared,
+                               len(cd) if cd_size is None else cd_size, 0, 0)
+            return cd + loc + eocd
+
+        cases = {
+            "many entries declared": crafted(2000, 2000),
+            "few declared, huge directory": crafted(2000, 30),
+            "directory bigger than the file": crafted(1, 1, cd_size=10 * 1024 * 1024),
+            "zip64": crafted(1, 1, zip64=True),
+            "multi-disk": crafted(1, 1, disk=1),
+            "too short": b"PK\x05\x06",
+        }
+        before = self.snapshot()
+        with patch.object(archive.zipfile, "ZipFile", side_effect=AssertionError("ZipFile parsed it")):
+            for label, data in cases.items():
+                with self.subTest(label):
+                    with self.assertRaises(archive.ArchiveError):
+                        archive.import_zip(io.BytesIO(data), store.draft().revision)
+        for label, data in cases.items():
+            r = self.do_import(data)
+            self.assertEqual(r.status_code, 400, (label, r.content))
+            self.assertIn("error", r.json(), label)
+        self.assertEqual(self.snapshot(), before)
+        # A real export, with or without a zip comment, still passes the check.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            zf.writestr("plan.json", "{}")
+            zf.comment = b"a zip comment"
+        archive._precheck_directory(io.BytesIO(out.getvalue()))
+        exported = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
+        archive._precheck_directory(io.BytesIO(exported))
+
     def test_export_streams_under_asgi(self):
         """The app runs under uvicorn. Django reads a sync iterator into a
         list before sending it under ASGI; the download must go out a chunk
@@ -2002,6 +2261,69 @@ class AdapterRoundTripTests(TestCase):
         self.assertEqual(Plan.objects.get(state=Plan.DRAFT).updated_at, first.updated_at)
 
 
+class ForkInventoryTests(TestCase):
+    """FORK.md says which Floorplan Studio files are unchanged and which we
+    modified. Checked against the sha256 of each upstream file at the pinned
+    commit (testdata/fps_upstream.json), so the list can't drift again (it
+    called plan-scene.js unchanged after heavy edits)."""
+
+    FPS = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps")
+    NOTICE = "Modified by BlackDiamondHub"
+
+    def setUp(self):
+        import hashlib
+        self.sha = lambda b: hashlib.sha256(b).hexdigest()
+        with open(os.path.join(os.path.dirname(__file__), "testdata", "fps_upstream.json"), encoding="utf-8") as f:
+            self.manifest = json.load(f)
+        with open(os.path.join(self.FPS, "FORK.md"), encoding="utf-8") as f:
+            self.fork = f.read()
+
+    def read(self, rel):
+        with open(os.path.join(self.FPS, *rel.split("/")), "rb") as f:
+            return f.read().replace(b"\r\n", b"\n")
+
+    def test_every_file_is_accounted_for(self):
+        shipped = set()
+        for root, _dirs, files in os.walk(self.FPS):
+            for name in files:
+                shipped.add(os.path.relpath(os.path.join(root, name), self.FPS).replace(os.sep, "/"))
+        known = set(self.manifest["files"]) | set(self.manifest["ours"])
+        self.assertEqual(shipped - known, set(), "file in fps/ missing from testdata/fps_upstream.json")
+        self.assertEqual(known - shipped, set(), "manifest lists a file that isn't shipped")
+        self.assertIn(self.manifest["commit"][:7], self.fork)
+
+    def test_unchanged_files_match_upstream_and_modified_ones_say_so(self):
+        for rel, info in self.manifest["files"].items():
+            with self.subTest(rel):
+                same = self.sha(self.read(rel)) == info["sha256"]
+                if info["status"] == "unchanged":
+                    self.assertTrue(same, f"{rel} changed: mark it modified (header notice, FORK.md, manifest)")
+                else:
+                    self.assertFalse(same, f"{rel} is back to upstream: mark it unchanged")
+                    head = self.read(rel)[:400].decode("utf-8")
+                    self.assertIn(self.NOTICE, head, f"{rel} needs a modified-file notice in its header")
+
+    def test_fork_md_lists_each_file_in_the_right_section(self):
+        unchanged, modified = self.fork.split("## Upstream files, modified")
+        unchanged = unchanged.split("## Upstream files, unchanged")[1]
+        modified = modified.split("## Ours")[0]
+        for rel, info in self.manifest["files"].items():
+            if rel.startswith("defaults/") or rel in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+                continue
+            name = rel.split("/")[-1]
+            listed = lambda text: re.search(r"[`/]" + re.escape(name) + r"`", text) is not None  # noqa: E731
+            with self.subTest(rel):
+                if info["status"] == "unchanged":
+                    self.assertTrue(listed(unchanged))
+                    self.assertFalse(listed(modified))
+                else:
+                    self.assertTrue(listed(modified))
+                    self.assertFalse(listed(unchanged))
+        for rel in self.manifest["ours"]:
+            if rel != "FORK.md":
+                self.assertIn(rel.split("/")[-1], self.fork.split("## Ours")[1])
+
+
 @tag("selenium")
 class EditorBrowserTests(StaticLiveServerTestCase):
     """Bug classes in the editor's own JS, checked in a real browser."""
@@ -2099,3 +2421,193 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                       'Great room and kitchen, 24\\' 6" \\u00d7 31\\' 0", 760 sq ft, 4 walls';
                     return {before, after: size()};""")
                 self.assertEqual(r["before"], r["after"])
+
+    def test_deleting_the_last_placement_keeps_more_controls(self):
+        """A device marked More controls stays in More controls when its last
+        pin or its window is deleted with the keyboard (the generic delete
+        used to drop it). A device not in More controls still goes."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = Doc()
+        doc = b.build()
+        for key in ("light", "shade"):
+            device_by(doc, b.dev[key])["in_more_controls"] = True
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        WebDriverWait(self.browser, 15).until(
+            lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length)"))
+        r = self.browser.execute_script("""
+            const [light, shade, heater] = arguments;
+            const fl = () => Store.S.project.floors.find((f) => (f.items || []).length || (f.openings || []).length);
+            const del = () => window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Delete', bubbles: true}));
+            const pinOf = (dev) => fl().items.find((it) => it.props && it.props.bdh && it.props.bdh.device === dev);
+            for (const dev of [light, shade, heater]) {
+              Store.select('item', pinOf(dev).id); del();
+            }
+            const win = fl().openings.find((o) => o.bdh && o.bdh.shade && o.bdh.shade.device === shade);
+            Store.select('opening', win.id); del();
+            const loose = (Store.S.project.bdhLoose || []).map((l) => l.id);
+            const saved = BDHAdapter.fromFps(Store.S.project, API.state.doc);
+            const dev = (id) => saved.devices.find((x) => x.id === id) || null;
+            return {loose, light: dev(light), shade: dev(shade), heater: dev(heater),
+                    pins: saved.pins.filter((p) => [light, shade, heater].includes(p.device)).length,
+                    windows: saved.openings.filter((o) => o.device === shade).length};
+        """, b.dev["light"], b.dev["shade"], b.dev["heater"])
+        self.assertIn(b.dev["light"], r["loose"])
+        self.assertIn(b.dev["shade"], r["loose"])
+        self.assertEqual((r["pins"], r["windows"]), (0, 0))
+        self.assertTrue(r["light"]["in_more_controls"])
+        self.assertEqual(r["shade"]["kind"], "shade")
+        self.assertTrue(r["shade"]["in_more_controls"])
+        self.assertIsNone(r["heater"])
+
+    def test_attention_lists_what_guests_lose_and_every_api_call_succeeds(self):
+        """The Attention list asks the server what guests lose (the check
+        needs the saved revision; a call without it was silently refused and
+        the list stayed empty). Any editor API call the browser makes in
+        this flow must succeed: a 4xx/5xx from /plan/api/ fails the test."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        p = Doc()
+        pub = p.build()
+        drop = {p.dev["unlinked"], p.dev["nopin"]}
+        pub["devices"] = [d for d in pub["devices"] if d["id"] not in drop]
+        pub["pins"] = [x for x in pub["pins"] if x["device"] not in drop]
+        d = store.ensure_draft()
+        store.publish(store.save_draft(pub, d.revision).revision)
+        draft = copy.deepcopy(pub)
+        gone = p.dev["more"]
+        draft["devices"] = [x for x in draft["devices"] if x["id"] != gone]
+        draft["pins"] = [x for x in draft["pins"] if x["device"] != gone]
+        store.save_draft(draft, store.draft().revision)
+        ha = FakeHA({e: on() for e in PublishCheckApiTests.LIVE})
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha):
+            self.browser.get_log("browser")  # drop earlier tests' entries
+            self.open_editor(1440, 900)
+            WebDriverWait(self.browser, 15).until(
+                lambda br: br.execute_script("return API.state.revision != null && !!(Store.S.project && Store.S.project.floors.length)"))
+            self.browser.execute_script("BDHShell.openAttention()")
+            try:
+                WebDriverWait(self.browser, 10).until(
+                    lambda br: "guests can\u2019t reach (1)" in br.find_element("tag name", "body").text.lower())
+            except Exception:
+                self.fail("Attention list: revision=%r log=%r text=%r" % (
+                    self.browser.execute_script("return API.state.revision"),
+                    [e["message"][:200] for e in self.browser.get_log("browser")],
+                    self.browser.find_element("tag name", "body").text[-800:]))
+            failed = [e["message"] for e in self.browser.get_log("browser")
+                      if "/plan/api/" in e["message"] and "status of" in e["message"]]
+            self.assertEqual(failed, [])
+
+
+@tag("selenium")
+class GuestPhoneBrowserTests(StaticLiveServerTestCase):
+    """The guest plan on a 390 px phone, in a real browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+        from tests.selenium_helpers import get_chrome_options
+        cls.browser = webdriver.Chrome(options=get_chrome_options())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        o = override_settings(DATA_DIR=self.tmp)
+        o.enable()
+        self.addCleanup(o.disable)
+        p = Doc()
+        doc = p.build()
+        self.garden = U()
+        doc["floors"].append({"id": self.garden, "name": "Garden", "order": 3, "kind": "outside"})
+        lamp = U()
+        doc["devices"].append({"id": lamp, "entity_id": "light.garden_path", "label": "Garden path",
+                               "icon": None, "kind": "light", "floor": self.garden, "counts_as": "outside",
+                               "in_floor_off": False, "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": lamp, "floor": self.garden, "x": 60, "y": 40})
+        dimmer = U()
+        doc["devices"].append({"id": dimmer, "entity_id": "light.garden_string", "label": "String lights",
+                               "icon": None, "kind": "light", "floor": self.garden, "counts_as": "outside",
+                               "in_floor_off": False, "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": dimmer, "floor": self.garden, "x": 300, "y": 200})
+        d = store.ensure_draft()
+        store.publish(store.save_draft(doc, d.revision).revision)
+        ha = FakeHA({"light.garden_path": {"state": "off", "attributes": {}},
+                     "light.garden_string": on(**DIMMABLE, brightness=200),
+                     CATALOG_LIGHT: on(**DIMMABLE, brightness=128)})
+        patcher = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        call = patch("device_control.plan_views.call_service", return_value=(True, None))
+        self.call = call.start()
+        self.addCleanup(call.stop)
+
+    def test_a_pin_outside_every_room_is_tappable_on_the_phone_overview(self):
+        """A garden light on an Outside floor with no rooms has no room to
+        zoom into: its dot takes a tap directly (48 px hit area) and opens
+        its sheet. Dots inside rooms stay inert; the room is the target."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        b.get(self.live_server_url + reverse("device_control"))
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn').length > 0"))
+        inside = b.execute_script(
+            "return [...document.querySelectorAll('.dcp-layer .dcp-btn')].map(e => e.className)")
+        self.assertTrue(inside and all("dot" in c and "loose" not in c for c in inside), inside)
+        seg = [e for e in b.find_elements(By.CSS_SELECTOR, ".dcp-seg-btn") if e.text.strip() == "Outside"]
+        self.assertTrue(seg, "no Outside segment")
+        seg[0].click()
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-btn.dot.loose').length == 2"))
+        r = b.execute_script("""
+            const out = [];
+            document.querySelectorAll('.dcp-btn.dot.loose').forEach(btn => {
+              const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+              const hit = (dx, dy) => {
+                const e = document.elementFromPoint(cx + dx, cy + dy);
+                return !!e && (e === btn || btn.contains(e));
+              };
+              out.push({label: btn.getAttribute('aria-label') || btn.title || '',
+                        hidden: btn.getAttribute('aria-hidden'), tab: btn.tabIndex,
+                        drawn: r.width, edge: hit(23, 0) && hit(-23, 0) && hit(0, 23) && hit(0, -23),
+                        outside: hit(30, 30)});
+            });
+            return out;""")
+        for x in r:
+            self.assertIsNone(x["hidden"], x)
+            self.assertGreaterEqual(x["tab"], 0, x)
+            self.assertLess(x["drawn"], 48, x)
+            self.assertTrue(x["edge"], "the hit area is under 48 px: %s" % x)
+            self.assertFalse(x["outside"], x)
+        # Tap the off garden light: its sheet opens (on/off, no slider) and
+        # nothing is switched by the tap itself.
+        lamp = b.execute_script(
+            "return [...document.querySelectorAll('.dcp-btn.dot.loose')]"
+            ".find(e => (e.getAttribute('aria-label') || '').includes('Garden path'))")
+        self.assertIsNotNone(lamp)
+        lamp.click()
+        panel = wait.until(lambda x: x.find_element(By.CSS_SELECTOR, ".dcp-panel"))
+        self.assertIn("Garden path", panel.text)
+        self.assertIn("Turn on", panel.text)
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-slider"))
+        rect = b.execute_script("return document.querySelector('.dcp-panel').getBoundingClientRect().toJSON()")
+        self.assertGreater(rect["bottom"], 844 - 40)  # a sheet along the bottom
+        self.call.assert_not_called()
+        b.find_element(By.XPATH, "//button[contains(@class,'dcp-panel-btn') and text()='Turn on']").click()
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.garden_path"))
+        # The dimmable light opens its dimmer sheet.
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        dim = b.execute_script(
+            "return [...document.querySelectorAll('.dcp-btn.dot.loose')]"
+            ".find(e => !(e.getAttribute('aria-label') || '').includes('Garden path'))")
+        dim.click()
+        wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-slider"))

@@ -495,9 +495,19 @@
     }
 
     // ── Fetch states ──
+    // The server sends the guest tab shell's fingerprint with every poll. If
+    // a plan was published, removed or re-bound since this page loaded, the
+    // tabs and cards here are out of date (a bound card would only be
+    // refused), so the page reloads. Preview pages have no fingerprint.
+    const TABS_SIG = "{{ tabs_sig }}";
+    function shellChanged(r) {
+        const sig = r.headers.get('X-DC-Tabs');
+        if (TABS_SIG && sig && sig !== TABS_SIG) { location.reload(); return true; }
+        return false;
+    }
     function fetchStates() {
         fetch(STATES_URL)
-            .then(r => r.json())
+            .then(r => { if (shellChanged(r)) throw new Error('reloading'); return r.json(); })
             .then(data => {
                 // Preserve optimistic state for entities mid-power-cycle
                 for (const eid of powerCyclingEntities) {

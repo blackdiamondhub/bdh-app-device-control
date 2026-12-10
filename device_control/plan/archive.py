@@ -14,6 +14,7 @@ import io
 import json
 import re
 import shutil
+import struct
 import tempfile
 import zipfile
 import zlib
@@ -27,6 +28,13 @@ from . import schema, store
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_EXPANDED_BYTES = 20 * 1024 * 1024
 MAX_ENTRIES = 30
+# Every name we accept is at most 46 characters ("media/<uuid>.jpg"); a
+# central-directory record is 46 bytes plus its name, extra and comment.
+# 30 entries fit easily in 64 KB.
+MAX_DIRECTORY_BYTES = 64 * 1024
+_EOCD_SIG = b"PK\x05\x06"
+_ZIP64_LOCATOR_SIG = b"PK\x06\x07"
+_EOCD_SIZE = 22
 MAX_PLAN_JSON_BYTES = 4 * schema.MAX_DOC_BYTES
 TOO_BIG = "Use a plan download under 20 MB"
 _MEDIA_NAME = re.compile(
@@ -79,7 +87,40 @@ def _read_entry(zf, info, limit):
     return data
 
 
+def _precheck_directory(fileobj):
+    """Refuse an archive by its end-of-central-directory record, before
+    ``zipfile.ZipFile`` reads and parses the whole central directory (a
+    crafted 20 MB upload can declare hundreds of thousands of entries, each
+    becoming a ZipInfo). Finds the record the same way zipfile does."""
+    fileobj.seek(0, io.SEEK_END)
+    size = fileobj.tell()
+    if size < _EOCD_SIZE:
+        raise ArchiveError("That isn't a plan download (not a zip file)")
+    tail_len = min(size, _EOCD_SIZE + 0xFFFF)
+    fileobj.seek(size - tail_len)
+    tail = fileobj.read(tail_len)
+    fileobj.seek(0)
+    if tail[-_EOCD_SIZE:-_EOCD_SIZE + 4] == _EOCD_SIG and tail[-2:] == b"\0\0":
+        at = len(tail) - _EOCD_SIZE
+    else:
+        at = tail.rfind(_EOCD_SIG)
+    if at < 0 or len(tail) - at < _EOCD_SIZE:
+        raise ArchiveError("That isn't a plan download (not a zip file)")
+    (_sig, disk, cd_disk, here, total, cd_size, cd_offset, _clen) = struct.unpack(
+        "<4s4H2LH", tail[at:at + _EOCD_SIZE])
+    eocd_pos = size - tail_len + at
+    zip64 = (eocd_pos >= 20 and tail[max(at - 20, 0):at][:4] == _ZIP64_LOCATOR_SIG) or \
+        0xFFFF in (disk, cd_disk, here, total) or 0xFFFFFFFF in (cd_size, cd_offset)
+    if zip64 or disk or cd_disk or here != total:
+        raise ArchiveError("That isn't a plan download (unsupported zip format)")
+    if total > MAX_ENTRIES:
+        raise ArchiveError(f"The archive has {total} files; the limit is {MAX_ENTRIES}")
+    if cd_size > MAX_DIRECTORY_BYTES or cd_size > eocd_pos:
+        raise ArchiveError("That isn't a plan download (its file list is too large)")
+
+
 def _check_archive(fileobj):
+    _precheck_directory(fileobj)
     try:
         zf = zipfile.ZipFile(fileobj)
     except (zipfile.BadZipFile, OSError, ValueError):

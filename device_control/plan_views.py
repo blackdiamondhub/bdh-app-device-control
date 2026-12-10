@@ -20,7 +20,7 @@ from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from . import appliances
-from .device_config import BLIND_DEVICES, LIGHT_DEVICES
+from .device_config import TABS
 from .ha_client import HA_ERRORS, call_service, get_all_states, get_entity_states
 from .models import PlanMedia
 from .plan import archive, schema, store
@@ -172,21 +172,20 @@ def api_publish(request):
     return JsonResponse({"published_revision": pub.revision, "status": store.status()})
 
 
-def _catalog_lights_shades():
-    out = {}
-    for catalog in (LIGHT_DEVICES, BLIND_DEVICES):
-        for group in catalog.values():
-            for d in group:
-                name = d.get("name") or d["entity_id"]
-                room = d.get("room")
-                out[d["entity_id"]] = f"{room} {name}" if room and room not in name else name
-    return out
-
-
 @admin_only
 @require_GET
 def api_publish_check(request):
+    """The Publish check for the draft at ``?revision=`` (the revision the
+    editor last saved). Another revision is a 409: the sheet must describe
+    the draft that Publish will then send, never a newer one from another
+    window."""
+    try:
+        want = int(request.GET.get("revision", ""))
+    except ValueError:
+        return JsonResponse({"error": "Send ?revision=<the editor's saved revision>"}, status=400)
     d = store.ensure_draft(request.user)
+    if d.revision != want:
+        return _stale(store.Stale(d.revision))
     pub = store.published()
     live, ha_ok = None, True
     ids = sorted(store.bound_entities(d.doc))
@@ -198,7 +197,7 @@ def api_publish_check(request):
             # Only entities HA said it doesn't have are broken; a refused
             # read (no grant) isn't a broken link.
             live = set(reading.states) | reading.denied
-    check = store.publish_check(d.doc, pub.doc if pub else None, _catalog_lights_shades(), live)
+    check = store.publish_check(d.doc, pub.doc if pub else None, TABS, live)
     check["ha_ok"] = ha_ok
     check["draft_revision"] = d.revision
     return JsonResponse(check)

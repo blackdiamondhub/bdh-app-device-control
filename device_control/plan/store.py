@@ -257,23 +257,17 @@ def old_route_ids(catalog_ids):
         return catalog_ids
     return catalog_ids - bound_entities(pub.doc)
 
-def guest_set_names(doc, catalog=None):
-    """``{entity_id: name}`` guests can reach with ``doc`` published, or
-    with no plan (``doc`` None) the catalog's lights and shades."""
-    if doc is None:
-        return dict(catalog or {})
-    return {d["entity_id"]: d["label"] for d in guest_devices(doc).values()
-            if d["kind"] in ("light", "shade")}
-
-
-def publish_check(doc, current_doc, catalog_lights_shades, live_entity_ids=None):
+def publish_check(doc, current_doc, tabs, live_entity_ids=None):
     """What the Publish check sheet lists for the draft ``doc``.
 
-    ``current_doc`` is the published plan (None when nothing is published,
-    in which case guests use ``catalog_lights_shades``, ``{entity_id: name}``).
+    ``current_doc`` is the published plan (None when nothing is published).
+    ``tabs`` is the Controls catalog (``device_config.TABS``): with the plan
+    it decides what guests reach before and after (see :mod:`.reach`).
     ``live_entity_ids`` is the set of entities Home Assistant has now (None
     when it couldn't be asked).
     """
+    from . import reach
+
     devices = doc.get("devices", [])
     pinned = placed_devices(doc)
     broken = []
@@ -285,12 +279,8 @@ def publish_check(doc, current_doc, catalog_lights_shades, live_entity_ids=None)
     nowhere = [{"device_id": d["id"], "label": d["label"]}
                for d in devices if d.get("entity_id") and not d.get("hidden")
                and d["id"] not in pinned and not d.get("in_more_controls")]
-    before = guest_set_names(current_doc, catalog_lights_shades)
-    after = guest_set_names(doc)
-    lost = [{"entity_id": e, "name": n} for e, n in sorted(before.items(), key=lambda kv: kv[1])
-            if e not in after]
     return {"broken_links": broken, "not_linked": not_linked, "not_placed": nowhere,
-            "losing_access": lost}
+            "losing_access": reach.losing(tabs, current_doc, doc)}
 
 
 # --- media garbage collection ---------------------------------------------

@@ -11,10 +11,18 @@ guest Controls page draws the published plan with our own
 
 ## Upstream files, unchanged
 
+Byte for byte as upstream (`floorplan_studio/app/lib/` and
+`floorplan_studio/app/public/` at the pinned commit):
 `js/shapes.js`, `flooring.js`, `sun.js`, `controls.js`, `lighting.js`,
-`plan-scene.js`, `light-canvas.js`, `quality.js`, `annotations.js`,
-`project-merge.js`, `store.js`, `room-identity.js`,
-`ui-navigation.js`, `input-actions.js`, `css/app.css`, `defaults/*.json`.
+`light-canvas.js`, `quality.js`, `annotations.js`, `project-merge.js`,
+`room-identity.js`, `ui-navigation.js`, `input-actions.js`, `css/app.css`,
+`defaults/*.json`.
+
+`device_control/testdata/fps_upstream.json` holds the sha256 of every
+upstream file at the pinned commit. `ForkInventoryTests` in
+`device_control/test_plan.py` checks that each file listed here as unchanged
+matches its hash, that each modified file differs and says so in its header,
+and that this list and the manifest agree.
 
 ## Upstream files, modified (each says so in its header)
 
@@ -28,6 +36,13 @@ guest Controls page draws the published plan with our own
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
+- `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
+  editor, mirrored furniture, BDH device pins in place of FPS markers,
+  labels and pins a fixed size on screen, and an overlay layer for the
+  wall-screen marker.
+- `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
+  device in More controls when its last pin or window is deleted
+  (`BDHAdapter.keepMoreControls`).
 
 ## Ours
 
@@ -39,6 +54,8 @@ guest Controls page draws the published plan with our own
   `filterBoundaries`).
 - `js/bdh-editor.js`: dark theme, top bar, Publish check, device fields,
   icon picker.
+- `js/bdh-shell.js`: the editor frame (floor tabs, left rail, Floors window,
+  trace photo, wall-screen marker, Snap menu, status bar, item toolbar).
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer.

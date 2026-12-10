@@ -214,6 +214,7 @@ window.BDHAdapter = (function () {
       const floorVerts = doc.vertices.filter((v) => v.floor === f.id);
       for (const r of doc.rooms.filter((r) => r.floor === f.id)) {
         let pts = r.loop.map((s) => { const e = E.get(s.edge); const v = V.get(s.reversed ? e.v2 : e.v1); return [ft(v.x), ft(v.y)]; });
+        const loopVerts = r.loop.map((s) => { const e = E.get(s.edge); return V.get(s.reversed ? e.v2 : e.v1); });
         pts = dropCollinear(pts);
         roomPts.set(r.id, pts);
         const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
@@ -253,6 +254,18 @@ window.BDHAdapter = (function () {
           return null;
         });
         room.bdh.sidesWas = room.bdh.sides.slice();
+        // Corners in the middle of a straight side (FPS has no such corner:
+        // dropCollinear removed them) split it into walls of their own, for
+        // example a half wall along part of a side. Kept with their ids and
+        // where they sit along the side, so a save rebuilds the same walls.
+        const kept = new Set(pts.map((p) => p[0] + ',' + p[1]));
+        room.bdh.splits = [];
+        for (const v of loopVerts) {
+          const p = [ft(v.x), ft(v.y)];
+          if (kept.has(p[0] + ',' + p[1])) continue;
+          const fe = fes.find((s) => onSide(s, p));
+          if (fe) room.bdh.splits.push({ id: v.id, x: v.x, y: v.y, side: fe.index, t: projT(fe, p), of: fes.length });
+        }
         room.bdh.sides.forEach((k, i) => { if (k && k !== 'wall') boundaries.push({ room: r.id, edge: i, type: SIDE_TYPE[k] }); });
         rooms.push(room);
       }
@@ -411,6 +424,24 @@ window.BDHAdapter = (function () {
           if (want && UUID_RE.test(want) && !claimed.has(want)) { v.id = want; claimed.add(want); }
         });
         vs = vs.filter((v, i) => v !== vs[(i + 1) % vs.length]);
+        // Corners that split a straight side (room.bdh.splits, see toFps):
+        // where they were if that is still on this side, else at the same
+        // fraction along it; dropped when the room's corners changed.
+        const splits = r.bdh && Array.isArray(r.bdh.splits) ? r.bdh.splits : [];
+        for (const s of splits) {
+          if (!s || s.of !== ptsFt.length || !(s.side >= 0 && s.side < ptsFt.length)) continue;
+          const a = vs[s.side], b = vs[(s.side + 1) % vs.length];
+          if (!a || !b || vs.length !== ptsFt.length) continue;
+          let p = { x: Number(s.x), y: Number(s.y) };
+          if (!onSegment(p, a, b)) {
+            const t = Number(s.t);
+            if (!(t > 0 && t < 1)) continue;
+            p = { x: Math.round(a.x + (b.x - a.x) * t), y: Math.round(a.y + (b.y - a.y) * t) };
+          }
+          if (Math.hypot(p.x - a.x, p.y - a.y) <= SNAP_IN || Math.hypot(p.x - b.x, p.y - b.y) <= SNAP_IN) continue;
+          const v = vertexAt(p.x, p.y);
+          if (!v.id && UUID_RE.test(String(s.id)) && !claimed.has(s.id)) { v.id = s.id; claimed.add(s.id); }
+        }
         return { r, ptsFt, vs };
       });
       for (const v of verts) {
@@ -540,7 +571,18 @@ window.BDHAdapter = (function () {
         if (op.bdh && 'shade' in op.bdh) {
           const sh = op.bdh.shade;
           if (!sh || !sh.entity_id) o.device = null;
-          else {
+          else if (sh.device && byDevice.has(sh.device) && byDevice.get(sh.device).kind === 'shade' &&
+                   byDevice.get(sh.device).entity_id === sh.entity_id) {
+            // One shade over two (or more) windows: one device. A window
+            // whose copy of the shade's fields the admin changed wins over
+            // an unchanged copy.
+            const shared = byDevice.get(sh.device), was = prevDevice.get(sh.device) || {};
+            for (const k of ['label', 'icon', 'counts_as', 'in_floor_off', 'hidden', 'in_more_controls']) {
+              const v = k === 'label' ? String(sh.label || sh.entity_id).slice(0, 80) : sh[k];
+              if (v !== undefined && v !== was[k] && shared[k] === was[k]) shared[k] = k === 'in_more_controls' ? !!v && !shared.hidden : v;
+            }
+            o.device = shared.id;
+          } else {
             const did = sh.device && UUID_RE.test(sh.device) && !devicesSeen.has(sh.device) ? sh.device : uuidFrom(oid + ':shade');
             devicesSeen.add(did);
             const was = prevDevice.get(did) || {};
@@ -767,7 +809,51 @@ window.BDHAdapter = (function () {
     return Math.abs((p[0] - fe.a[0]) * dy - (p[1] - fe.a[1]) * dx) / l <= ON_EDGE_IN / IN;
   }
 
-  return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff,
+  /* After an edit: a device listed in More controls whose last pin or
+   * window went by a plain delete (Delete key, deleting a window or a room)
+   * stays in More controls, as a loose entry. Taking a device off the plan
+   * on purpose ("Remove from plan") skips this. `before` and `after` are FPS
+   * projects; `after` is changed in place. Returns the ids kept. */
+  function devicesIn(project) {
+    const out = new Map();
+    for (const f of project.floors || []) {
+      for (const it of f.items || []) {
+        if (it.kind === 'furniture') continue;
+        const b = (it.props && it.props.bdh) || {};
+        const id = b.device || 'item:' + it.id;
+        if (!out.has(id)) {
+          out.set(id, { id, floor: f.id, entity_id: it.entity || null, label: it.name || it.entity || 'Device',
+            kind: b.kind || (it.kind === 'fixture' ? 'light' : DEVICE_KIND[it.kind + '.' + it.type] || 'switch'), b });
+        }
+      }
+      for (const op of f.openings || []) {
+        const sh = op.bdh && op.bdh.shade;
+        if (!sh || !sh.entity_id) continue;
+        const id = sh.device || 'op:' + op.id;
+        if (!out.has(id)) out.set(id, { id, floor: f.id, entity_id: sh.entity_id, label: sh.label || sh.entity_id, kind: 'shade', b: sh });
+      }
+    }
+    return out;
+  }
+  function keepMoreControls(before, after) {
+    const was = devicesIn(before || {}), now = devicesIn(after || {});
+    const loose = new Set((after.bdhLoose || []).map((l) => l.id));
+    const kept = [];
+    for (const [id, d] of was) {
+      if (now.has(id) || loose.has(id) || !d.entity_id || !d.b.in_more_controls || d.b.hidden) continue;
+      const lid = UUID_RE.test(id) ? id : uuidFrom('loose:' + id);
+      if (loose.has(lid)) continue;
+      after.bdhLoose = after.bdhLoose || [];
+      after.bdhLoose.push({ id: lid, kind: d.kind, entity_id: d.entity_id, label: d.label,
+        icon: d.b.icon == null ? null : d.b.icon, floor: d.floor, counts_as: d.b.counts_as === 'outside' ? 'outside' : 'inside',
+        in_floor_off: !!d.b.in_floor_off, hidden: false, in_more_controls: true });
+      loose.add(lid);
+      kept.push(lid);
+    }
+    return kept;
+  }
+
+  return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff, keepMoreControls,
     sideBoundaries, sharedSides, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
     _test: { dropCollinear, fpsEdges, signedArea } };
 }());

@@ -25,6 +25,7 @@ from .ha_client import (
     get_all_states,
     get_entity_states,
 )
+from .plan import reach as plan_reach
 from .plan import store as plan_store
 from .scenes import activate_scene, get_scenes
 
@@ -63,32 +64,12 @@ def _catalog_ids_for_guests():
     return plan_store.old_route_ids(get_all_entity_ids())
 
 
-# Tabs whose devices move onto the plan. Once every device of one is bound
-# in the plan the tab goes away; a tab still holding devices not on the plan
-# stays, showing only those.
-PLAN_ABSORBS = ("shades", "fans", "garage", "deck")
-
 
 def plan_tabs(tabs, doc):
     """The tabs to show with ``doc`` (the plan guests see) on the Lights
-    tab: :data:`PLAN_ABSORBS` tabs lose the devices the plan binds (those
-    are refused on the old routes anyway) and disappear when empty."""
-    if doc is None:
-        return list(tabs)
-    bound = plan_store.bound_entities(doc)
-    out = []
-    for tab in tabs:
-        if tab["key"] not in PLAN_ABSORBS:
-            out.append(tab)
-            continue
-        groups = {}
-        for name, devices in tab["devices"].items():
-            left = [d for d in devices if d["entity_id"] not in bound]
-            if left:
-                groups[name] = left
-        if groups:
-            out.append({**tab, "devices": groups})
-    return out
+    tab. See :func:`plan.reach.tabs_for`: a card whose entity the plan
+    binds is hidden on every tab, and a tab left empty goes away."""
+    return plan_reach.tabs_for(tabs, doc)
 
 
 def device_control_view(request):
@@ -108,7 +89,14 @@ def device_control_view(request):
         "plan_published": pub is not None,
         "plan_preview": preview,
         "show_plan": show_plan,
+        "tabs_sig": "" if preview else _tabs_sig(),
     })
+
+
+def _tabs_sig():
+    """The guest tab shell's fingerprint now (see plan.reach.tabs_signature)."""
+    pub = plan_store.published()
+    return plan_reach.tabs_signature(TABS, pub.doc if pub else None)
 
 
 def device_control_scenes(request):
@@ -150,7 +138,9 @@ def device_control_states(request):
         raw_states = get_entity_states(all_ids)
     except HA_ERRORS as exc:
         logger.warning("States fetch failed: %s", exc)
-        return JsonResponse({"error": str(exc)}, status=502)
+        response = JsonResponse({"error": str(exc)}, status=502)
+        response["X-DC-Tabs"] = _tabs_sig()
+        return response
 
     result = {}
     for eid, data in raw_states.items():
@@ -172,7 +162,9 @@ def device_control_states(request):
             entry["supported_color_modes"] = color_modes
         result[eid] = entry
 
-    return JsonResponse(result)
+    response = JsonResponse(result)
+    response["X-DC-Tabs"] = _tabs_sig()
+    return response
 
 
 @require_POST

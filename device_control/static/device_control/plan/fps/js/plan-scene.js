@@ -1,3 +1,7 @@
+/* Modified by BlackDiamondHub (see ../FORK.md): trace-photo backdrop, no
+ * daylight fill, mirrored furniture, BDH device pins, fixed-size labels and
+ * pins on screen, and an overlay layer (opts.backdropNodes, noDaylight,
+ * pinNodes, pinRadius, labelScale, overlayNodes). */
 /**
  * plan-scene.js — composes a floor into a flat SCENE DESCRIPTION.
  *

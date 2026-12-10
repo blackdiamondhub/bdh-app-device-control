@@ -472,9 +472,13 @@
         spots.forEach(function (sp) {
             var d = devById[sp.device];
             if (!d) return;   // not linked or hidden: the server already left it out
-            // Phone whole-floor view: status dots; the rooms are the tap targets.
-            var b = makeButton(d, overview ? 'dot' : '');
-            if (overview) { b.tabIndex = -1; b.setAttribute('aria-hidden', 'true'); }
+            // Phone whole-floor view: status dots; the rooms are the tap
+            // targets. A pin outside every room (a garden light on an
+            // Outside floor with no rooms) has no room to zoom into, so its
+            // dot is tappable itself, with a 48 px hit area, and opens its sheet.
+            var loose = overview && !rooms.some(function (r) { return inside(sp, r.pts); });
+            var b = makeButton(d, overview ? (loose ? 'dot loose' : 'dot') : '');
+            if (overview && !loose) { b.tabIndex = -1; b.setAttribute('aria-hidden', 'true'); }
             b._pos = sp;
             ui.layer.appendChild(b);
         });
@@ -505,6 +509,7 @@
         b.innerHTML = ICON.svg(d.icon || defaultIcon(d)) + (ROUND[d.kind] ? RING : '');
         b.addEventListener('click', function (e) {
             e.stopPropagation();
+            if (b.classList.contains('loose') && !isDead(d.id) && !(haDown && !states[d.id])) return showPanel(d, b);
             tap(d, b);
         });
         paintButton(b, d, st);
@@ -776,6 +781,16 @@
             return;
         }
         var on = isOn(d.id), pct = on ? (s.brightness != null ? s.brightness : 100) : 0;
+        var dimmable = d.kind === 'light' && s.dimmable;
+        if (!dimmable) {
+            // A fan, heater or plain switch (opened from a phone dot): on/off only.
+            p.appendChild(el('div', 'dcp-panel-value', on ? 'On' : 'Off'));
+            var sw = el('button', 'dcp-panel-btn', on ? 'Turn off' : 'Turn on');
+            sw.type = 'button';
+            sw.addEventListener('click', function () { act(d, on ? 'off' : 'on', null); });
+            p.appendChild(sw);
+            return;
+        }
         p.appendChild(el('div', 'dcp-panel-value', on ? pct + '%' : 'Off'));
         var track = el('div', 'dcp-slider');
         track.setAttribute('role', 'slider');
@@ -1130,7 +1145,10 @@
                 renderAll();
                 return fetchStates();
             })
-            .catch(function () { showMessage("Couldn't load the floor plan.", true); });
+            .catch(function (e) {
+                if (window.console) console.error('floor plan:', e && (e.stack || e.message || e));
+                showMessage("Couldn't load the floor plan.", true);
+            });
     }
 
     function fetchStates() {

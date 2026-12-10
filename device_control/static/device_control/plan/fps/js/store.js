@@ -1,3 +1,5 @@
+/* Modified by BlackDiamondHub (see ../FORK.md): a More controls device whose
+ * last pin or window is deleted stays in More controls (mutate). */
 /* Editor state: the project, what is selected, and the undo stack.
  *
  * Every change to the project goes through mutate(), which snapshots first.
@@ -109,6 +111,8 @@ window.Store = (function () {
     S.redoStack.length = 0;
     const result = fn(S.project);
     if (window.Annotations) Annotations.reconcile(S.undoStack[S.undoStack.length - 1].snapshot, S.project, S.library);
+    /* BDH: a More controls device whose last pin or window was deleted stays in More controls. */
+    if (window.BDHEditor && window.BDHAdapter && label !== 'remove device') BDHAdapter.keepMoreControls(S.undoStack[S.undoStack.length - 1].snapshot, S.project);
     preserveDeployment();
     S.dirty = true;
     emit('project');

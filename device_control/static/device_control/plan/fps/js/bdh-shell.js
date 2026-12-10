@@ -463,10 +463,13 @@
     paintAll();
   }
   async function refreshLosing() {
+    // The check describes one saved revision (the server refuses a check
+    // without one), so ask about the draft this window last saved.
+    if (API.state.revision == null) return;
     try {
-      const c = await API.req(API.url('checkUrl'));
+      const c = await API.req(API.url('checkUrl') + '?revision=' + encodeURIComponent(API.state.revision));
       losing = c.losing_access || [];
-    } catch (e) { /* keep the last answer */ }
+    } catch (e) { /* keep the last answer; 409 means another window saved since */ }
   }
 
   /* ---------- floors ---------- */

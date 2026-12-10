@@ -403,8 +403,15 @@
 
   async function publish() {
     if (S().dirty || saveState !== 'clean') { toast('Wait for the draft to save, then publish.', true); return; }
+    // The sheet describes API.state.doc, the draft this window last saved, so
+    // the check and Publish both name that revision. If another window has
+    // saved since, the server answers 409 and nothing is published.
+    const reviewed = API.state.revision;
     let c;
-    try { c = await API.req(API.url('checkUrl')); } catch (e) { toast('Couldn\u2019t check the plan: ' + e.message, true); return; }
+    try { c = await API.req(API.url('checkUrl') + '?revision=' + encodeURIComponent(reviewed)); } catch (e) {
+      if (e.status === 409) { publishFailed(e); return; }
+      toast('Couldn\u2019t check the plan: ' + e.message, true); return;
+    }
     const doc = API.state.doc || { floors: [], devices: [], pins: [] };
     const st = (API.state && API.state.status) || {};
     const placed = new Set((doc.pins || []).map((p) => p.device));
@@ -438,7 +445,7 @@
       const go = btn('pbtn pri', 'publish', worry ? 'Publish anyway' : 'Publish', async () => {
         go.disabled = true;
         try {
-          const r = await API.req(API.url('publishUrl'), { method: 'POST', body: JSON.stringify({ draft_revision: c.draft_revision }) });
+          const r = await API.req(API.url('publishUrl'), { method: 'POST', body: JSON.stringify({ draft_revision: reviewed }) });
           API.state.status = r.status;
           done();
           paintStatus();
