@@ -114,6 +114,41 @@ def device_by(doc, did):
     return next(d for d in doc["devices"] if d["id"] == did)
 
 
+class IconAssetTests(TestCase):
+    """One icon set: schema.ICONS, plan-icons.js, icons/glyphs.json, the
+    adapter's list and the README's keyword table all agree."""
+
+    STATIC = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan")
+
+    def _read(self, *parts):
+        with open(os.path.join(self.STATIC, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_glyphs_match(self):
+        glyphs = json.loads(self._read("icons", "glyphs.json"))
+        self.assertEqual(tuple(glyphs), schema.ICONS)
+        js = self._read("plan-icons.js")
+        m = re.search(r"var GLYPHS = (\{.*?\n\});", js, re.S)
+        self.assertEqual(json.loads(m.group(1)), glyphs)
+        self.assertNotIn("Preliminary", js)
+        sprite = self._read("icons", "bdh-glyphs.svg")
+        for name in schema.ICONS:
+            self.assertIn(f'id="bdh-glyph-{name}"', sprite)
+
+    def test_adapter_list_matches(self):
+        js = self._read("fps", "js", "bdh-adapter.js")
+        m = re.search(r"const ICON_NAMES = \[(.*?)\];", js, re.S)
+        self.assertEqual(tuple(re.findall(r"'([a-z]+)'", m.group(1))), schema.ICONS)
+
+    def test_readme_table_matches_keywords(self):
+        md = self._read("icons", "README.md")
+        table = md.split("<!-- keyword-table")[1].split("<!-- /keyword-table")[0]
+        rows = [r for r in table.splitlines() if r.startswith("| ") and not r.startswith("| Words")]
+        got = tuple((icon.strip(), tuple(w.strip() for w in words.split(",")))
+                    for words, icon in (r.strip("| ").split(" | ") for r in rows))
+        self.assertEqual(got, schema.ICON_KEYWORDS)
+
+
 class IconGuessTests(TestCase):
     """The server's keyword table decides default icons (single source)."""
 

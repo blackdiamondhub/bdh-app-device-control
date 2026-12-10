@@ -143,6 +143,86 @@ function adapterTests(A, doc) {
     const gone = save(p, clone(withWs));
     check('wall screen removed', !gone.floors[0].wall_screen, canon(gone.floors[0].wall_screen));
   }
+  // 7. Wall kinds per side. Office's west side is the shared part of
+  //    Living's east side (b -> c). Opening it in Office opens just that
+  //    piece; Living's own east side, unchanged, does not win it back.
+  {
+    const p = A.toFps(clone(doc));
+    const office = roomFps(p, doc.rooms[1].id), living = roomFps(p, doc.rooms[0].id);
+    check('sides: every side starts as wall', office.bdh.sides.every((k) => k === 'wall') && living.bdh.sides.every((k) => k === 'wall'),
+      canon(office.bdh.sides) + canon(living.bdh.sides));
+    check('sides: no boundary overrides for plain walls', p.floors[0].boundaries.length === 0, canon(p.floors[0].boundaries));
+    const shared = A.sharedSides(p.floors[0], office, 3);
+    check('sides: Office west is shared with Living', shared.length === 1 && shared[0].room === living, canon(shared.map((s) => s.index)));
+    office.bdh.sides[3] = 'open';
+    const d = save(p, clone(doc));
+    const bc = d.edges.find((e) => e.id === edgeByVerts(doc, V['120,0'], V['120,60']).id);
+    const cd = d.edges.find((e) => e.id === edgeByVerts(doc, V['120,60'], V['120,120']).id);
+    check('sides: shared piece opens', bc && bc.kind === 'open', bc && bc.kind);
+    check('sides: the rest of Living east stays wall', cd && cd.kind === 'wall', cd && cd.kind);
+    const rest = clone(d); rest.edges.find((e) => e.id === bc.id).kind = 'wall';
+    check('sides: nothing else changes', canon(rest) === canon(doc), firstDiff(rest, doc));
+    const p2 = A.toFps(clone(d));
+    const l2 = roomFps(p2, doc.rooms[0].id), o2 = roomFps(p2, doc.rooms[1].id);
+    check('sides: Living east now mixed', l2.bdh.sides[1] === null, canon(l2.bdh.sides));
+    check('sides: Office west reads open', o2.bdh.sides[3] === 'open', canon(o2.bdh.sides));
+    const bnd = p2.floors[0].boundaries;
+    check('sides: open side drawn as a threshold', bnd.some((b) => b.room === o2.id && b.edge === 3 && b.type === 'threshold' && b.from === undefined), canon(bnd));
+    check('sides: mixed side drawn piecewise', bnd.some((b) => b.room === l2.id && b.edge === 1 && b.type === 'threshold' && b.from === 0 && b.to === 5), canon(bnd));
+    check('sides: sideBoundaries rebuilds the same', canon(A.sideBoundaries(p2.floors[0])) === canon(bnd), canon(A.sideBoundaries(p2.floors[0])));
+    // A half wall, both rooms changed together, round-trips.
+    o2.bdh.sides[3] = 'half';
+    const d3 = save(p2, clone(d));
+    check('sides: half wall saved', d3.edges.find((e) => e.id === bc.id).kind === 'half');
+    const d4 = save(A.toFps(clone(d3)), clone(d3));
+    check('sides: no-op save after a side change is identical', canon(d4) === canon(d3), firstDiff(d4, d3));
+  }
+  // 8. Devices with no pin (More controls only) live in project.bdhLoose.
+  {
+    const p = A.toFps(clone(doc));
+    const ids = p.bdhLoose.map((x) => x.id).sort();
+    check('loose: More-controls and unplaced devices listed', canon(ids) === canon([doc.devices[2].id, doc.devices[3].id].sort()), canon(ids));
+    check('loose: shade on its window is not loose', !ids.includes(doc.devices[4].id));
+    // Removed from the list: the device goes.
+    const p1 = A.toFps(clone(doc));
+    p1.bdhLoose = p1.bdhLoose.filter((x) => x.label !== 'Nopin');
+    const d1 = save(p1, clone(doc));
+    check('loose: removed device is gone', !d1.devices.some((x) => x.label === 'Nopin'));
+    check('loose: More device kept', d1.devices.some((x) => x.label === 'More' && x.in_more_controls));
+    // Added to the list: a new More-controls device.
+    const p2 = A.toFps(clone(doc));
+    const nid = A.uuidFrom('test:new-more');
+    p2.bdhLoose.push({ id: nid, entity_id: 'light.new_more', label: 'New', icon: 'bogus', kind: 'light', floor: doc.floors[0].id,
+      counts_as: 'inside', in_floor_off: false, hidden: false, in_more_controls: true });
+    const d2 = save(p2, clone(doc));
+    const n = d2.devices.find((x) => x.id === nid);
+    check('loose: new device added', n && n.in_more_controls && n.entity_id === 'light.new_more', canon(n));
+    check('loose: unknown icon dropped', n && n.icon === null, n && n.icon);
+    const again = save(A.toFps(clone(d2)), clone(d2));
+    check('loose: survives another save', canon(again) === canon(d2), firstDiff(again, d2));
+    // Placing a loose device: it gets a pin and keeps its id.
+    const p3 = A.toFps(clone(doc));
+    const more = p3.bdhLoose.find((x) => x.label === 'More');
+    p3.bdhLoose = p3.bdhLoose.filter((x) => x !== more);
+    p3.floors[0].items.push({ id: 'placed', kind: 'fixture', type: 'spot', at: [3, 3], room: null, entity: more.entity_id,
+      name: more.label, props: { bdh: { device: more.id, kind: 'light', in_more_controls: true } } });
+    const d3 = save(p3, clone(doc));
+    check('loose: placed device keeps its id', d3.pins.some((x) => x.device === more.id) && d3.devices.filter((x) => x.id === more.id).length === 1);
+  }
+  // 9. Mirrored furniture round-trips; the board is open-ended; room names
+  //    are plain.
+  {
+    const m = clone(doc); m.furniture[0].mirror = true;
+    const p = A.toFps(clone(m));
+    const sofa = p.floors[0].items.find((x) => x.kind === 'furniture');
+    check('mirror: carried to the editor', sofa && sofa.props.bdh && sofa.props.bdh.mirror === true, canon(sofa && sofa.props));
+    const d = save(p, clone(m));
+    check('mirror: saved', d.furniture[0].mirror === true);
+    check('labels: plain, no counts', p.chips && p.chips.style === 'plain' && p.chips.counts === false, canon(p.chips));
+    const ext = p.floors[0].extent;
+    check('extent: margin past the drawing', ext.w >= 20 + 30 && ext.h >= 10 + 30, canon(ext));
+    check('rooms: plain floor fill', p.floors[0].rooms.every((r) => r.flooring === 'plain'), p.floors[0].rooms.map((r) => r.flooring).join());
+  }
   return fails;
 }
 if (typeof module !== 'undefined') module.exports = adapterTests;

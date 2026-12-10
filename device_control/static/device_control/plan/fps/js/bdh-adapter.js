@@ -71,6 +71,10 @@ window.BDHAdapter = (function () {
     strip: 'strip', lamp: 'floor_lamp', fireplace: 'spot', flood: 'flood', switch: 'spot',
   };
   const KIND_TYPE = { fan: 'device.fan', heater: 'device.heater', shade: 'device.blind', switch: 'device.wall_switch' };
+  const DEVICE_KINDS = ['light', 'shade', 'fan', 'heater', 'switch'];
+  // The fixed icon set (schema.ICONS; test_plan checks they match).
+  const ICON_NAMES = ['ceiling', 'pendant', 'chandelier', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood',
+    'shade', 'fan', 'heater', 'switch'];
 
   // Opening kinds.
   const OPEN_TO_FPS = { door: 'door', double: 'door_double', sliding: 'door_sliding', opening: 'opening', window: 'window', stairs: 'opening' };
@@ -180,6 +184,18 @@ window.BDHAdapter = (function () {
     if (e.diagonal) return Math.hypot(p[0] - e.a[0], p[1] - e.a[1]);
     return e.horizontal ? p[0] : p[1];
   }
+  // A point lies on an FPS side (within half an inch-ish, in feet).
+  function onSide(fe, p) {
+    const dx = fe.b[0] - fe.a[0], dy = fe.b[1] - fe.a[1], ll = dx * dx + dy * dy;
+    if (!ll) return false;
+    const t = ((p[0] - fe.a[0]) * dx + (p[1] - fe.a[1]) * dy) / ll;
+    if (t < -1e-3 || t > 1 + 1e-3) return false;
+    return Math.abs((p[0] - fe.a[0]) * dy - (p[1] - fe.a[1]) * dx) / Math.sqrt(ll) <= ON_EDGE_IN / IN;
+  }
+  // BDH edge kind -> FPS boundary type the editor draws it with.
+  const SIDE_TYPE = { open: 'threshold', half: 'wall_half' };
+  const EDGE_KINDS = ['wall', 'open', 'half'];
+
   function inwardOf(e, pts) {
     const winding = signedArea(pts) < 0 ? -1 : 1;
     const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], l = Math.hypot(dx, dy) || 1;
@@ -193,7 +209,7 @@ window.BDHAdapter = (function () {
     const E = new Map(doc.edges.map((e) => [e.id, e]));
     const devById = new Map(doc.devices.map((d) => [d.id, d]));
     const floors = doc.floors.slice().sort((a, b) => a.order - b.order).map((f, fi) => {
-      const rooms = [], openings = [], items = [];
+      const rooms = [], openings = [], items = [], boundaries = [];
       const roomPts = new Map();
       const floorVerts = doc.vertices.filter((v) => v.floor === f.id);
       for (const r of doc.rooms.filter((r) => r.floor === f.id)) {
@@ -203,8 +219,10 @@ window.BDHAdapter = (function () {
         const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
         const isRect = pts.length === 4 && fpsEdges(pts).every((e) => !e.diagonal);
         const rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
+        // Plain fill (no wood stripes); outdoor rooms get the outdoor tone.
         const room = { id: r.id, name: r.name, shape: isRect ? 'rect' : 'poly', rect: isRect ? rect : null,
-          points: isRect ? null : pts, flooring: r.outdoor ? 'deck' : 'wood', master: null, ganged: false,
+          points: isRect ? null : pts, flooring: 'plain',
+          flooringOptions: { color: r.outdoor ? '@floorOutdoor' : '@floorDefault' }, master: null, ganged: false,
           outdoor: !!r.outdoor, noLabel: false, shortcuts: [] };
         // The BDH corner ids in FPS's own point order, so moving a corner
         // keeps its id (and so its walls' ids and kinds).
@@ -216,6 +234,26 @@ window.BDHAdapter = (function () {
           }
           return best && best.d * IN <= SNAP_IN ? best.v.id : null;
         }) };
+        // The wall kind of each side (wall, open, half; null when a side is
+        // mixed), so the editor can show and change it. sidesWas is what
+        // was loaded, so a side the admin changed wins over a neighbour's
+        // unchanged side when both cover one shared wall.
+        const segs = r.loop.map((s) => { const e = E.get(s.edge); const a = V.get(e.v1), b = V.get(e.v2);
+          return { kind: e.kind || 'wall', a: [ft(a.x), ft(a.y)], b: [ft(b.x), ft(b.y)] }; });
+        const fes = fpsEdges(fpsPoints(room));   // FPS's own side order
+        room.bdh.sides = fes.map((fe) => {
+          const on = segs.filter((s) => onSide(fe, s.a) && onSide(fe, s.b));
+          const kinds = new Set(on.map((s) => s.kind));
+          if (kinds.size === 1) return on[0].kind;
+          // Mixed: draw each open or half piece on its own.
+          for (const s of on) if (s.kind !== 'wall') {
+            const t1 = fpsParam(fe, s.a), t2 = fpsParam(fe, s.b);
+            boundaries.push({ room: r.id, edge: fe.index, from: Math.min(t1, t2), to: Math.max(t1, t2), type: SIDE_TYPE[s.kind] });
+          }
+          return null;
+        });
+        room.bdh.sidesWas = room.bdh.sides.slice();
+        room.bdh.sides.forEach((k, i) => { if (k && k !== 'wall') boundaries.push({ room: r.id, edge: i, type: SIDE_TYPE[k] }); });
         rooms.push(room);
       }
       for (const o of doc.openings) {
@@ -268,18 +306,32 @@ window.BDHAdapter = (function () {
         items.push({ id: p.id, kind: key.split('.')[0], type: key.split('.')[1], at, room: room ? room.id : null,
           entity: d.entity_id || null, name: d.label, props: { bdh: deviceFields(d) } });
       }
-      // Extent: the drawing plus a margin, never smaller than 40 ft square.
-      const xs = [0], ys = [0];
+      // Extent: open-ended. The drawing's box plus a wide margin, so there
+      // is always room to draw past the last wall; it grows as the plan does.
+      const xs = [], ys = [];
       for (const pts of roomPts.values()) for (const p of pts) { xs.push(p[0]); ys.push(p[1]); }
+      for (const it of items) { xs.push(it.at[0]); ys.push(it.at[1]); }
       return { id: f.id, name: f.name, level_ft: fi * 10, icon: 'mdi:floor-plan',
-        extent: { w: Math.max(40, Math.ceil(Math.max(...xs)) + 10), h: Math.max(40, Math.ceil(Math.max(...ys)) + 10) },
-        grid: { size: 0.5, snap: true, reference: null }, sun: null, popup: null, boundaries: [],
+        extent: openExtent(xs, ys),
+        grid: { size: 0.5, snap: true, reference: null }, sun: null, popup: null, boundaries,
         rooms, openings, items, bdh: { kind: f.kind || 'indoor',
           wall_screen: f.wall_screen ? [ft(f.wall_screen.x), ft(f.wall_screen.y)] : null } };
     });
+    // Devices with no pin and no window: in More controls only (or hidden).
+    const onOpening = new Set(doc.openings.map((o) => o.device).filter(Boolean));
+    const pinned = new Set(doc.pins.map((p) => p.device));
+    const bdhLoose = doc.devices.filter((d) => !pinned.has(d.id) && !onOpening.has(d.id)).map((d) => Object.assign({}, d));
     return { schemaVersion: 2, id: 'bdh-plan', name: name || 'Floor plan', units: 'ft', ppf: 22, origin: [34, 34],
       activeTheme: 'bdh', compass: { up: 'N', right: 'E', down: 'S', left: 'W' },
-      dashboard: { autosave: true }, floors, savedAt: null };
+      chips: { style: 'plain', counts: false },
+      dashboard: { autosave: true }, floors, bdhLoose, savedAt: null };
+  }
+
+  // The drawing area: never less than 60 ft square and always 30 ft past
+  // the furthest thing drawn, so the board never reads as a fixed sheet.
+  function openExtent(xs, ys) {
+    const mx = xs.length ? Math.max(...xs) : 0, my = ys.length ? Math.max(...ys) : 0;
+    return { w: Math.max(60, Math.ceil(mx) + 30), h: Math.max(60, Math.ceil(my) + 30) };
   }
 
   function deviceFields(d) {
@@ -429,6 +481,17 @@ window.BDHAdapter = (function () {
         out.rooms.push(room);
         roomOut.push({ r, room, sides });
       }
+      // Wall kinds set per side in the editor. Unchanged sides first, then
+      // changed ones, so a side the admin changed wins on a shared wall.
+      const sideKind = (ro, i, pass) => {
+        const b = ro.r.bdh || {};
+        const k = Array.isArray(b.sides) ? b.sides[i] : null;
+        if (!EDGE_KINDS.includes(k)) return;
+        const changed = !Array.isArray(b.sidesWas) || b.sidesWas[i] !== k;
+        if (changed !== (pass === 1)) return;
+        for (const s of ro.sides[i] || []) s.e.kind = k;
+      };
+      for (const pass of [0, 1]) for (const ro of roomOut) ro.sides.forEach((_, i) => sideKind(ro, i, pass));
       const usedVerts = new Set();
       for (const e of edgeByPair.values()) { usedVerts.add(e.v1); usedVerts.add(e.v2); out.edges.push(e); }
       for (const v of verts) if (usedVerts.has(v.id)) out.vertices.push({ id: v.id, floor: fid, x: v.x, y: v.y });
@@ -540,7 +603,7 @@ window.BDHAdapter = (function () {
         const outside = floor.kind === 'outside' || (room && room.room.outdoor);
         const pick = (k, dflt) => (bdh[k] !== undefined ? bdh[k] : (old[k] !== undefined ? old[k] : dflt));
         let icon = pick('icon', null);
-        if (icon && window.BDHPlanIcons && BDHPlanIcons.names.indexOf(icon) < 0) icon = null;
+        if (icon && !ICON_NAMES.includes(icon)) icon = null;
         const shownIcon = icon || (it.entity && opts.guessIcon ? opts.guessIcon(it.entity) : null);
         const dev = {
           id: did, entity_id: it.entity || null, label: (it.name || old.label || 'Light').slice(0, 80),
@@ -559,13 +622,29 @@ window.BDHAdapter = (function () {
       }
     });
 
-    // Devices FPS never saw (More controls only, or a shade on its window):
-    // carried over as they were, while their floor still exists.
+    // Devices with no pin and no window (More controls only, or hidden).
+    // The editor keeps them in project.bdhLoose; an older session without
+    // it carries them over from the previous document.
     const floorIds = new Set(out.floors.map((f) => f.id));
     const openingDevices = new Set(out.openings.map((o) => o.device).filter(Boolean));
     const wasOnOpening = new Set(prev.openings.map((o) => o.device).filter(Boolean));
+    if (Array.isArray(project.bdhLoose)) {
+      for (const d of project.bdhLoose) {
+        if (!d || !UUID_RE.test(String(d.id)) || devicesSeen.has(d.id)) continue;
+        const kind = DEVICE_KINDS.includes(d.kind) ? d.kind : 'light';
+        const floor = d.floor && floorIds.has(d.floor) ? d.floor : (out.floors[0] || {}).id;
+        if (!floor) continue;
+        let icon = d.icon == null ? null : d.icon;
+        if (icon && !ICON_NAMES.includes(icon)) icon = null;
+        out.devices.push({ id: d.id, entity_id: d.entity_id || null, label: String(d.label || d.entity_id || 'Device').slice(0, 80),
+          icon, kind, floor, counts_as: d.counts_as === 'outside' ? 'outside' : 'inside',
+          in_floor_off: !!d.in_floor_off, hidden: !!d.hidden, in_more_controls: !!d.in_more_controls && !d.hidden });
+        devicesSeen.add(d.id);
+      }
+    }
     for (const d of prev.devices) {
       if (devicesSeen.has(d.id)) continue;
+      if (Array.isArray(project.bdhLoose) && !openingDevices.has(d.id)) continue;   // the editor owns the loose list
       const pinned = prev.pins.some((p) => p.device === d.id);
       if (pinned && !openingDevices.has(d.id)) continue;   // its pin was deleted in the editor
       if (wasOnOpening.has(d.id) && !openingDevices.has(d.id)) continue;   // unbound from its window, or the window went
@@ -599,6 +678,47 @@ window.BDHAdapter = (function () {
     return kind === 'light' && floorKind !== 'outside' && icon !== 'flood';
   }
 
+  /* The boundary overrides for one FPS floor, rebuilt from each room's
+   * bdh.sides after the admin changes a side. Partial pieces of mixed sides
+   * (from/to) are kept as they were. */
+  function sideBoundaries(pf) {
+    const out = (pf.boundaries || []).filter((b) => b.from !== undefined || b.to !== undefined);
+    for (const r of pf.rooms || []) {
+      const sides = r.bdh && r.bdh.sides;
+      if (!Array.isArray(sides)) continue;
+      sides.forEach((k, i) => { if (SIDE_TYPE[k]) out.push({ room: r.id, edge: i, type: SIDE_TYPE[k] }); });
+    }
+    return out;
+  }
+
+  /* Rooms on the floor with a side lying along side i of room r (shared or
+   * partly shared walls), as [{room, index}]. */
+  function sharedSides(pf, r, i) {
+    const fe = fpsEdges(fpsPoints(r))[i];
+    const res = [];
+    if (!fe) return res;
+    for (const o of pf.rooms || []) {
+      if (o === r) continue;
+      fpsEdges(fpsPoints(o)).forEach((oe) => {
+        const colinear = onLine(fe, oe.a) && onLine(fe, oe.b);
+        if (!colinear) return;
+        // overlapping, not just touching end to end
+        const ta = projT(fe, oe.a), tb = projT(fe, oe.b);
+        if (Math.min(Math.max(ta, tb), 1) - Math.max(Math.min(ta, tb), 0) > 1e-3) res.push({ room: o, index: oe.index });
+      });
+    }
+    return res;
+  }
+  function projT(fe, p) {
+    const dx = fe.b[0] - fe.a[0], dy = fe.b[1] - fe.a[1], ll = dx * dx + dy * dy || 1;
+    return ((p[0] - fe.a[0]) * dx + (p[1] - fe.a[1]) * dy) / ll;
+  }
+  function onLine(fe, p) {
+    const dx = fe.b[0] - fe.a[0], dy = fe.b[1] - fe.a[1], l = Math.hypot(dx, dy) || 1;
+    return Math.abs((p[0] - fe.a[0]) * dy - (p[1] - fe.a[1]) * dx) / l <= ON_EDGE_IN / IN;
+  }
+
   return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff,
+    sideBoundaries, sharedSides, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES,
     _test: { dropCollinear, fpsEdges, signedArea } };
 }());

@@ -1,5 +1,6 @@
 /* Device icons for the floor plan (24x24, stroke currentColor), shared by the guest view
- * and the editor. Preliminary set from bdh-ux; the renderer falls back to 'switch'. */
+ * and the editor. The final bdh-ux set; the same bodies as icons/glyphs.json (a test
+ * checks). Unknown names draw as 'switch'. */
 (function (root) {
     'use strict';
     var GLYPHS = {
@@ -22,6 +23,23 @@
         svg: function (name, cls) {
             var body = GLYPHS[name] || GLYPHS['switch'];
             return '<svg class="' + (cls || 'dcp-ico') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
+        },
+        /* The glyph as plain {tag, attrs} nodes, for the editor canvas,
+         * which builds SVG from node lists. Parsed once per name. */
+        nodes: function (name) {
+            var key = GLYPHS[name] ? name : 'switch';
+            if (cache[key]) return cache[key];
+            var doc = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg">' + GLYPHS[key] + '</svg>', 'image/svg+xml');
+            var out = [];
+            var kids = doc.documentElement.children;
+            for (var i = 0; i < kids.length; i++) {
+                var attrs = {};
+                for (var j = 0; j < kids[i].attributes.length; j++) attrs[kids[i].attributes[j].name] = kids[i].attributes[j].value;
+                out.push({ tag: kids[i].tagName, attrs: attrs });
+            }
+            cache[key] = out;
+            return out;
         }
     };
+    var cache = {};
 })(window);
