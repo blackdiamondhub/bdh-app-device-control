@@ -2,24 +2,132 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="bdh-hub-origin" content="{{ hub_origin }}">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Edit floor plan</title>
-  <link rel="stylesheet" href="{% static 'device_control/plan/editor.css' %}">
+  <link rel="stylesheet" href="{% static 'device_control/plan/fps/css/app.css' %}">
+  <link rel="stylesheet" href="{% static 'device_control/plan/fps/css/bdh-editor.css' %}">
+  <link rel="stylesheet" href="{% static 'bdh/keyboard.css' %}">
 </head>
-<body class="fpe">
-  <h1 class="visually-hidden">Edit floor plan</h1>
-  <div id="fpe-root"
-       data-draft-url="{% url 'device_control_plan_draft' %}"
-       data-publish-url="{% url 'device_control_plan_publish' %}"
-       data-check-url="{% url 'device_control_plan_publish_check' %}"
-       data-discard-url="{% url 'device_control_plan_discard' %}"
-       data-media-url="{% url 'device_control_plan_media_upload' %}"
-       data-entities-url="{% url 'device_control_plan_entities' %}"
-       data-close-url="{% url 'device_control_plan_settings' %}">
-    {% csrf_token %}
+<body class="bdh-fpe">
+<template id="bdh-title">Floor plan</template>
+<h1 class="visually-hidden">Edit floor plan</h1>
+<div id="fpe-root" hidden
+     data-draft-url="{% url 'device_control_plan_draft' %}"
+     data-status-url="{% url 'device_control_plan_status' %}"
+     data-publish-url="{% url 'device_control_plan_publish' %}"
+     data-check-url="{% url 'device_control_plan_publish_check' %}"
+     data-discard-url="{% url 'device_control_plan_discard' %}"
+     data-media-url="{% url 'device_control_plan_media_upload' %}"
+     data-entities-url="{% url 'device_control_plan_entities' %}"
+     data-close-url="{% url 'device_control_plan_settings' %}"
+     data-library-url="{% static 'device_control/plan/fps/defaults/library.json' %}"
+     data-themes-url="{% static 'device_control/plan/fps/defaults/themes.json' %}"
+     data-flooring-url="{% static 'device_control/plan/fps/defaults/flooring.json' %}"
+     data-boundaries-url="{% static 'device_control/plan/fps/defaults/boundaries.json' %}"
+     data-controls-url="{% static 'device_control/plan/fps/defaults/controls.json' %}">{% csrf_token %}</div>
+{{ boot|json_script:"fpe-boot" }}
+
+<header class="topbar bdh-topbar">
+  <div class="brand">
+    <button id="btnRail" class="btn tiny drawer-btn" title="Tools and library" aria-label="Tools and library" aria-expanded="false">&#9776;</button>
+    <span class="bdh-crumb"><span class="hidet">Settings &rsaquo; Controls &rsaquo; </span><b>Floor plan</b></span>
   </div>
-  {{ boot|json_script:"fpe-boot" }}
-  <script src="{% static 'bdh/embed.js' %}"></script>
-  <script src="{% static 'device_control/plan/editor.js' %}"></script>
+  <nav class="floors" aria-label="Floors">
+    <select id="floorSelect" title="Switch floor" aria-label="Floor"></select>
+    <button id="btnAddFloor" class="btn tiny" title="Add a floor" aria-label="Add a floor">+</button>
+  </nav>
+  <span class="tb-spacer"></span>
+  <span id="bdhStatus" class="bdh-status" role="status" aria-live="polite"></span>
+  <button id="bdhDiscard" class="btn bdh-ghost" type="button" hidden>Discard draft</button>
+  <button id="btnQuickBar" class="btn tiny" title="Undo, redo, nudge and turn buttons" aria-label="Shortcut buttons" aria-expanded="false">&#8634;</button>
+  <button id="btnInspector" class="btn tiny drawer-btn" title="Properties" aria-label="Properties" aria-expanded="false">&#9636;</button>
+  <button id="btnSave" class="btn" hidden>Save</button>
+  <button id="bdhClose" class="btn bdh-ghost" type="button">Close</button>
+  <button id="bdhPublish" class="btn bdh-publish" type="button">Publish</button>
+</header>
+
+<div class="quickbar" id="quickBar" role="toolbar" aria-label="Shortcut buttons" hidden></div>
+
+<main class="workspace">
+  <aside class="rail" aria-label="Tools and library">
+    <div class="tools" id="tools" role="toolbar" aria-label="Drawing tools">
+      <button class="tool" data-tool="select" title="Select and move  (V)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2.2 L4 14.2 L7.3 11.1 L9.4 15.5 L11.5 14.5 L9.4 10.3 L13.6 10.3 Z" fill="currentColor" stroke="currentColor" stroke-width="0.8" stroke-linejoin="round"/></svg></span>Select</button>
+      <button class="tool" data-tool="rect" title="Draw a rectangular room  (R)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2.7 14.3 V3.7 H15.3 V14.3"/><path d="M2.7 14.3 H6.9 M11.1 14.3 H15.3"/></g></svg></span>Room</button>
+      <button class="tool" data-tool="poly" title="Draw any shape: tap each corner  (P)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3.4 14.6 V7.2 H8.8 V3.4 H14.6 V14.6 Z"/></g><g fill="currentColor"><circle cx="3.4" cy="14.6" r="1.8"/><circle cx="8.8" cy="3.4" r="1.8"/><circle cx="14.6" cy="14.6" r="1.8"/></g></svg></span>Any shape</button>
+      <button class="tool" data-tool="aperture" title="Put a door or window on a wall  (A)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round"><path d="M1.5 13.4 H6.1 M12.5 13.4 H16.5" stroke-width="2.6"/><path d="M6.1 13.4 V5.6" stroke-width="1.8"/><path d="M6.1 5.6 A7.8 7.8 0 0 1 13.9 13.4" stroke-width="1"/></g></svg></span>Doors &amp; windows</button>
+      <button class="tool" data-tool="pan" title="Move the view"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.4 V15.6 M2.4 9 H15.6"/><path d="M6.9 4.5 L9 2.4 L11.1 4.5 M6.9 13.5 L9 15.6 L11.1 13.5 M4.5 6.9 L2.4 9 L4.5 11.1 M13.5 6.9 L15.6 9 L13.5 11.1"/></g></svg></span>Pan</button>
+    </div>
+    <div class="tool-opts" id="openingOpts" hidden>
+      <label class="inline">Place <select id="openingType" aria-label="Door or window to place"></select></label>
+      <p class="hint">Tap a wall to put it there.</p>
+    </div>
+    <div class="rail-section">
+      <div class="rail-head"><h2>Lights, devices and furniture</h2></div>
+      <input id="libSearch" class="search" type="search" placeholder="Search&hellip;" aria-label="Search lights, devices and furniture">
+      <div id="libraryList" class="library"></div>
+      <p class="hint" id="placeHint">Pick one, then tap the plan to place it.</p>
+    </div>
+  </aside>
+
+  <section class="canvas-wrap" id="canvasWrap">
+    <div class="canvas-scroll" id="canvasScroll"><svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg></div>
+    <div class="statusbar">
+      <span id="coordReadout" class="mono">&mdash;</span>
+      <span id="roomReadout"></span>
+      <span class="spacer"></span>
+      <label class="inline" title="Corners and edges lock to the grid"><input type="checkbox" id="snapToggle" checked> Snap</label>
+      <label class="inline" title="Snap spacing">Grid
+        <select id="gridSize"><option value="0.25">3"</option><option value="0.5" selected>6"</option><option value="1">1'</option><option value="2">2'</option></select>
+      </label>
+      <label class="inline"><input type="checkbox" id="gridToggle" checked> Show grid</label>
+      <label class="inline" title="Sizes while you drag"><input type="checkbox" id="guidesToggle" checked> Sizes</label>
+      <select id="guidesUnits" hidden><option value="ft" selected>ft</option><option value="m">m</option></select>
+      <span class="zoombox">
+        <button id="zoomOut" class="btn tiny" aria-label="Zoom out" title="Zoom out">&minus;</button>
+        <span id="zoomLabel" class="mono">100%</span>
+        <button id="zoomIn" class="btn tiny" aria-label="Zoom in" title="Zoom in">+</button>
+        <button id="zoomFit" class="btn tiny" title="Fit the whole floor">Fit</button>
+      </span>
+    </div>
+  </section>
+
+  <aside class="inspector" id="inspector" aria-label="Properties"></aside>
+  <div class="scrim" id="scrim" hidden></div>
+</main>
+
+<dialog class="modal" id="modal" aria-labelledby="modalTitle" hidden>
+  <div class="modal-card">
+    <header><h2 id="modalTitle"></h2><div id="modalTools" class="modal-tools"></div><button id="modalClose" class="btn tiny" aria-label="Close">&#10005;</button></header>
+    <div id="modalBody"></div>
+  </div>
+</dialog>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="{% static 'bdh/embed.js' %}"></script>
+<script src="{% static 'bdh/keyboard.js' %}"></script>
+<script src="{% static 'device_control/plan/plan-icons.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/shapes.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/flooring.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/sun.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/controls.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/lighting.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/plan-scene.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/light-canvas.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/quality.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/bdh-adapter.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/bdh-editor.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/api.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/annotations.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/project-merge.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/store.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/room-identity.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/canvas.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/ui-navigation.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/input-actions.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/panels.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/panels-extra.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/notes-ui.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/main.js' %}"></script>
 </body>
 </html>

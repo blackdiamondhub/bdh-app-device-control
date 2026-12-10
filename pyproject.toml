@@ -29,4 +29,6 @@ device_control = [
     "templates/**/*",
     "static/**/*",
     "migrations/*.py",
+    # Editor-produced plan used by the tests.
+    "testdata/*.json",
 ]

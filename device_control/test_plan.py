@@ -14,8 +14,10 @@ import uuid
 import zipfile
 from unittest.mock import patch
 
+from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.test import TestCase, override_settings, tag
 from django.urls import reverse
 
 from .device_config import get_all_entity_ids
@@ -380,6 +382,21 @@ class DraftPublishTests(PlanTestBase):
         self.assertEqual(again["doc"], self.doc)
         self.assertEqual(again["revision"], r.json()["revision"])
 
+    def test_editor_produced_doc_saves_and_publishes(self):
+        """A plan written by the editor's adapter (captured from the gate run:
+        rooms drawn as rects and a polygon, a shared wall, a door, a window
+        with a bound shade, furniture and pinned lights) passes the validator
+        and survives save, reload and publish unchanged."""
+        path = os.path.join(os.path.dirname(__file__), "testdata", "adapter_doc.json")
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        schema.validate(copy.deepcopy(doc))
+        d = self.get_draft()
+        r = self.put(doc, d["revision"])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.get_draft()["doc"], doc)
+        p = self.post("device_control_plan_publish", {"draft_revision": r.json()["revision"]})
+        self.assertEqual(p.status_code, 200, p.content)
     def test_stale_save_is_409_and_changes_nothing(self):
         d = self.get_draft()
         first = self.put(self.doc, d["revision"]).json()["revision"]
@@ -774,7 +791,7 @@ class MediaTests(PlanTestBase):
         r = self.upload(data)
         self.assertEqual(r.status_code, 200, r.content)
         m = PlanMedia.objects.get(pk=r.json()["media_id"])
-        self.assertEqual((m.width, m.height), (3000, 2250))
+        self.assertEqual((m.width, m.height), (2000, 1500))
         with open(plan_media.path_for(m), "rb") as f:
             stored = f.read()
         self.assertNotIn(b"SecretCam", stored)
@@ -806,8 +823,8 @@ class MediaTests(PlanTestBase):
     def test_png_over_the_pixel_cap_is_refused_from_the_header(self):
         with patch("PIL.ImageFile.ImageFile.load", side_effect=AssertionError("decoded")):
             with self.assertRaises(imaging.MediaError):
-                imaging.reencode(io.BytesIO(png_header_only(4000, 2001)))
-        self.assertEqual(self.upload(png_header_only(4000, 2001), "image/png").status_code, 400)
+                imaging.reencode(io.BytesIO(png_header_only(2048, 2051)))
+        self.assertEqual(self.upload(png_header_only(2048, 2051), "image/png").status_code, 400)
 
     def test_jpeg_side_and_pixel_caps(self):
         # 8001 px wide: refused from the header.
@@ -818,11 +835,22 @@ class MediaTests(PlanTestBase):
             imaging.check_header(io.BytesIO(out.getvalue()))
 
     def test_largest_png_is_accepted(self):
-        data = make_image("PNG", (4000, 2000))
-        self.assertLessEqual(4000 * 2000, imaging.MAX_PNG_PIXELS)
+        data = make_image("PNG", (2048, 2048))
+        self.assertLessEqual(2048 * 2048, imaging.MAX_PNG_PIXELS)
         r = self.upload(data, "image/png")
         self.assertEqual(r.status_code, 200, r.content)
-        self.assertEqual((r.json()["width"], r.json()["height"]), (3000, 1500))
+        self.assertEqual((r.json()["width"], r.json()["height"]), (2048, 2048))
+        wide = self.upload(make_image("PNG", (4096, 1024)), "image/png")
+        self.assertEqual((wide.json()["width"], wide.json()["height"]), (2048, 512))
+
+    def test_jpeg_decode_scale_keeps_decoded_size_bounded(self):
+        # Every accepted JPEG decodes to at most MAX_DECODE_PIXELS.
+        for w in range(64, imaging.MAX_JPEG_SIDE + 1, 61):
+            for h in (w, w * 3 // 4, w // 2, max(1, w // 5)):
+                if w * h > imaging.MAX_JPEG_PIXELS:
+                    continue
+                s = imaging.decode_scale(w, h)
+                self.assertLessEqual(-(-w // s) * -(-h // s), imaging.MAX_DECODE_PIXELS, (w, h, s))
 
     def test_cleanup_keeps_photos_in_use(self):
         keep = plan_media.store(io.BytesIO(make_image("JPEG", (100, 100))))
@@ -844,61 +872,80 @@ class MediaTests(PlanTestBase):
         self.assertFalse(PlanMedia.objects.filter(pk=m.pk).exists())
 
 
-MEMORY_SCRIPT = r"""
-import io, resource, sys
-sys.path.insert(0, sys.argv[1])
+MAKE_SCRIPT = r"""
+import sys
 from PIL import Image
-import importlib.util
-spec = importlib.util.spec_from_file_location("imaging", sys.argv[2])
+fmt, w, h, path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+g = Image.linear_gradient("L").resize((w, h))
+n = Image.effect_noise((w, h), 24 if fmt == "JPEG" else 6)
+Image.merge("RGB", (g, n, Image.blend(g, n, 0.5))).save(
+    path, fmt, **({"quality": 85} if fmt == "JPEG" else {"compress_level": 1}))
+"""
+
+MEASURE_SCRIPT = r"""
+import io, resource, sys, importlib.util
+spec = importlib.util.spec_from_file_location("imaging", sys.argv[1])
 imaging = importlib.util.module_from_spec(spec); spec.loader.exec_module(imaging)
-fmt, w, h = sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-im = Image.effect_noise((w, h), 50).convert("RGB")
-buf = io.BytesIO()
-im.save(buf, fmt, **({"quality": 90} if fmt == "JPEG" else {"compress_level": 1}))
-del im
-data = buf.getvalue(); del buf
+with open(sys.argv[2], "rb") as f:
+    data = f.read()
 base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 ok = "ok"
 try:
     imaging.reencode(io.BytesIO(data))
 except imaging.MediaError:
     ok = "refused"
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-print(ok, len(data), base, peak)
+print(ok, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base)
 """
 
 
 class PhotoMemoryTests(TestCase):
-    """Decoding stays well inside the app's 96 MB: the decode's own growth
-    in peak RSS (ru_maxrss, measured in a fresh process) must leave room for
-    the app itself (about 55 MB at rest)."""
+    """A photo upload must fit in what the app has left of its 96 MB.
 
-    BUDGET_KB = 40 * 1024
+    Measured in the real runtime image (96 MB, no network), the app sits at
+    about 47 MB with the editor open, so one upload may add at most 32 MB,
+    Pillow's own import included (the app imports it on the first upload).
+
+    The image is made in one process and measured in a fresh one that has
+    done nothing else: a high-water mark (ru_maxrss) taken after building the
+    test image in the same process hides the decode's growth, which is how a
+    12 MP JPEG that grew 114 MB passed this test before."""
+
+    BUDGET_KB = 32 * 1024
 
     def measure(self, fmt, w, h):
         here = os.path.dirname(os.path.abspath(__file__))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "photo")
+        subprocess.run([sys.executable, "-c", MAKE_SCRIPT, fmt, str(w), str(h), path],
+                       check=True, timeout=300)
         out = subprocess.run(
-            [sys.executable, "-c", MEMORY_SCRIPT, here, os.path.join(here, "plan", "imaging.py"),
-             fmt, str(w), str(h)], capture_output=True, text=True, timeout=300)
+            [sys.executable, "-c", MEASURE_SCRIPT, os.path.join(here, "plan", "imaging.py"), path],
+            capture_output=True, text=True, timeout=300)
         self.assertEqual(out.returncode, 0, out.stderr)
-        ok, size, base, peak = out.stdout.split()
-        return ok, int(size), int(base), int(peak)
+        ok, grew = out.stdout.split()
+        return ok, int(grew)
 
     def test_12mp_jpeg(self):
-        ok, size, base, peak = self.measure("JPEG", 4000, 3000)
+        ok, grew = self.measure("JPEG", 4000, 3000)
         self.assertEqual(ok, "ok")
-        self.assertLess(peak - base, self.BUDGET_KB, f"grew {peak - base} KB")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
+
+    def test_jpeg_decoded_at_full_size(self):
+        # The largest JPEG that libjpeg can't shrink while decoding.
+        ok, grew = self.measure("JPEG", 2048, 2048)
+        self.assertEqual(ok, "ok")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
 
     def test_largest_accepted_png(self):
-        ok, size, base, peak = self.measure("PNG", 4000, 2000)
+        ok, grew = self.measure("PNG", 2048, 2048)
         self.assertEqual(ok, "ok")
-        self.assertLess(peak - base, self.BUDGET_KB, f"grew {peak - base} KB")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
 
     def test_oversized_png_refused_cheaply(self):
-        ok, size, base, peak = self.measure("PNG", 4000, 2100)
+        ok, grew = self.measure("PNG", 2048, 2051)
         self.assertEqual(ok, "refused")
-        self.assertLess(peak - base, 4 * 1024, f"grew {peak - base} KB")
-
+        self.assertLess(grew, 12 * 1024, f"grew {grew} KB")
 
 class ArchiveTests(PlanTestBase):
     def setUp(self):
@@ -929,7 +976,14 @@ class ArchiveTests(PlanTestBase):
         return out.getvalue()
 
     def test_round_trip(self):
-        data = self.client.get(reverse("device_control_plan_export")).content
+        resp = self.client.get(reverse("device_control_plan_export"))
+        # Streamed from a file on disk, never built in memory: photos can
+        # total far more than the app's 96 MB.
+        self.assertTrue(resp.streaming)
+        self.assertIn("floor-plan.zip", resp["Content-Disposition"])
+        with patch.object(io, "BytesIO", side_effect=AssertionError("archive built in memory")):
+            archive.export_zip(self.doc).close()
+        data = b"".join(resp.streaming_content)
         names = zipfile.ZipFile(io.BytesIO(data)).namelist()
         self.assertEqual(sorted(names), ["media/%s.jpg" % self.photo.pk, "plan.json"])
         r = self.do_import(data)
@@ -977,16 +1031,103 @@ class ArchiveTests(PlanTestBase):
         self.assertEqual(self.snapshot(), before)
 
     def test_stale_import(self):
-        data = self.client.get(reverse("device_control_plan_export")).content
+        data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
         before = self.snapshot()
         r = self.do_import(data, base=store.draft().revision - 1)
         self.assertEqual(r.status_code, 409)
         self.assertEqual(self.snapshot(), before)
 
     def test_failure_after_photos_written_removes_them(self):
-        data = self.client.get(reverse("device_control_plan_export")).content
+        data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
         before = self.snapshot()
         with patch("device_control.plan.archive.schema.validate", side_effect=schema.PlanInvalid([("$", "x")])):
             r = self.do_import(data)
         self.assertEqual(r.status_code, 400)
         self.assertEqual(self.snapshot(), before)
+
+
+@tag("selenium")
+class EditorBrowserTests(StaticLiveServerTestCase):
+    """Bug classes in the editor's own JS, checked in a real browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+        from tests.selenium_helpers import get_chrome_options
+        cls.browser = webdriver.Chrome(options=get_chrome_options())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        o = override_settings(DATA_DIR=self.tmp)
+        o.enable()
+        self.addCleanup(o.disable)
+        user = get_user_model().objects.create_user("plan_admin", password="x", is_staff=True)
+        self.client.force_login(user)
+        sid = self.client.cookies[django_settings.SESSION_COOKIE_NAME].value
+        self.browser.get(self.live_server_url + "/static/device_control/plan/fps/css/bdh-editor.css")
+        self.browser.add_cookie({"name": django_settings.SESSION_COOKIE_NAME, "value": sid, "path": "/"})
+
+    def open_editor(self, width, height):
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        self.browser.get(self.live_server_url + reverse("device_control_plan_editor"))
+        WebDriverWait(self.browser, 15).until(
+            lambda b: b.execute_script("return !!(window.BDHSnap && document.querySelector('.statusbar'))"))
+
+    def test_furniture_hugs_inner_wall_face(self):
+        """A square-on piece dropped near a wall lands on the wall's inner face,
+        not on its centreline (it used to end up half inside the wall)."""
+        self.open_editor(1920, 1080)
+        r = self.browser.execute_script("""
+            const wall = (a, b, n) => ({a, b, normal: n, band: [-0.25, 0.25], hub: false});
+            const walls = [wall([0, 0], [0, 12], [1, 0]), wall([0, 0], [16, 0], [0, 1]),
+                           wall([16, 0], [16, 12], [-1, 0])];
+            const sofa = {props: {w: 7, h: 3, rot: 0}};
+            const rot = {props: {w: 7, h: 3, rot: 90}};
+            const H = window.BDHSnap.hug;
+            return {
+              left: H(sofa, 0.1, 4, walls, 22),
+              top: H(sofa, 5, 0.4, walls, 22),
+              right: H(sofa, 16 - 7 - 0.2, 4, walls, 22),
+              far: H(sofa, 5, 5, walls, 22),
+              rotated: H(rot, -1.6, 4, walls, 22),
+              angled: H({props: {w: 7, h: 3, rot: 45}}, 0.1, 4, walls, 22),
+            };""")
+        self.assertAlmostEqual(r["left"]["x"], 0.25)
+        self.assertAlmostEqual(r["top"]["y"], 0.25)
+        self.assertAlmostEqual(r["right"]["x"], 16 - 0.25 - 7)
+        self.assertFalse(r["far"]["hit"])
+        # Turned 90 degrees, the 3 ft side faces the wall: its left edge is at cx - 1.5.
+        self.assertAlmostEqual(r["rotated"]["x"] + 3.5 - 1.5, 0.25)
+        self.assertFalse(r["angled"]["hit"])
+        canvas = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps", "js", "canvas.js")
+        with open(canvas, encoding="utf-8") as f:
+            self.assertIn("BDHSnap.hug(", f.read(), "canvas.js no longer calls BDHSnap.hug while dragging furniture")
+
+    def test_status_readouts_never_resize_the_canvas(self):
+        """The coordinate and room readouts change on every pointer move. A long
+        value must not wrap the status bar, or the canvas re-fits and jumps
+        under the pointer (seen at 1440 px)."""
+        for width, height in ((1180, 820), (1440, 900), (1920, 1080)):
+            with self.subTest(width=width):
+                self.open_editor(width, height)
+                r = self.browser.execute_script("""
+                    const bar = document.querySelector('.statusbar');
+                    const svg = document.getElementById('canvas');
+                    const size = () => [bar.offsetHeight, svg.getBoundingClientRect().height];
+                    document.getElementById('coordReadout').textContent = '\\u2014';
+                    document.getElementById('roomReadout').textContent = '';
+                    const before = size();
+                    document.getElementById('coordReadout').textContent = "x 123' 11\\" , y 123' 11\\"";
+                    document.getElementById('roomReadout').textContent =
+                      'Great room and kitchen, 24\\' 6" \\u00d7 31\\' 0", 760 sq ft, 4 walls';
+                    return {before, after: size()};""")
+                self.assertEqual(r["before"], r["after"])

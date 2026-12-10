@@ -249,9 +249,8 @@ def api_media(request, media_id):
 @require_GET
 def api_export(request):
     d = store.ensure_draft(request.user)
-    resp = HttpResponse(archive.export_zip(d.doc), content_type="application/zip")
-    resp["Content-Disposition"] = 'attachment; filename="floor-plan.zip"'
-    return resp
+    return FileResponse(archive.export_zip(d.doc), content_type="application/zip",
+                        as_attachment=True, filename="floor-plan.zip")
 
 
 @admin_only

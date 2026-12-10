@@ -13,6 +13,8 @@ as they were.
 import io
 import json
 import re
+import shutil
+import tempfile
 import zipfile
 
 from django.db import transaction
@@ -34,18 +36,27 @@ class ArchiveError(ValueError):
 
 
 def export_zip(doc):
-    """Bytes of the archive for ``doc``."""
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("plan.json", json.dumps(doc, indent=1, sort_keys=True))
-        for mid in sorted(schema.media_ids(doc)):
-            m = PlanMedia.objects.filter(pk=mid).first()
-            if m is None:
-                continue
-            with open(plan_media.path_for(m), "rb") as f:
-                zf.writestr(f"media/{m.pk}.{plan_media.EXTENSIONS[m.content_type]}",
-                            f.read(), compress_type=zipfile.ZIP_STORED)
-    return out.getvalue()
+    """The archive for ``doc`` as an open temporary file, rewound.
+
+    Built on disk under /data, a photo at a time, so its size doesn't count
+    against the app's memory (photos can total far more than the 96 MB)."""
+    out = tempfile.TemporaryFile(dir=plan_media.media_root())
+    try:
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("plan.json", json.dumps(doc, indent=1, sort_keys=True))
+            for mid in sorted(schema.media_ids(doc)):
+                m = PlanMedia.objects.filter(pk=mid).first()
+                if m is None:
+                    continue
+                name = f"media/{m.pk}.{plan_media.EXTENSIONS[m.content_type]}"
+                with open(plan_media.path_for(m), "rb") as src, \
+                        zf.open(zipfile.ZipInfo(name), "w") as dst:
+                    shutil.copyfileobj(src, dst, 64 * 1024)
+    except BaseException:
+        out.close()
+        raise
+    out.seek(0)
+    return out
 
 
 def _read_entry(zf, info, limit):

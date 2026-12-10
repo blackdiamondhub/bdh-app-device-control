@@ -2,13 +2,21 @@
 
 No Django here, so the memory tests can run this module on its own.
 
+The app runs in 96 MB and sits at about 66 MB with the editor open, so a
+photo may add only about 20 MB while it is decoded and re-encoded
+(measured in the real runtime image).
+
 - JPEG: at most 8000 px a side and 40 MP. Decoded with ``draft()``, which
-  lets libjpeg scale by 1/2, 1/4 or 1/8 while decoding.
-- PNG: at most 8 MP. PNG can't be decoded at reduced size, so the whole
-  image is in memory once.
+  lets libjpeg scale by 1/2, 1/4 or 1/8 while decoding; the scale is the
+  smallest that keeps the decoded image within MAX_DECODE_PIXELS.
+- PNG: at most MAX_PNG_PIXELS. PNG can't be decoded at reduced size, so the
+  whole image is in memory once.
+- No full-size copies: EXIF rotation is applied in place, and the JPEG
+  encoder runs without ``optimize`` (which holds every DCT coefficient).
 
 Both limits are checked from the header, before any pixels are decoded.
-The result is at most 3000 px on its longer side, with no metadata.
+The result is at most MAX_OUTPUT_SIDE px on its longer side, with no
+metadata. The editor shrinks photos to that size before uploading.
 """
 
 import io
@@ -16,8 +24,9 @@ import io
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 MAX_JPEG_SIDE = 8000
 MAX_JPEG_PIXELS = 40_000_000
-MAX_PNG_PIXELS = 8_000_000
-MAX_OUTPUT_SIDE = 3000
+MAX_PNG_PIXELS = 4_200_000
+MAX_DECODE_PIXELS = 4_200_000
+MAX_OUTPUT_SIDE = 2048
 JPEG_QUALITY = 85
 
 BAD_PHOTO = "Use a JPEG or PNG under 8 MB"
@@ -57,6 +66,15 @@ def check_header(fileobj):
     return im
 
 
+def decode_scale(w, h):
+    """The smallest JPEG decode scale (1, 2, 4 or 8) that keeps the decoded
+    image within MAX_DECODE_PIXELS."""
+    for s in (1, 2, 4, 8):
+        if -(-w // s) * -(-h // s) <= MAX_DECODE_PIXELS:
+            return s
+    return 8
+
+
 def reencode(fileobj):
     """Return ``(bytes, content_type, width, height)`` of the re-encoded photo."""
     Image, ImageOps = _pillow()
@@ -64,12 +82,14 @@ def reencode(fileobj):
     fmt = im.format
     try:
         if fmt == "JPEG":
-            # Let libjpeg drop resolution while decoding; the result is
-            # still at least MAX_OUTPUT_SIDE on its longer side.
-            im.draft("RGB", (MAX_OUTPUT_SIDE, MAX_OUTPUT_SIDE))
+            # Let libjpeg drop resolution while decoding.
+            w, h = im.size
+            s = decode_scale(w, h)
+            if s > 1:
+                im.draft("RGB", (w // s, h // s))
         im.load()
         try:
-            im = ImageOps.exif_transpose(im)
+            ImageOps.exif_transpose(im, in_place=True)
         except Exception:  # noqa: BLE001 - a broken EXIF block isn't fatal
             pass
         if fmt == "PNG" and im.mode not in ("RGB", "RGBA", "L", "LA", "P"):
@@ -82,7 +102,7 @@ def reencode(fileobj):
         if fmt == "JPEG":
             if im.mode != "RGB":
                 im = im.convert("RGB")
-            im.save(out, "JPEG", quality=JPEG_QUALITY, optimize=True)
+            im.save(out, "JPEG", quality=JPEG_QUALITY)
             ctype = "image/jpeg"
         else:
             im.save(out, "PNG")

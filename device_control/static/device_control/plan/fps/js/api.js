@@ -1,0 +1,119 @@
+/* BlackDiamondHub replacement for Floorplan Studio's api.js (see ../FORK.md).
+ *
+ * The editor talks to the BDH app's Django endpoints instead of the FPS Node
+ * server. Only the calls the BDH build uses are kept; the rest reject, so a
+ * leftover caller fails loudly in testing rather than fetching a path that
+ * doesn't exist. Every URL comes from the page (data-* on #fpe-root), so
+ * nothing here knows the app's prefix.
+ */
+window.API = (function () {
+  'use strict';
+
+  const root = document.getElementById('fpe-root');
+  const url = (name) => root.dataset[name];
+  const csrf = () => {
+    const el = document.querySelector('input[name=csrfmiddlewaretoken]');
+    return el ? el.value : '';
+  };
+
+  async function req(path, opts) {
+    const o = Object.assign({ credentials: 'same-origin' }, opts);
+    o.headers = Object.assign({ 'Content-Type': 'application/json', 'X-CSRFToken': csrf() }, (opts && opts.headers) || {});
+    const res = await fetch(path, o);
+    const text = await res.text();
+    let body = null;
+    if (text) { try { body = JSON.parse(text); } catch (e) { body = null; } }
+    if (!res.ok) {
+      const err = new Error((body && body.error) || `The hub answered ${res.status}`);
+      err.status = res.status;
+      err.body = body;
+      throw err;
+    }
+    return body;
+  }
+
+  /* The last document the server accepted, and its revision: the base of
+   * the next save, and where fromFps finds what FPS has no place for. */
+  const state = { doc: null, revision: null, status: null };
+
+  async function json(path) {
+    const res = await fetch(path, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`Couldn't load ${path} (${res.status})`);
+    return res.json();
+  }
+
+  async function bootstrap() {
+    const [draft, library, themes, flooring, boundaries, controls] = await Promise.all([
+      req(url('draftUrl')),
+      json(url('libraryUrl')), json(url('themesUrl')), json(url('flooringUrl')),
+      json(url('boundariesUrl')), json(url('controlsUrl')),
+    ]);
+    state.doc = draft.doc;
+    state.revision = draft.revision;
+    state.status = draft.status;
+    const project = BDHAdapter.toFps(draft.doc, 'Floor plan');
+    project.savedAt = String(draft.revision);
+    return {
+      project,
+      library: BDHAdapter.filterLibrary(library),
+      themes: BDHTheme.themes(themes),
+      flooring, boundaries: BDHAdapter.filterBoundaries(boundaries), controls,
+      timeZone: null, mode: 'bdh', version: 'bdh', haConfigured: true,
+    };
+  }
+
+  async function saveProject(project) {
+    let doc;
+    try {
+      doc = BDHAdapter.fromFps(project, state.doc);
+    } catch (e) {
+      if (e instanceof BDHAdapter.Problem) { const err = new Error(e.message); err.status = 422; throw err; }
+      throw e;
+    }
+    const r = await req(url('draftUrl'), {
+      method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }),
+    });
+    state.doc = doc;
+    state.revision = r.revision;
+    state.status = r.status;
+    return { savedAt: String(r.revision) };
+  }
+
+  function unavailable(name) {
+    return () => Promise.reject(new Error(`${name} isn't part of the BDH editor`));
+  }
+
+  return {
+    state,
+    req,
+    url,
+    bootstrap,
+    saveProject,
+    clientId: () => 'bdh',
+    project: unavailable('project'),
+    entities: async () => {
+      const r = await req(url('entitiesUrl'));
+      return { entities: r.entities || [], people: [], error: r.ha_ok === false ? "Home Assistant didn't answer" : null };
+    },
+    states: async () => ({ states: {} }),
+    sunAt: unavailable('sunAt'),
+    sun: unavailable('sun'),
+    saveLibrary: unavailable('saveLibrary'),
+    saveThemes: unavailable('saveThemes'),
+    saveFlooring: unavailable('saveFlooring'),
+    saveBoundaries: unavailable('saveBoundaries'),
+    saveControls: unavailable('saveControls'),
+    help: unavailable('help'),
+    helpTopic: unavailable('help'),
+    helpSearch: unavailable('help'),
+    helpIndex: unavailable('help'),
+    fixtures: unavailable('fixtures'),
+    loadFixture: unavailable('fixtures'),
+    importUpload: unavailable('import'),
+    dashboardDiscover: unavailable('dashboard'),
+    dashboardReopen: unavailable('dashboard'),
+    dashboardPreview: unavailable('dashboard'),
+    dashboardInstall: unavailable('dashboard'),
+    exportBundle: unavailable('export'),
+  };
+}());

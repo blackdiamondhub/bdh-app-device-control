@@ -1,0 +1,114 @@
+/* BlackDiamondHub restyle of the Floorplan Studio editor (see ../FORK.md):
+ * the dark look of the approved mockups, Arial, and 48 px touch targets for
+ * the 1920x1080 wall screen and a 1180x820 tablet. Loaded after app.css. */
+
+:root {
+  --radius: 12px;
+  --rail-w: clamp(260px, calc(260px + (100vw - 1180px) * 0.1), 330px);
+  --insp-w: clamp(300px, calc(300px + (100vw - 1180px) * 0.12), 390px);
+  --bdh-lit: #ffc46b; --bdh-ok: #6fd39a; --bdh-warn: #ff6b6b; --bdh-accent2: #7cc4ff;
+  color-scheme: dark;
+}
+body.bdh-fpe { font: 16px/1.4 Arial, Helvetica, sans-serif; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---------- top bar ---------- */
+.bdh-topbar { min-height: 62px; padding: 7px 12px; gap: 12px; background: #0f141c; border-bottom-color: #2a3546; }
+.bdh-crumb { font-size: 21px; color: var(--bdh-accent2); white-space: nowrap; }
+.bdh-crumb b { color: var(--ink); font-weight: normal; }
+#floorSelect { max-width: 240px; }
+.bdh-status { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; color: var(--inkSoft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bdh-status .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bdh-lit); flex: 0 0 auto; }
+.bdh-status.ok .dot { background: var(--bdh-ok); }
+.bdh-status.bad .dot { background: var(--bdh-warn); }
+.bdh-status.saving .dot { background: var(--inkSoft); }
+.bdh-ghost { background: transparent; border-color: #33496b; }
+.bdh-publish { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: bold; font-size: 19px; padding: 0 22px; }
+.bdh-publish:disabled { opacity: .45; cursor: default; }
+
+/* ---------- controls: 48 px targets ---------- */
+.btn { min-height: 48px; min-width: 48px; font-size: 17px; padding: 0 16px; border-radius: 10px; background: #1a2433; border-color: #33496b; }
+.btn.tiny { min-height: 48px; min-width: 48px; padding: 0 12px; font-size: 18px; }
+.btn.primary { color: #06121f; }
+.btn:disabled { opacity: .45; }
+select, input[type=text], input[type=number], input[type=search] {
+  min-height: 48px; font-size: 17px; padding: 0 12px; border-radius: 10px; background: #0e141d; border-color: #3b4b63;
+}
+.inline { font-size: 16px; gap: 8px; min-height: 48px; }
+.inline input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--accent); }
+.hint { font-size: 15px; line-height: 1.4; }
+.mono { font-size: 15px; }
+
+/* ---------- rail ---------- */
+.rail, .inspector { background: #121925; padding: 14px; }
+.rail { background: #0d131c; }
+.tools { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.tool { min-height: 76px; justify-content: center; gap: 6px; font-size: 14.5px; border-radius: 12px; background: transparent; border-color: transparent; color: var(--inkSoft); }
+.tool span svg { width: 26px; height: 26px; }
+.tool[aria-pressed="true"] { background: #172030; color: var(--ink); border-color: transparent; box-shadow: inset 3px 0 0 var(--accent); font-weight: normal; }
+.rail-head h2, .inspector h2 { font-size: 14px; letter-spacing: .08em; }
+.lib-head { font-size: 14px; min-height: 44px; }
+.lib-item { min-height: 52px; font-size: 16.5px; border-radius: 12px; background: #0f1622; }
+.lib-item[aria-pressed="true"] { border-color: var(--bdh-accent2); background: #13233a; font-weight: normal; }
+.lib-star { width: 48px; height: 48px; opacity: .6; }
+
+/* ---------- inspector ---------- */
+.field > label, .field.row > div > label { font-size: 15px; }
+.subhead { font-size: 13.5px; letter-spacing: .08em; margin-top: 18px; }
+.bdh-iconbtn { display: flex; align-items: center; gap: 12px; width: 100%; margin: 6px 0 4px; text-align: left; }
+.bdh-iconbtn .gi { width: 28px; height: 28px; color: var(--bdh-lit); }
+.bdh-tick { display: flex; width: 100%; }
+.inspector h2 { font-size: 22px; font-weight: normal; text-transform: none; letter-spacing: 0; color: var(--ink); margin: 4px 0 14px; }
+.bdh-link { display: flex; gap: 8px; align-items: center; padding: 8px 8px 8px 12px; border-radius: 12px; background: #0f1622; border: 1px solid #2a3546; }
+.bdh-link .cur { flex: 1; min-width: 0; font-size: 17px; overflow-wrap: anywhere; }
+.bdh-link .cur small { display: block; font-size: 13px; color: var(--inkSoft); font-family: ui-monospace, Menlo, Consolas, monospace; }
+.bdh-link.none .cur { color: var(--bdh-lit); }
+.bdh-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.bdh-actions { margin-top: 22px; padding-top: 14px; border-top: 1px solid #2a3546; }
+.bdh-warn { color: var(--bdh-lit); }
+.field { margin-bottom: 14px; }
+
+/* ---------- status bar ---------- */
+.statusbar { min-height: 60px; padding: 6px 12px; gap: 12px; font-size: 16px; background: #0d131c; border-top-color: #2a3546; flex-wrap: wrap; }
+/* The readouts change on every pointer move. If their length could wrap the
+   bar, the canvas would get shorter, re-fit and jump under the pointer, so
+   they take only the space left over and never cause a wrap. */
+.statusbar #coordReadout { flex: 0 0 18ch; overflow: hidden; white-space: nowrap; }
+.statusbar #roomReadout { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.statusbar .spacer { flex: 0 0 0; }
+.zoombox { display: inline-flex; gap: 6px; align-items: center; }
+#zoomLabel { min-width: 56px; text-align: center; }
+.quickbar { background: #0d131c; }
+.quick-btn { min-width: 48px; min-height: 48px; }
+
+/* ---------- modals and sheets ---------- */
+.modal-card { background: #121925; border-color: #2a3546; }
+.toast { font-size: 17px; }
+.bdh-scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); z-index: 100; display: grid; place-items: center; }
+.bdh-sheet { width: min(780px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow: auto; background: #121925; border: 1px solid #2a3546; border-radius: 18px; padding: 20px 24px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+.bdh-sheet h3 { margin: 0; font-size: 24px; font-weight: normal; display: flex; align-items: center; gap: 12px; }
+.bdh-sheet .note { margin: 0; font-size: 15px; color: var(--inkSoft); }
+.bdh-sheet .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.bdh-sheet .sp { flex: 1; }
+.bdh-ib { margin-left: auto; width: 48px; height: 48px; border-radius: 10px; border: 0; background: transparent; color: var(--ink); font-size: 20px; cursor: pointer; }
+.bdh-btn { min-height: 52px; border-radius: 10px; border: 2px solid #4a5d7a; background: #1a2433; color: var(--ink); font: inherit; font-size: 18px; padding: 0 16px; cursor: pointer; }
+.bdh-btn.pri { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: bold; }
+.bdh-chk { display: flex; gap: 14px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; background: #0f1622; font-size: 18px; }
+.bdh-chk .bx { flex: 0 0 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; font-weight: bold; }
+.bdh-chk.ok .bx { background: #173326; color: var(--bdh-ok); }
+.bdh-chk.bad .bx { background: #3a1a1f; color: var(--bdh-warn); }
+.bdh-chk.amb .bx { background: #3a2c14; color: var(--bdh-lit); }
+.bdh-chk.dim .bx { background: #1a212d; color: #8492a8; }
+.bdh-chk small { display: block; color: var(--inkSoft); font-size: 15px; margin-top: 4px; }
+.bdh-icgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.bdh-ict { position: relative; min-height: 104px; border-radius: 12px; border: 1px solid #33435c; background: #0f1622; color: #c9d6e6; font: inherit; font-size: 16px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; cursor: pointer; }
+.bdh-ict[aria-pressed="true"] { border-color: var(--bdh-accent2); background: #13233a; box-shadow: 0 0 0 2px rgba(124, 196, 255, .3); }
+.bdh-ict .gi { width: 40px; height: 40px; color: var(--bdh-lit); }
+.bdh-ict .sug { position: absolute; top: 6px; right: 8px; font-size: 12px; color: var(--bdh-accent2); }
+
+/* ---------- tablet ---------- */
+@media (max-width: 1280px) {
+  .hidet { display: none; }
+  .bdh-crumb { font-size: 19px; }
+  .bdh-topbar { gap: 8px; }
+}

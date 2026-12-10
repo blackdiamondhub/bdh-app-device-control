@@ -1,0 +1,2938 @@
+{
+ "devices": [
+  {
+   "counts_as": "inside",
+   "entity_id": "cover.primary_bedroom_shade",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "hidden": false,
+   "icon": null,
+   "id": "4ab3a01d-256c-53c2-9f82-b8c61d9a8f2f",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "shade",
+   "label": "Primary bedroom shade"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.primary_bedroom",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "hidden": false,
+   "icon": null,
+   "id": "67dac03d-203f-59eb-b524-919d3411a155",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Primary bedroom lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.ensuite_vanity",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "hidden": false,
+   "icon": null,
+   "id": "2adf9e60-92a0-5125-81c4-7ac089be2a97",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Ensuite vanity"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.upper_hall",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "hidden": false,
+   "icon": null,
+   "id": "72b0d8a8-f203-5e7e-bf5d-943f6736aa70",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Upper hall lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.bunk_room",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "hidden": false,
+   "icon": null,
+   "id": "776e9e82-0b34-546f-8394-c514d20bb493",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Bunk room lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.guest_room",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "hidden": false,
+   "icon": null,
+   "id": "b4afd496-3357-5919-9030-8f21cda49c40",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Guest room lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "cover.dining_window",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "6d058e2a-8e37-5ba3-a38f-98388cb58cd0",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "shade",
+   "label": "Dining window shade"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "cover.living_room_large_window",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "d1da5047-4143-5b0e-86c3-4693e16a431c",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "shade",
+   "label": "Living room large window shade"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "cover.office_window",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "9563b1b1-48b3-5bd0-a18e-71e28264c8ac",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "shade",
+   "label": "Office window shade"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.kitchen_main_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "942bb28a-ff36-55c0-b7f4-65e7cb2beeff",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Kitchen lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.kitchen_island_pendants",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "pendant",
+   "id": "afb5a0d9-cfc5-5f36-a811-507cae0d9ca2",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Kitchen island pendants"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.kitchen_under_cabinet",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "strip",
+   "id": "e80f849d-108a-5d0b-8106-45343c4de638",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Under-cabinet lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.dining_chandelier",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "chandelier",
+   "id": "ee337e50-beb9-5b3e-96b0-be0edac1d602",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Dining chandelier"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.living_room_main_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "cc0abd91-0628-56f9-a062-e84acb3a042d",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Living room main lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.living_fireplace_accent",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "fireplace",
+   "id": "ae4c9976-8f3d-57c2-9363-06b4e2f50822",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Fireplace accent"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.office_ceiling",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "f881d016-3f5b-5050-9bb8-6e838e798395",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Office lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.entry_pendant",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "pendant",
+   "id": "ec07dd88-fb8d-5348-8752-04f4f684a801",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Entry pendant"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.ski_room_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "3f4ddbc9-6b2d-5828-a059-cd37ca48e5c9",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Ski room lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.pantry_light",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "c08d874a-d764-563a-b984-514d91b971e2",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Pantry light"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.storage_light",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "baad61a4-afd7-512e-b469-5573f138ff41",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Storage light"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.powder_room_light",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "sconce",
+   "id": "6013031f-d9f1-5a51-9456-51085a2e002a",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Powder room light"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.stairs_ceiling",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "pendant",
+   "id": "5093901e-4347-54ba-963e-97120ff2e214",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Stairs lights"
+  },
+  {
+   "counts_as": "outside",
+   "entity_id": "light.deck_flood_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "flood",
+   "id": "4162db9b-f4d0-5400-9b57-6c151481b04a",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Deck flood lights"
+  },
+  {
+   "counts_as": "outside",
+   "entity_id": "light.deck_string_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "strip",
+   "id": "fd39e3b8-a979-57c9-a225-f4c1aa77bebd",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Deck string lights"
+  },
+  {
+   "counts_as": "outside",
+   "entity_id": "switch.patio_deck_heaters",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "heater",
+   "id": "f0d4b819-cb2f-53ee-8799-0990b69dbfb9",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "heater",
+   "label": "Deck heaters"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "fan.powder_room_fan",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "fan",
+   "id": "38fe7c41-128b-5782-9e91-6e99e91889ed",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "fan",
+   "label": "Powder room fan"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.rec_room",
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "hidden": false,
+   "icon": null,
+   "id": "9f538dca-4cbf-55ac-95de-98e44ae872b7",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Rec room lights"
+  },
+  {
+   "counts_as": "outside",
+   "entity_id": "light.hot_tub_lights",
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "hidden": false,
+   "icon": null,
+   "id": "f34b153a-ac3c-56f8-9622-bd8b4e18e11a",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Hot tub lights"
+  },
+  {
+   "counts_as": "outside",
+   "entity_id": "light.patio_flood",
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "hidden": false,
+   "icon": "flood",
+   "id": "a0084fc0-7e17-5e55-b853-7999ff957e33",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Patio flood lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "cover.dining_window",
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "hidden": false,
+   "icon": null,
+   "id": "03af5252-6207-4694-a11b-4cc25c7c6108",
+   "in_floor_off": false,
+   "in_more_controls": false,
+   "kind": "shade",
+   "label": "Dining window shade"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.bunk_room",
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "hidden": false,
+   "icon": "chandelier",
+   "id": "847a9d33-a3c0-44c9-a90d-56a3007a6b55",
+   "in_floor_off": true,
+   "in_more_controls": false,
+   "kind": "light",
+   "label": "Bunk room lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.garage_door_opener_light",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": null,
+   "id": "b2673428-c36b-5720-b26c-3fef0a64c91c",
+   "in_floor_off": true,
+   "in_more_controls": true,
+   "kind": "light",
+   "label": "Garage door opener light"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.stairs_sconce_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "sconce",
+   "id": "c8a09907-23f4-5ca9-9882-8b1964597d76",
+   "in_floor_off": true,
+   "in_more_controls": true,
+   "kind": "light",
+   "label": "Stairs sconce lights"
+  },
+  {
+   "counts_as": "inside",
+   "entity_id": "light.stairs_step_lights",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "hidden": false,
+   "icon": "strip",
+   "id": "164a2be7-4761-5d1b-a163-e21f6f3b7bff",
+   "in_floor_off": true,
+   "in_more_controls": true,
+   "kind": "light",
+   "label": "Stairs step lights"
+  }
+ ],
+ "edges": [
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "c6e885c4-0d4c-4fca-ad06-6814d1d6c606",
+   "kind": "wall",
+   "v1": "2c0f0601-edde-463b-ad34-525104d9414f",
+   "v2": "df8eb8d0-f949-4c0e-ab9c-7e20af009f22"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "b9441282-1eac-49ac-adfa-3ef22c392100",
+   "kind": "wall",
+   "v1": "df8eb8d0-f949-4c0e-ab9c-7e20af009f22",
+   "v2": "4e05981f-1ece-4fad-aa04-efeff3c16819"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "1ff7c6d2-99a0-4a00-adc4-4582b381b8bc",
+   "kind": "wall",
+   "v1": "4e05981f-1ece-4fad-aa04-efeff3c16819",
+   "v2": "bc895d62-421a-436c-a9c5-2032370d4e38"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "bf5e5f3f-63ed-46cd-a9a0-d2cf478ec561",
+   "kind": "wall",
+   "v1": "bc895d62-421a-436c-a9c5-2032370d4e38",
+   "v2": "b76bce77-65f1-416d-ae67-8547982611d9"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "e27c1055-c076-4dcf-af5f-8265f286e863",
+   "kind": "wall",
+   "v1": "b76bce77-65f1-416d-ae67-8547982611d9",
+   "v2": "2c0f0601-edde-463b-ad34-525104d9414f"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "45ec2b3c-1d4d-4276-ac0b-586cb5060312",
+   "kind": "wall",
+   "v1": "df8eb8d0-f949-4c0e-ab9c-7e20af009f22",
+   "v2": "55f4ade7-c5be-4b6d-a163-d8f786662929"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "aee8dcd8-28d2-456e-af01-af68c9aaf9d2",
+   "kind": "wall",
+   "v1": "55f4ade7-c5be-4b6d-a163-d8f786662929",
+   "v2": "fb405a30-60ca-456e-ac2f-2440f10dc102"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "7d57f8e2-9b47-4228-ad16-3832a4381a84",
+   "kind": "wall",
+   "v1": "fb405a30-60ca-456e-ac2f-2440f10dc102",
+   "v2": "4e05981f-1ece-4fad-aa04-efeff3c16819"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "3ead624b-1d81-49d5-af86-017b2be1a821",
+   "kind": "wall",
+   "v1": "fb405a30-60ca-456e-ac2f-2440f10dc102",
+   "v2": "10449d18-d289-47c6-ac43-f4e8b9a67d9a"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "b827889f-2ae4-40d1-affb-accf5a54990d",
+   "kind": "wall",
+   "v1": "10449d18-d289-47c6-ac43-f4e8b9a67d9a",
+   "v2": "ccf8b6f9-e2f0-46f3-a8f8-0ec949e583d7"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "0411c4bc-c6e6-4542-a596-51ac92d0c7d6",
+   "kind": "wall",
+   "v1": "ccf8b6f9-e2f0-46f3-a8f8-0ec949e583d7",
+   "v2": "bc895d62-421a-436c-a9c5-2032370d4e38"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "f05ff396-499a-41c0-aefc-80a6afda143c",
+   "kind": "wall",
+   "v1": "55f4ade7-c5be-4b6d-a163-d8f786662929",
+   "v2": "5623f99e-16f1-41f8-a193-24ae4d7e68b4"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "91de4f9c-883b-4d5a-a77f-648c82aa293e",
+   "kind": "wall",
+   "v1": "5623f99e-16f1-41f8-a193-24ae4d7e68b4",
+   "v2": "a76c703d-ed08-4627-a998-6ecd877ac2bb"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "13e59b4d-b565-4563-a8a1-4c9de636a7b7",
+   "kind": "wall",
+   "v1": "a76c703d-ed08-4627-a998-6ecd877ac2bb",
+   "v2": "10449d18-d289-47c6-ac43-f4e8b9a67d9a"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "1bae19a4-71d2-492e-aac3-cf74f49fbe0a",
+   "kind": "wall",
+   "v1": "a76c703d-ed08-4627-a998-6ecd877ac2bb",
+   "v2": "4a8cbea7-49e8-47bd-ab7b-88b764a95cb1"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "57d1eec8-cd9d-48c2-a209-e3f8e006aeb6",
+   "kind": "wall",
+   "v1": "4a8cbea7-49e8-47bd-ab7b-88b764a95cb1",
+   "v2": "de75bb36-8459-4328-aa74-4986cb4e1dac"
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "fc773c4e-7534-4780-aec8-199e6feb65a4",
+   "kind": "wall",
+   "v1": "de75bb36-8459-4328-aa74-4986cb4e1dac",
+   "v2": "ccf8b6f9-e2f0-46f3-a8f8-0ec949e583d7"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f3992ce2-9071-40ec-a223-23928a2de4b0",
+   "kind": "wall",
+   "v1": "8a5e0848-30ae-498a-a443-a9985e723e5e",
+   "v2": "66d26f0e-a992-4b9c-ab90-c49ebdb0f658"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "5ec94b03-7319-46d5-a983-b453b8d221d9",
+   "kind": "wall",
+   "v1": "66d26f0e-a992-4b9c-ab90-c49ebdb0f658",
+   "v2": "f1de2f6f-eada-406d-a186-f45f253a38b9"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "cd37a20e-25fc-49bc-a803-6cde3f7830c0",
+   "kind": "wall",
+   "v1": "f1de2f6f-eada-406d-a186-f45f253a38b9",
+   "v2": "a37e110f-b4cc-49fd-a9ae-717fe6f3fc99"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "03c2acce-5916-4548-adcd-709e369febfc",
+   "kind": "wall",
+   "v1": "a37e110f-b4cc-49fd-a9ae-717fe6f3fc99",
+   "v2": "40492c49-ff14-433b-a13f-0a7997d5899f"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "43f7f92b-3ebd-435d-a1a9-86bbda224271",
+   "kind": "wall",
+   "v1": "40492c49-ff14-433b-a13f-0a7997d5899f",
+   "v2": "8a5e0848-30ae-498a-a443-a9985e723e5e"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "c9500393-758d-4369-adb8-7ae37eafcc9d",
+   "kind": "wall",
+   "v1": "a37e110f-b4cc-49fd-a9ae-717fe6f3fc99",
+   "v2": "ec4ab13d-2813-418f-a547-1eade160deeb"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "6b1ce872-1712-40f8-a721-ecc282884de4",
+   "kind": "wall",
+   "v1": "ec4ab13d-2813-418f-a547-1eade160deeb",
+   "v2": "cba59790-6ff5-4406-afb0-ffc06d7b162a"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "eb403993-89f2-4515-a000-e563711ec1b9",
+   "kind": "wall",
+   "v1": "cba59790-6ff5-4406-afb0-ffc06d7b162a",
+   "v2": "7dbacd9b-f303-4cc9-ab25-4ecb45ad794d"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "6c50f060-8236-443e-a8b1-491092a8d75a",
+   "kind": "wall",
+   "v1": "7dbacd9b-f303-4cc9-ab25-4ecb45ad794d",
+   "v2": "40492c49-ff14-433b-a13f-0a7997d5899f"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e2ca1665-7e0a-4723-aea7-f7f52ed296bf",
+   "kind": "wall",
+   "v1": "f1de2f6f-eada-406d-a186-f45f253a38b9",
+   "v2": "9d8f1c1d-443d-44ff-a1d1-c20dddb5c70b"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "ec68cb95-8ecc-4287-a80a-6ee53529d49b",
+   "kind": "wall",
+   "v1": "9d8f1c1d-443d-44ff-a1d1-c20dddb5c70b",
+   "v2": "f897f4ce-a424-4928-a193-98be8e9980cc"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "dbe6dd35-ac66-4e0f-a8a8-2565f78cda8b",
+   "kind": "wall",
+   "v1": "f897f4ce-a424-4928-a193-98be8e9980cc",
+   "v2": "ec4ab13d-2813-418f-a547-1eade160deeb"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "20f69d31-98ab-4f3b-a92d-3961f898be57",
+   "kind": "wall",
+   "v1": "f1de2f6f-eada-406d-a186-f45f253a38b9",
+   "v2": "95831b44-b1b4-4dfa-ae6e-86f43d98c14e"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "ff6a5426-8a83-42d0-a07f-b6365ceef664",
+   "kind": "wall",
+   "v1": "95831b44-b1b4-4dfa-ae6e-86f43d98c14e",
+   "v2": "f9cfc0e8-2b70-4922-a556-c5f80307e9fe"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e9ead85c-c449-4b26-af0b-246ca8c0151a",
+   "kind": "wall",
+   "v1": "f9cfc0e8-2b70-4922-a556-c5f80307e9fe",
+   "v2": "fb95e9af-e965-4e79-ac0d-2a7fc00064bd"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "3b95eeae-cc77-4734-aa09-2b9e1df5a640",
+   "kind": "wall",
+   "v1": "fb95e9af-e965-4e79-ac0d-2a7fc00064bd",
+   "v2": "89ef749f-865b-498d-a0be-6f4f3f7e26d9"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "829dba8d-0534-494b-ab0e-ce9df05e8e17",
+   "kind": "wall",
+   "v1": "89ef749f-865b-498d-a0be-6f4f3f7e26d9",
+   "v2": "7e86c006-3c0d-46f8-ae30-4e76f9976d04"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e0b62603-eb86-4579-aedd-0c13b7bbd0cd",
+   "kind": "wall",
+   "v1": "7e86c006-3c0d-46f8-ae30-4e76f9976d04",
+   "v2": "70252514-55f1-4dae-a810-91c4b15bc1aa"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "9d87d99f-5cde-4199-a8bc-bc4fbeaba015",
+   "kind": "wall",
+   "v1": "70252514-55f1-4dae-a810-91c4b15bc1aa",
+   "v2": "76ed5696-a99b-4ed8-ae89-a20674c26cac"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "8c28f2e6-5364-4f6c-a7d8-07161f5034b0",
+   "kind": "wall",
+   "v1": "76ed5696-a99b-4ed8-ae89-a20674c26cac",
+   "v2": "dca9ec53-50ff-4cc1-a5a6-59c30743e695"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "487e8a5c-1468-42de-aa94-1acc6a298182",
+   "kind": "wall",
+   "v1": "dca9ec53-50ff-4cc1-a5a6-59c30743e695",
+   "v2": "918a8c0b-402e-4429-a5cd-31fbe9ba571d"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "7e4ed297-dbbe-49b1-ac46-ad2727d5e93d",
+   "kind": "wall",
+   "v1": "918a8c0b-402e-4429-a5cd-31fbe9ba571d",
+   "v2": "9d8f1c1d-443d-44ff-a1d1-c20dddb5c70b"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "b49bd6b1-ddf4-4b9f-a0bb-4c01cc14f80b",
+   "kind": "wall",
+   "v1": "70252514-55f1-4dae-a810-91c4b15bc1aa",
+   "v2": "f2b056ac-be9b-4cee-a0d8-595ccc3d3802"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "b237cee2-d5e8-4f84-a11b-25d244cec070",
+   "kind": "wall",
+   "v1": "f2b056ac-be9b-4cee-a0d8-595ccc3d3802",
+   "v2": "705be85e-ad9d-4098-a81b-214efdaf86d4"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "6b81e84c-c592-4fda-a132-a59c9ba7a4c6",
+   "kind": "wall",
+   "v1": "705be85e-ad9d-4098-a81b-214efdaf86d4",
+   "v2": "76ed5696-a99b-4ed8-ae89-a20674c26cac"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e369ec5f-8600-4291-a994-044f1def22dd",
+   "kind": "wall",
+   "v1": "cba59790-6ff5-4406-afb0-ffc06d7b162a",
+   "v2": "4b7a323b-ee8c-4a31-ae48-65ebcc1249f5"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "b7b31784-d874-4cc2-a677-b3945b2eeae6",
+   "kind": "wall",
+   "v1": "4b7a323b-ee8c-4a31-ae48-65ebcc1249f5",
+   "v2": "ff236770-14bb-415e-ac8d-e8a0c5d8dea2"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "313b5510-8875-4cee-af7f-cf80617f2d9a",
+   "kind": "wall",
+   "v1": "ff236770-14bb-415e-ac8d-e8a0c5d8dea2",
+   "v2": "7dbacd9b-f303-4cc9-ab25-4ecb45ad794d"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "b9f5f918-b0ec-4832-abe2-bd884cd71e6e",
+   "kind": "wall",
+   "v1": "f897f4ce-a424-4928-a193-98be8e9980cc",
+   "v2": "f02694dd-9ac6-4697-a923-024d7526fd53"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e939a3c0-e55a-49de-a083-80d09f09621a",
+   "kind": "wall",
+   "v1": "f02694dd-9ac6-4697-a923-024d7526fd53",
+   "v2": "c383e97f-6696-4175-a652-e6af540892b1"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "55b27328-59ee-494a-a15e-75d8097c9406",
+   "kind": "wall",
+   "v1": "c383e97f-6696-4175-a652-e6af540892b1",
+   "v2": "4b7a323b-ee8c-4a31-ae48-65ebcc1249f5"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "ae534bc4-ab80-4a9a-a5e7-92d4e85ad94e",
+   "kind": "wall",
+   "v1": "918a8c0b-402e-4429-a5cd-31fbe9ba571d",
+   "v2": "170236b6-4c5f-4310-aa06-dea6f7284a84"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "afb2826a-02bc-4ac4-a094-65fa70435d18",
+   "kind": "wall",
+   "v1": "170236b6-4c5f-4310-aa06-dea6f7284a84",
+   "v2": "f02694dd-9ac6-4697-a923-024d7526fd53"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "7ebe18cc-4015-476e-a34a-89bcfd54d9f2",
+   "kind": "wall",
+   "v1": "dca9ec53-50ff-4cc1-a5a6-59c30743e695",
+   "v2": "8221c95e-5e6d-4028-a9e1-024e9373dbfc"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "38ac3da0-7ddf-4f16-a6a4-7d70fa91740a",
+   "kind": "wall",
+   "v1": "8221c95e-5e6d-4028-a9e1-024e9373dbfc",
+   "v2": "170236b6-4c5f-4310-aa06-dea6f7284a84"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "28bd26b6-4a1a-4b60-a874-e026032f82fc",
+   "kind": "wall",
+   "v1": "76ed5696-a99b-4ed8-ae89-a20674c26cac",
+   "v2": "e9802caf-23fd-44bd-a11b-ae9fef4ac201"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "478a25c0-fcbe-4c7e-a957-1df077cf7e0a",
+   "kind": "wall",
+   "v1": "e9802caf-23fd-44bd-a11b-ae9fef4ac201",
+   "v2": "8221c95e-5e6d-4028-a9e1-024e9373dbfc"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "49c3fe9b-3199-41ed-a64f-8eeb5f65f481",
+   "kind": "wall",
+   "v1": "c383e97f-6696-4175-a652-e6af540892b1",
+   "v2": "59578c80-d929-478e-ad63-be305fc857ba"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "619af199-836c-44a3-a52e-3d29858ba347",
+   "kind": "wall",
+   "v1": "59578c80-d929-478e-ad63-be305fc857ba",
+   "v2": "0377434f-656a-440d-a0e1-c47f9ff0d139"
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "58ff590e-a7b2-4b38-a354-539e25b15c14",
+   "kind": "wall",
+   "v1": "0377434f-656a-440d-a0e1-c47f9ff0d139",
+   "v2": "ff236770-14bb-415e-ac8d-e8a0c5d8dea2"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "4c3f48f2-03a7-4080-aad6-56e206b6a4ec",
+   "kind": "wall",
+   "v1": "d0ec2543-d81c-4e95-a8f3-2613b03c5d11",
+   "v2": "ce8a641f-b673-48a9-a728-f76f07cf6efd"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "4dbdf6fd-4c05-4053-abf9-f1cd83f1bd77",
+   "kind": "wall",
+   "v1": "ce8a641f-b673-48a9-a728-f76f07cf6efd",
+   "v2": "1b277d22-4c92-4550-adf3-bdf2eeb60ac4"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "0f01a3ca-9db8-450c-ad9d-b71ac1ac2ba8",
+   "kind": "wall",
+   "v1": "1b277d22-4c92-4550-adf3-bdf2eeb60ac4",
+   "v2": "2631a986-63d5-455c-a8c4-9f56c0b18718"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "e8946463-da2f-4cd5-aec5-ed93e2654a49",
+   "kind": "wall",
+   "v1": "2631a986-63d5-455c-a8c4-9f56c0b18718",
+   "v2": "d0ec2543-d81c-4e95-a8f3-2613b03c5d11"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "77d77dac-d446-4f02-acbd-b1bc8b02b04e",
+   "kind": "wall",
+   "v1": "ce8a641f-b673-48a9-a728-f76f07cf6efd",
+   "v2": "813e6fe0-7baf-4a9a-affb-c230ca7f0d6e"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "52c6e47c-61f6-4ea2-a67d-684c0d9a1fde",
+   "kind": "wall",
+   "v1": "813e6fe0-7baf-4a9a-affb-c230ca7f0d6e",
+   "v2": "3088aee1-3043-46bf-a9ba-1231fa9f95d3"
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "904698a5-fa54-42db-a6a5-09b5c8959aef",
+   "kind": "wall",
+   "v1": "3088aee1-3043-46bf-a9ba-1231fa9f95d3",
+   "v2": "1b277d22-4c92-4550-adf3-bdf2eeb60ac4"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "cdf40bf5-8c21-4f1b-a3ad-7085481a965f",
+   "kind": "wall",
+   "v1": "2785f3e3-e8ce-4219-aa46-913376c08be5",
+   "v2": "abc1eff0-bdd1-468e-aad0-f580a36466f2"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "4d5d9fc7-b26c-4555-aa01-9e17aaa43709",
+   "kind": "wall",
+   "v1": "abc1eff0-bdd1-468e-aad0-f580a36466f2",
+   "v2": "e0b3c894-49c9-4aba-a154-312495d0285e"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "0b29cbec-0afb-4b12-ad0d-f0fcd11fb8a6",
+   "kind": "wall",
+   "v1": "e0b3c894-49c9-4aba-a154-312495d0285e",
+   "v2": "803a6c03-3d8f-4059-a683-92537324e845"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "74c49be8-31d8-4c5e-ada1-79383001b572",
+   "kind": "wall",
+   "v1": "803a6c03-3d8f-4059-a683-92537324e845",
+   "v2": "2785f3e3-e8ce-4219-aa46-913376c08be5"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "e415ace2-5a48-41d4-aa54-38126c6b9408",
+   "kind": "wall",
+   "v1": "abc1eff0-bdd1-468e-aad0-f580a36466f2",
+   "v2": "477038a6-14a7-4fb0-addc-c4b668cbafa4"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "2e215462-6690-43f8-aea7-0d72e1586e74",
+   "kind": "wall",
+   "v1": "477038a6-14a7-4fb0-addc-c4b668cbafa4",
+   "v2": "9c008e72-9d90-4e54-a116-eb0206c67e88"
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "1e575e17-82ef-48f9-aa62-5e47b6231685",
+   "kind": "wall",
+   "v1": "9c008e72-9d90-4e54-a116-eb0206c67e88",
+   "v2": "e0b3c894-49c9-4aba-a154-312495d0285e"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "4037ec1a-55ca-4ea4-a45a-b2aa99356cb0",
+   "kind": "wall",
+   "v1": "3dfd051d-b972-4c03-ad43-bd6dac9a55c7",
+   "v2": "32db7b7e-a176-43b4-acf7-aa0e26b6ea90"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "8b1a9a3c-d861-4c62-a88d-aacc551e542e",
+   "kind": "wall",
+   "v1": "32db7b7e-a176-43b4-acf7-aa0e26b6ea90",
+   "v2": "22d4a689-0d6e-4ef3-acf0-0b99aac2f34f"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "52a4b19c-337e-41de-a6fb-24ac5ecc652a",
+   "kind": "wall",
+   "v1": "22d4a689-0d6e-4ef3-acf0-0b99aac2f34f",
+   "v2": "a19fd8f2-d53e-4d7c-aac0-8842bd9b22e0"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "ae3879f9-2fb4-4573-aced-49a97e1691c7",
+   "kind": "wall",
+   "v1": "a19fd8f2-d53e-4d7c-aac0-8842bd9b22e0",
+   "v2": "b5acc461-6537-4167-aecc-aa313da72553"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "db619ec2-c6ee-43a0-a938-f352a23fe834",
+   "kind": "wall",
+   "v1": "b5acc461-6537-4167-aecc-aa313da72553",
+   "v2": "9b833776-9d9d-4aac-a5ef-7786540c3bb0"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "1c053202-3e7f-4a64-aae5-1972b2b64788",
+   "kind": "wall",
+   "v1": "9b833776-9d9d-4aac-a5ef-7786540c3bb0",
+   "v2": "e313bcc8-8f11-4e0e-ae2a-7bd800dbb172"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "bf6596c7-42a6-42c1-a913-d1d712e36b6d",
+   "kind": "wall",
+   "v1": "e313bcc8-8f11-4e0e-ae2a-7bd800dbb172",
+   "v2": "3dfd051d-b972-4c03-ad43-bd6dac9a55c7"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "9c6c8cae-2656-44d8-a6c0-defea8ae2904",
+   "kind": "wall",
+   "v1": "22d4a689-0d6e-4ef3-acf0-0b99aac2f34f",
+   "v2": "1331ec2d-67d1-47e7-ad4d-513d63d5b7ab"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "aefd08c4-eae4-4c8a-a3af-7774ab8eecfe",
+   "kind": "wall",
+   "v1": "1331ec2d-67d1-47e7-ad4d-513d63d5b7ab",
+   "v2": "898e52ae-d2c5-4bc8-a2ae-387eb249ce04"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "95a8eb5e-1848-4da4-a504-254ef512e028",
+   "kind": "wall",
+   "v1": "898e52ae-d2c5-4bc8-a2ae-387eb249ce04",
+   "v2": "a19fd8f2-d53e-4d7c-aac0-8842bd9b22e0"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "4e2b2394-851d-4062-a7f1-c38472585786",
+   "kind": "wall",
+   "v1": "9b833776-9d9d-4aac-a5ef-7786540c3bb0",
+   "v2": "5edb2008-9840-4cfe-a947-601847d93e32"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "68679e97-b339-43c1-a25f-c1a7542fce05",
+   "kind": "wall",
+   "v1": "5edb2008-9840-4cfe-a947-601847d93e32",
+   "v2": "8d979c67-122c-43a5-a3be-1fb76f813d11"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "fe1b2b0a-9a52-4e90-a928-2e1af16e3414",
+   "kind": "wall",
+   "v1": "8d979c67-122c-43a5-a3be-1fb76f813d11",
+   "v2": "d5a38aca-b21a-4be0-a0bb-135acc201ee4"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "24328651-a965-49fb-a13d-36e15933bc8f",
+   "kind": "wall",
+   "v1": "d5a38aca-b21a-4be0-a0bb-135acc201ee4",
+   "v2": "e313bcc8-8f11-4e0e-ae2a-7bd800dbb172"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "99a5a2bc-9bff-4322-aa19-8e4c68681e76",
+   "kind": "wall",
+   "v1": "1331ec2d-67d1-47e7-ad4d-513d63d5b7ab",
+   "v2": "0f8e796e-5239-4e7c-a356-b13ec1a76b98"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "879f2240-f8c3-426a-a8a5-2210732b25ce",
+   "kind": "wall",
+   "v1": "0f8e796e-5239-4e7c-a356-b13ec1a76b98",
+   "v2": "b76104b7-cfbd-4e7d-ab91-784784e25231"
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "6810fe98-036d-46d2-adc7-3388c7e8e0f6",
+   "kind": "wall",
+   "v1": "b76104b7-cfbd-4e7d-ab91-784784e25231",
+   "v2": "898e52ae-d2c5-4bc8-a2ae-387eb249ce04"
+  }
+ ],
+ "floors": [
+  {
+   "id": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "kind": "indoor",
+   "name": "Upper floor",
+   "order": 0
+  },
+  {
+   "id": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "kind": "indoor",
+   "name": "Main floor",
+   "order": 1
+  },
+  {
+   "id": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "kind": "indoor",
+   "name": "Lower floor",
+   "order": 2
+  },
+  {
+   "id": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "kind": "outside",
+   "name": "Grounds",
+   "order": 3
+  },
+  {
+   "id": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "kind": "indoor",
+   "name": "Floor 5",
+   "order": 4
+  }
+ ],
+ "furniture": [
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 84,
+   "id": "8570819b-1310-526a-9c6d-98d9ed0d3313",
+   "kind": "bed_king",
+   "mirror": false,
+   "rotation": 0,
+   "w": 80,
+   "x": 150,
+   "y": 100
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 18,
+   "id": "72f83e72-9219-52dd-b916-dfff848c09d1",
+   "kind": "nightstand",
+   "mirror": false,
+   "rotation": 0,
+   "w": 20,
+   "x": 95,
+   "y": 30
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 18,
+   "id": "3aa99f3e-6fef-52f5-a24b-ecaa76884166",
+   "kind": "nightstand",
+   "mirror": false,
+   "rotation": 0,
+   "w": 20,
+   "x": 205,
+   "y": 30
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 64,
+   "id": "2d7101cd-b9fe-5781-b945-513ce5a4043a",
+   "kind": "bathtub",
+   "mirror": false,
+   "rotation": 0,
+   "w": 32,
+   "x": 390,
+   "y": 50
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 80,
+   "id": "4d76fc3a-05ee-50fa-897c-5aca3ae9622a",
+   "kind": "bunk_bed",
+   "mirror": false,
+   "rotation": 0,
+   "w": 40,
+   "x": 480,
+   "y": 50
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 80,
+   "id": "cbf22dcb-b5a8-5289-8e51-9d37326c3b11",
+   "kind": "bunk_bed",
+   "mirror": false,
+   "rotation": 0,
+   "w": 40,
+   "x": 680,
+   "y": 50
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "h": 80,
+   "id": "7f31b733-c957-55f3-9b50-78f2084c3338",
+   "kind": "bed_queen",
+   "mirror": false,
+   "rotation": 0,
+   "w": 60,
+   "x": 660,
+   "y": 270
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 44,
+   "id": "e29c547a-cb9a-5e10-8537-6fd3adec1eff",
+   "kind": "kitchen_island",
+   "mirror": false,
+   "rotation": 0,
+   "w": 100,
+   "x": 140,
+   "y": 110
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 24,
+   "id": "0ea41bc3-45bb-5979-997a-c390d2ac8bce",
+   "kind": "counter",
+   "mirror": false,
+   "rotation": 0,
+   "w": 180,
+   "x": 130,
+   "y": 12
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 110,
+   "id": "58e8874a-19fb-546e-9af1-0bdac7141212",
+   "kind": "counter",
+   "mirror": false,
+   "rotation": 0,
+   "w": 24,
+   "x": 12,
+   "y": 120
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 30,
+   "id": "f35a284f-dd7a-55cf-95fd-13ad9f6b2eb8",
+   "kind": "range",
+   "mirror": false,
+   "rotation": 0,
+   "w": 24,
+   "x": 12,
+   "y": 45
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 110,
+   "id": "61bfeff8-72cd-55d1-ab94-e8f7bede3eda",
+   "kind": "dining_table",
+   "mirror": false,
+   "rotation": 0,
+   "w": 50,
+   "x": 330,
+   "y": 110
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "92f87ed7-04ee-5b6d-a6f5-5d618b73020d",
+   "kind": "chair",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 295,
+   "y": 75
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "92285bae-6a62-5fc3-a36f-661465b05be2",
+   "kind": "chair",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 365,
+   "y": 75
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "346b6ad5-f42e-52af-b95c-64a995159e9d",
+   "kind": "chair",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 295,
+   "y": 110
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "6dfb4ef4-1b74-586a-8237-e1d333f54909",
+   "kind": "chair",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 365,
+   "y": 110
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "78889627-ff87-522e-a5ec-8253248b8a68",
+   "kind": "chair",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 295,
+   "y": 145
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "ceb8a4b3-ebcc-5753-9bd9-a5da4be001c3",
+   "kind": "chair",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 365,
+   "y": 145
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 150,
+   "id": "02fd3e9f-07bd-5bc1-8695-fe83b74cea26",
+   "kind": "rug",
+   "mirror": false,
+   "rotation": 0,
+   "w": 130,
+   "x": 540,
+   "y": 120
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 130,
+   "id": "9f8b2931-48f0-5566-a4a5-644cddb26fb9",
+   "kind": "sectional",
+   "mirror": false,
+   "rotation": 0,
+   "w": 40,
+   "x": 470,
+   "y": 120
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 64,
+   "id": "0af78250-dd48-50af-ab6e-c879e0bda58a",
+   "kind": "coffee_table",
+   "mirror": false,
+   "rotation": 0,
+   "w": 36,
+   "x": 540,
+   "y": 120
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 34,
+   "id": "9c156766-45ff-523c-9fa2-f293fb7ac148",
+   "kind": "armchair",
+   "mirror": false,
+   "rotation": 30,
+   "w": 34,
+   "x": 600,
+   "y": 200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 64,
+   "id": "0ca5cdd8-feff-5a66-a6f9-1557786292ec",
+   "kind": "fireplace",
+   "mirror": false,
+   "rotation": 0,
+   "w": 26,
+   "x": 706,
+   "y": 110
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 30,
+   "id": "56c0d1da-f993-5b47-aea0-b290d521f111",
+   "kind": "desk",
+   "mirror": false,
+   "rotation": 180,
+   "w": 90,
+   "x": 800,
+   "y": 240
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 60,
+   "id": "6698cf40-096d-5306-ad63-79d50ebaa424",
+   "kind": "bookshelf",
+   "mirror": false,
+   "rotation": 0,
+   "w": 20,
+   "x": 888,
+   "y": 100
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 150,
+   "id": "dabff301-3583-5f85-a073-7d03f67abede",
+   "kind": "stairs",
+   "mirror": false,
+   "rotation": 90,
+   "w": 60,
+   "x": 510,
+   "y": 300
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 28,
+   "id": "107dfd69-99fe-5c35-ad9a-a2d8919f1f8a",
+   "kind": "toilet",
+   "mirror": false,
+   "rotation": 90,
+   "w": 20,
+   "x": 612,
+   "y": 320
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 18,
+   "id": "bafb3567-8618-5539-8cbd-8145957ab677",
+   "kind": "bench",
+   "mirror": false,
+   "rotation": 0,
+   "w": 120,
+   "x": 200,
+   "y": 328
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 100,
+   "id": "adcfbd71-0be0-5ad1-bfeb-f99084479b38",
+   "kind": "ski_rack",
+   "mirror": false,
+   "rotation": 0,
+   "w": 18,
+   "x": 114,
+   "y": 270
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 26,
+   "id": "3ffdbaae-bfe4-565b-b82c-88b34332446f",
+   "kind": "washer",
+   "mirror": false,
+   "rotation": 0,
+   "w": 26,
+   "x": 280,
+   "y": 220
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 26,
+   "id": "cdb068ad-0857-5d40-b021-91e1358917cd",
+   "kind": "dryer",
+   "mirror": false,
+   "rotation": 0,
+   "w": 26,
+   "x": 250,
+   "y": 220
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 60,
+   "id": "94ba5d78-73ac-50b1-95cb-fc263e8834b7",
+   "kind": "patio_table",
+   "mirror": false,
+   "rotation": 0,
+   "w": 60,
+   "x": 300,
+   "y": -100
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 70,
+   "id": "858d911b-c976-5147-8582-a5a4f42f2324",
+   "kind": "lounger",
+   "mirror": false,
+   "rotation": 0,
+   "w": 30,
+   "x": 60,
+   "y": -90
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "h": 24,
+   "id": "9c2e486e-6c67-5af3-9a35-524ee1fc4fa8",
+   "kind": "bbq",
+   "mirror": false,
+   "rotation": 0,
+   "w": 40,
+   "x": 390,
+   "y": -175
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "h": 54,
+   "id": "928886de-0ad3-51fa-a861-123f3aaa05a5",
+   "kind": "pool_table",
+   "mirror": false,
+   "rotation": 0,
+   "w": 100,
+   "x": 200,
+   "y": 150
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "h": 36,
+   "id": "0a9bd2ac-ebef-5d38-9c90-7741829d25ea",
+   "kind": "sofa",
+   "mirror": false,
+   "rotation": 90,
+   "w": 84,
+   "x": 380,
+   "y": 150
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "h": 90,
+   "id": "7fdc23db-5d76-5bdb-826d-9a572f6c9b33",
+   "kind": "hot_tub",
+   "mirror": false,
+   "rotation": 0,
+   "w": 90,
+   "x": 440,
+   "y": 120
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "h": 60,
+   "id": "51f7de95-da70-54ef-a32f-3aa5d4bfb826",
+   "kind": "patio_table",
+   "mirror": false,
+   "rotation": 0,
+   "w": 60,
+   "x": 150,
+   "y": 120
+  }
+ ],
+ "openings": [
+  {
+   "device": "4ab3a01d-256c-53c2-9f82-b8c61d9a8f2f",
+   "edge": "c6e885c4-0d4c-4fca-ad06-6814d1d6c606",
+   "hinge": "start",
+   "id": "c8ff927b-5675-54b6-814a-46e1fae57dc9",
+   "kind": "window",
+   "offset": 150,
+   "opens_into": null,
+   "swing": "left",
+   "width": 80
+  },
+  {
+   "device": null,
+   "edge": "1ff7c6d2-99a0-4a00-adc4-4582b381b8bc",
+   "hinge": "start",
+   "id": "2d4a002c-a87e-58a2-9e9a-e00aee2e2363",
+   "kind": "door",
+   "offset": 50,
+   "opens_into": "a550c126-5892-5d34-8fee-a19da18b3892",
+   "swing": "left",
+   "width": 34
+  },
+  {
+   "device": null,
+   "edge": "7d57f8e2-9b47-4228-ad16-3832a4381a84",
+   "hinge": "end",
+   "id": "e340adec-5fc0-5a9d-b3f0-09fc3925401a",
+   "kind": "door",
+   "offset": 60,
+   "opens_into": "21d1b1ee-dbc2-54a7-8238-8064ffb5cae9",
+   "swing": "right",
+   "width": 30
+  },
+  {
+   "device": "6d058e2a-8e37-5ba3-a38f-98388cb58cd0",
+   "edge": "cd37a20e-25fc-49bc-a803-6cde3f7830c0",
+   "hinge": "start",
+   "id": "f5cf2071-f2da-5621-8dac-cd1715f4a736",
+   "kind": "window",
+   "offset": 90,
+   "opens_into": null,
+   "swing": "left",
+   "width": 72
+  },
+  {
+   "device": "d1da5047-4143-5b0e-86c3-4693e16a431c",
+   "edge": "e9ead85c-c449-4b26-af0b-246ca8c0151a",
+   "hinge": "start",
+   "id": "13501e47-9ac0-51de-89f7-e1e4d4144fb1",
+   "kind": "window",
+   "offset": 40,
+   "opens_into": null,
+   "swing": "left",
+   "width": 64
+  },
+  {
+   "device": "9563b1b1-48b3-5bd0-a18e-71e28264c8ac",
+   "edge": "b237cee2-d5e8-4f84-a11b-25d244cec070",
+   "hinge": "start",
+   "id": "3d4c7b98-e112-582d-8a3e-1ea76b2d5abd",
+   "kind": "window",
+   "offset": 100,
+   "opens_into": null,
+   "swing": "left",
+   "width": 60
+  },
+  {
+   "device": null,
+   "edge": "03c2acce-5916-4548-adcd-709e369febfc",
+   "hinge": "start",
+   "id": "8c3469ea-4cf9-52af-900b-a543a69c393f",
+   "kind": "sliding",
+   "offset": 120,
+   "opens_into": "b752cea3-f9c1-50bf-bbb2-81bda7d705b7",
+   "swing": "left",
+   "width": 72
+  },
+  {
+   "device": null,
+   "edge": "6c50f060-8236-443e-a8b1-491092a8d75a",
+   "hinge": "start",
+   "id": "565718d6-cd3a-592c-b760-90616567aa89",
+   "kind": "window",
+   "offset": 100,
+   "opens_into": null,
+   "swing": "left",
+   "width": 48
+  },
+  {
+   "device": null,
+   "edge": "afb2826a-02bc-4ac4-a094-65fa70435d18",
+   "hinge": "start",
+   "id": "f9ad9cb7-62f9-50c7-ae2d-547492076a51",
+   "kind": "door",
+   "offset": 60,
+   "opens_into": null,
+   "swing": "left",
+   "width": 40
+  },
+  {
+   "device": null,
+   "edge": "b9f5f918-b0ec-4832-abe2-bd884cd71e6e",
+   "hinge": "end",
+   "id": "20e5d87d-1204-572f-9c29-c566ed600bed",
+   "kind": "door",
+   "offset": 70,
+   "opens_into": "e5b10223-4e67-5d5a-b35b-6baf707f3cc0",
+   "swing": "right",
+   "width": 34
+  },
+  {
+   "device": null,
+   "edge": "9d87d99f-5cde-4199-a8bc-bc4fbeaba015",
+   "hinge": "start",
+   "id": "e0a32ae9-785c-57de-baff-bbd511209c65",
+   "kind": "door",
+   "offset": 100,
+   "opens_into": "25a08227-f080-51ee-b5f3-73d160f2e071",
+   "swing": "left",
+   "width": 34
+  },
+  {
+   "device": null,
+   "edge": "8c28f2e6-5364-4f6c-a7d8-07161f5034b0",
+   "hinge": "end",
+   "id": "f0d041f2-2ef9-5034-bb9c-4ed73036cfd0",
+   "kind": "door",
+   "offset": 60,
+   "opens_into": "9594dca0-35d6-5710-980d-1fa021aaa312",
+   "swing": "right",
+   "width": 30
+  },
+  {
+   "device": null,
+   "edge": "eb403993-89f2-4515-a000-e563711ec1b9",
+   "hinge": "start",
+   "id": "0218b9d1-4077-5e84-9d98-6d08c4a999e9",
+   "kind": "opening",
+   "offset": 50,
+   "opens_into": null,
+   "swing": "left",
+   "width": 30
+  },
+  {
+   "device": null,
+   "edge": "b7b31784-d874-4cc2-a677-b3945b2eeae6",
+   "hinge": "start",
+   "id": "c9bdb955-ba5c-5a00-92be-7ce07d68a42f",
+   "kind": "door",
+   "offset": 50,
+   "opens_into": "f75f4930-1363-55d1-b402-b1fc6c0a0270",
+   "swing": "right",
+   "width": 30
+  },
+  {
+   "device": null,
+   "edge": "ae534bc4-ab80-4a9a-a5e7-92d4e85ad94e",
+   "hinge": "start",
+   "id": "1c2924e4-8e4f-5933-bfbf-1389b0e22586",
+   "kind": "opening",
+   "offset": 40,
+   "opens_into": null,
+   "swing": "left",
+   "width": 50
+  },
+  {
+   "device": "03af5252-6207-4694-a11b-4cc25c7c6108",
+   "edge": "4037ec1a-55ca-4ea4-a45a-b2aa99356cb0",
+   "hinge": "start",
+   "id": "4678b3c6-5e1d-4e3c-a38d-1ab65501c218",
+   "kind": "window",
+   "offset": 60,
+   "opens_into": null,
+   "swing": "left",
+   "width": 36
+  },
+  {
+   "device": null,
+   "edge": "52a4b19c-337e-41de-a6fb-24ac5ecc652a",
+   "hinge": "end",
+   "id": "4578b233-611d-42f5-a28d-19235801c6d1",
+   "kind": "door",
+   "offset": 29,
+   "opens_into": "3d9756a6-ca81-4f40-ad09-c1567360ce8c",
+   "swing": "left",
+   "width": 33
+  }
+ ],
+ "pins": [
+  {
+   "device": "67dac03d-203f-59eb-b524-919d3411a155",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "e88f4d2a-4e9d-5627-82fb-85b934fa0448",
+   "x": 150,
+   "y": 190
+  },
+  {
+   "device": "2adf9e60-92a0-5125-81c4-7ac089be2a97",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "404ac343-82a8-5f8f-ba8e-d840103b222e",
+   "x": 360,
+   "y": 100
+  },
+  {
+   "device": "72b0d8a8-f203-5e7e-bf5d-943f6736aa70",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "a443aee4-48f2-53bb-851d-22698ce3624e",
+   "x": 450,
+   "y": 190
+  },
+  {
+   "device": "776e9e82-0b34-546f-8394-c514d20bb493",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "7adce178-f41e-5f8a-9f46-8970615478b2",
+   "x": 580,
+   "y": 70
+  },
+  {
+   "device": "b4afd496-3357-5919-9030-8f21cda49c40",
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "59da3287-e7f4-5417-97eb-7016898b60df",
+   "x": 660,
+   "y": 180
+  },
+  {
+   "device": "942bb28a-ff36-55c0-b7f4-65e7cb2beeff",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "03abab21-cb04-500b-a8f7-2c2253c7b77e",
+   "x": 50,
+   "y": 60
+  },
+  {
+   "device": "afb5a0d9-cfc5-5f36-a811-507cae0d9ca2",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "51f329d3-325f-5373-a06b-6f248437a052",
+   "x": 140,
+   "y": 110
+  },
+  {
+   "device": "e80f849d-108a-5d0b-8106-45343c4de638",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "c569b8e4-349a-59a6-b452-66636f7cb9b8",
+   "x": 50,
+   "y": 140
+  },
+  {
+   "device": "ee337e50-beb9-5b3e-96b0-be0edac1d602",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "c23d345c-fb92-5c7a-9170-e25a08eaf281",
+   "x": 330,
+   "y": 100
+  },
+  {
+   "device": "cc0abd91-0628-56f9-a062-e84acb3a042d",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "d7b7c677-a283-54a0-b083-1cc7bdbe6a72",
+   "x": 520,
+   "y": 110
+  },
+  {
+   "device": "ae4c9976-8f3d-57c2-9363-06b4e2f50822",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "8b3e8acf-b265-5264-95db-4c0803b64d5d",
+   "x": 660,
+   "y": 110
+  },
+  {
+   "device": "f881d016-3f5b-5050-9bb8-6e838e798395",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "ed088750-60f8-542e-83ed-1db4778bc5b2",
+   "x": 810,
+   "y": 160
+  },
+  {
+   "device": "ec07dd88-fb8d-5348-8752-04f4f684a801",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "08d9a310-c1db-5c6c-93c8-1ca4099bb613",
+   "x": 360,
+   "y": 260
+  },
+  {
+   "device": "3f4ddbc9-6b2d-5828-a059-cd37ca48e5c9",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "718ecd16-9878-59be-ae3d-276e9e3a343b",
+   "x": 200,
+   "y": 300
+  },
+  {
+   "device": "c08d874a-d764-563a-b984-514d91b971e2",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "0572c5b8-c001-581c-8a2d-51d4b31aa8bf",
+   "x": 50,
+   "y": 250
+  },
+  {
+   "device": "baad61a4-afd7-512e-b469-5573f138ff41",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "9baba8e5-bd03-511d-bffd-957e5e038c3b",
+   "x": 50,
+   "y": 360
+  },
+  {
+   "device": "6013031f-d9f1-5a51-9456-51085a2e002a",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "43358834-2fbe-5c73-9315-f871aff30c07",
+   "x": 640,
+   "y": 300
+  },
+  {
+   "device": "5093901e-4347-54ba-963e-97120ff2e214",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "5efd2b28-910f-553f-8d56-07565e491def",
+   "x": 510,
+   "y": 300
+  },
+  {
+   "device": "4162db9b-f4d0-5400-9b57-6c151481b04a",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "a87c1fdc-0c72-57c9-ad1e-1148fed0fae1",
+   "x": 60,
+   "y": -170
+  },
+  {
+   "device": "fd39e3b8-a979-57c9-a225-f4c1aa77bebd",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "227e970d-64bc-537e-b55d-cc918dce2aa9",
+   "x": 300,
+   "y": -170
+  },
+  {
+   "device": "f0d4b819-cb2f-53ee-8799-0990b69dbfb9",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "b7cf843a-939e-5d7b-b802-8c2c4cf2fc10",
+   "x": 180,
+   "y": -100
+  },
+  {
+   "device": "38fe7c41-128b-5782-9e91-6e99e91889ed",
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "5aeb492b-3a26-5240-8074-4c358119d59b",
+   "x": 690,
+   "y": 310
+  },
+  {
+   "device": "9f538dca-4cbf-55ac-95de-98e44ae872b7",
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "22a6a60f-cbb0-5123-b3a5-038982c849c9",
+   "x": 240,
+   "y": 150
+  },
+  {
+   "device": "f34b153a-ac3c-56f8-9622-bd8b4e18e11a",
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "a5cd899b-cffd-5452-a947-88e622f5626b",
+   "x": 440,
+   "y": 40
+  },
+  {
+   "device": "a0084fc0-7e17-5e55-b853-7999ff957e33",
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "a4044bf0-cca5-58d4-99c4-471c72920979",
+   "x": 60,
+   "y": 40
+  },
+  {
+   "device": "847a9d33-a3c0-44c9-a90d-56a3007a6b55",
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "b4fa3e56-204e-4740-afbe-6fe68f9f0afc",
+   "x": 120,
+   "y": 84
+  }
+ ],
+ "rooms": [
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "c0e1aebf-1aaf-51ea-92c8-d28da1cade04",
+   "loop": [
+    {
+     "edge": "c6e885c4-0d4c-4fca-ad06-6814d1d6c606",
+     "reversed": false
+    },
+    {
+     "edge": "b9441282-1eac-49ac-adfa-3ef22c392100",
+     "reversed": false
+    },
+    {
+     "edge": "1ff7c6d2-99a0-4a00-adc4-4582b381b8bc",
+     "reversed": false
+    },
+    {
+     "edge": "bf5e5f3f-63ed-46cd-a9a0-d2cf478ec561",
+     "reversed": false
+    },
+    {
+     "edge": "e27c1055-c076-4dcf-af5f-8265f286e863",
+     "reversed": false
+    }
+   ],
+   "name": "Primary bedroom",
+   "outdoor": false
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "21d1b1ee-dbc2-54a7-8238-8064ffb5cae9",
+   "loop": [
+    {
+     "edge": "45ec2b3c-1d4d-4276-ac0b-586cb5060312",
+     "reversed": false
+    },
+    {
+     "edge": "aee8dcd8-28d2-456e-af01-af68c9aaf9d2",
+     "reversed": false
+    },
+    {
+     "edge": "7d57f8e2-9b47-4228-ad16-3832a4381a84",
+     "reversed": false
+    },
+    {
+     "edge": "b9441282-1eac-49ac-adfa-3ef22c392100",
+     "reversed": true
+    }
+   ],
+   "name": "Ensuite",
+   "outdoor": false
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "a550c126-5892-5d34-8fee-a19da18b3892",
+   "loop": [
+    {
+     "edge": "7d57f8e2-9b47-4228-ad16-3832a4381a84",
+     "reversed": true
+    },
+    {
+     "edge": "3ead624b-1d81-49d5-af86-017b2be1a821",
+     "reversed": false
+    },
+    {
+     "edge": "b827889f-2ae4-40d1-affb-accf5a54990d",
+     "reversed": false
+    },
+    {
+     "edge": "0411c4bc-c6e6-4542-a596-51ac92d0c7d6",
+     "reversed": false
+    },
+    {
+     "edge": "1ff7c6d2-99a0-4a00-adc4-4582b381b8bc",
+     "reversed": true
+    }
+   ],
+   "name": "Hall",
+   "outdoor": false
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "07052c21-1349-5b9b-8b57-ee9fc2f9c8d5",
+   "loop": [
+    {
+     "edge": "f05ff396-499a-41c0-aefc-80a6afda143c",
+     "reversed": false
+    },
+    {
+     "edge": "91de4f9c-883b-4d5a-a77f-648c82aa293e",
+     "reversed": false
+    },
+    {
+     "edge": "13e59b4d-b565-4563-a8a1-4c9de636a7b7",
+     "reversed": false
+    },
+    {
+     "edge": "3ead624b-1d81-49d5-af86-017b2be1a821",
+     "reversed": true
+    },
+    {
+     "edge": "aee8dcd8-28d2-456e-af01-af68c9aaf9d2",
+     "reversed": true
+    }
+   ],
+   "name": "Bunk room",
+   "outdoor": false
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "0a24ddcb-c17a-539f-a975-795876e59bc2",
+   "loop": [
+    {
+     "edge": "13e59b4d-b565-4563-a8a1-4c9de636a7b7",
+     "reversed": true
+    },
+    {
+     "edge": "1bae19a4-71d2-492e-aac3-cf74f49fbe0a",
+     "reversed": false
+    },
+    {
+     "edge": "57d1eec8-cd9d-48c2-a209-e3f8e006aeb6",
+     "reversed": false
+    },
+    {
+     "edge": "fc773c4e-7534-4780-aec8-199e6feb65a4",
+     "reversed": false
+    },
+    {
+     "edge": "b827889f-2ae4-40d1-affb-accf5a54990d",
+     "reversed": true
+    }
+   ],
+   "name": "Guest room",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "9efc72b5-f8d3-5ad7-a935-4adfde101214",
+   "loop": [
+    {
+     "edge": "f3992ce2-9071-40ec-a223-23928a2de4b0",
+     "reversed": false
+    },
+    {
+     "edge": "5ec94b03-7319-46d5-a983-b453b8d221d9",
+     "reversed": false
+    },
+    {
+     "edge": "cd37a20e-25fc-49bc-a803-6cde3f7830c0",
+     "reversed": false
+    },
+    {
+     "edge": "03c2acce-5916-4548-adcd-709e369febfc",
+     "reversed": false
+    },
+    {
+     "edge": "43f7f92b-3ebd-435d-a1a9-86bbda224271",
+     "reversed": false
+    }
+   ],
+   "name": "Deck",
+   "outdoor": true
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "b752cea3-f9c1-50bf-bbb2-81bda7d705b7",
+   "loop": [
+    {
+     "edge": "03c2acce-5916-4548-adcd-709e369febfc",
+     "reversed": true
+    },
+    {
+     "edge": "c9500393-758d-4369-adb8-7ae37eafcc9d",
+     "reversed": false
+    },
+    {
+     "edge": "6b1ce872-1712-40f8-a721-ecc282884de4",
+     "reversed": false
+    },
+    {
+     "edge": "eb403993-89f2-4515-a000-e563711ec1b9",
+     "reversed": false
+    },
+    {
+     "edge": "6c50f060-8236-443e-a8b1-491092a8d75a",
+     "reversed": false
+    }
+   ],
+   "name": "Kitchen",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "2d6de5e5-e284-59d1-98b7-5046081f9788",
+   "loop": [
+    {
+     "edge": "cd37a20e-25fc-49bc-a803-6cde3f7830c0",
+     "reversed": true
+    },
+    {
+     "edge": "e2ca1665-7e0a-4723-aea7-f7f52ed296bf",
+     "reversed": false
+    },
+    {
+     "edge": "ec68cb95-8ecc-4287-a80a-6ee53529d49b",
+     "reversed": false
+    },
+    {
+     "edge": "dbe6dd35-ac66-4e0f-a8a8-2565f78cda8b",
+     "reversed": false
+    },
+    {
+     "edge": "c9500393-758d-4369-adb8-7ae37eafcc9d",
+     "reversed": true
+    }
+   ],
+   "name": "Dining",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "9594dca0-35d6-5710-980d-1fa021aaa312",
+   "loop": [
+    {
+     "edge": "20f69d31-98ab-4f3b-a92d-3961f898be57",
+     "reversed": false
+    },
+    {
+     "edge": "ff6a5426-8a83-42d0-a07f-b6365ceef664",
+     "reversed": false
+    },
+    {
+     "edge": "e9ead85c-c449-4b26-af0b-246ca8c0151a",
+     "reversed": false
+    },
+    {
+     "edge": "3b95eeae-cc77-4734-aa09-2b9e1df5a640",
+     "reversed": false
+    },
+    {
+     "edge": "829dba8d-0534-494b-ab0e-ce9df05e8e17",
+     "reversed": false
+    },
+    {
+     "edge": "e0b62603-eb86-4579-aedd-0c13b7bbd0cd",
+     "reversed": false
+    },
+    {
+     "edge": "9d87d99f-5cde-4199-a8bc-bc4fbeaba015",
+     "reversed": false
+    },
+    {
+     "edge": "8c28f2e6-5364-4f6c-a7d8-07161f5034b0",
+     "reversed": false
+    },
+    {
+     "edge": "487e8a5c-1468-42de-aa94-1acc6a298182",
+     "reversed": false
+    },
+    {
+     "edge": "7e4ed297-dbbe-49b1-ac46-ad2727d5e93d",
+     "reversed": false
+    },
+    {
+     "edge": "e2ca1665-7e0a-4723-aea7-f7f52ed296bf",
+     "reversed": true
+    }
+   ],
+   "name": "Living",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "25a08227-f080-51ee-b5f3-73d160f2e071",
+   "loop": [
+    {
+     "edge": "b49bd6b1-ddf4-4b9f-a0bb-4c01cc14f80b",
+     "reversed": false
+    },
+    {
+     "edge": "b237cee2-d5e8-4f84-a11b-25d244cec070",
+     "reversed": false
+    },
+    {
+     "edge": "6b81e84c-c592-4fda-a132-a59c9ba7a4c6",
+     "reversed": false
+    },
+    {
+     "edge": "9d87d99f-5cde-4199-a8bc-bc4fbeaba015",
+     "reversed": true
+    }
+   ],
+   "name": "Office",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f75f4930-1363-55d1-b402-b1fc6c0a0270",
+   "loop": [
+    {
+     "edge": "eb403993-89f2-4515-a000-e563711ec1b9",
+     "reversed": true
+    },
+    {
+     "edge": "e369ec5f-8600-4291-a994-044f1def22dd",
+     "reversed": false
+    },
+    {
+     "edge": "b7b31784-d874-4cc2-a677-b3945b2eeae6",
+     "reversed": false
+    },
+    {
+     "edge": "313b5510-8875-4cee-af7f-cf80617f2d9a",
+     "reversed": false
+    }
+   ],
+   "name": "Pantry",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e5b10223-4e67-5d5a-b35b-6baf707f3cc0",
+   "loop": [
+    {
+     "edge": "6b1ce872-1712-40f8-a721-ecc282884de4",
+     "reversed": true
+    },
+    {
+     "edge": "dbe6dd35-ac66-4e0f-a8a8-2565f78cda8b",
+     "reversed": true
+    },
+    {
+     "edge": "b9f5f918-b0ec-4832-abe2-bd884cd71e6e",
+     "reversed": false
+    },
+    {
+     "edge": "e939a3c0-e55a-49de-a083-80d09f09621a",
+     "reversed": false
+    },
+    {
+     "edge": "55b27328-59ee-494a-a15e-75d8097c9406",
+     "reversed": false
+    },
+    {
+     "edge": "e369ec5f-8600-4291-a994-044f1def22dd",
+     "reversed": true
+    }
+   ],
+   "name": "Ski room \u00b7 laundry",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f94d1115-3492-5f8d-bef4-a8148e12a079",
+   "loop": [
+    {
+     "edge": "ec68cb95-8ecc-4287-a80a-6ee53529d49b",
+     "reversed": true
+    },
+    {
+     "edge": "7e4ed297-dbbe-49b1-ac46-ad2727d5e93d",
+     "reversed": true
+    },
+    {
+     "edge": "ae534bc4-ab80-4a9a-a5e7-92d4e85ad94e",
+     "reversed": false
+    },
+    {
+     "edge": "afb2826a-02bc-4ac4-a094-65fa70435d18",
+     "reversed": false
+    },
+    {
+     "edge": "b9f5f918-b0ec-4832-abe2-bd884cd71e6e",
+     "reversed": true
+    }
+   ],
+   "name": "Entry",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "899339db-6278-5ccd-b6fb-32467fe6bece",
+   "loop": [
+    {
+     "edge": "487e8a5c-1468-42de-aa94-1acc6a298182",
+     "reversed": true
+    },
+    {
+     "edge": "7ebe18cc-4015-476e-a34a-89bcfd54d9f2",
+     "reversed": false
+    },
+    {
+     "edge": "38ac3da0-7ddf-4f16-a6a4-7d70fa91740a",
+     "reversed": false
+    },
+    {
+     "edge": "ae534bc4-ab80-4a9a-a5e7-92d4e85ad94e",
+     "reversed": true
+    }
+   ],
+   "name": "Stairs",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "20fa7eee-070f-51cc-a74f-7f726a59df97",
+   "loop": [
+    {
+     "edge": "8c28f2e6-5364-4f6c-a7d8-07161f5034b0",
+     "reversed": true
+    },
+    {
+     "edge": "28bd26b6-4a1a-4b60-a874-e026032f82fc",
+     "reversed": false
+    },
+    {
+     "edge": "478a25c0-fcbe-4c7e-a957-1df077cf7e0a",
+     "reversed": false
+    },
+    {
+     "edge": "7ebe18cc-4015-476e-a34a-89bcfd54d9f2",
+     "reversed": true
+    }
+   ],
+   "name": "Powder",
+   "outdoor": false
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "d603ca3a-8726-50de-bdcb-09764ad8e347",
+   "loop": [
+    {
+     "edge": "b7b31784-d874-4cc2-a677-b3945b2eeae6",
+     "reversed": true
+    },
+    {
+     "edge": "55b27328-59ee-494a-a15e-75d8097c9406",
+     "reversed": true
+    },
+    {
+     "edge": "49c3fe9b-3199-41ed-a64f-8eeb5f65f481",
+     "reversed": false
+    },
+    {
+     "edge": "619af199-836c-44a3-a52e-3d29858ba347",
+     "reversed": false
+    },
+    {
+     "edge": "58ff590e-a7b2-4b38-a354-539e25b15c14",
+     "reversed": false
+    }
+   ],
+   "name": "Storage",
+   "outdoor": false
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "335a5aaa-98f1-5d0c-940a-1d90ea8d5912",
+   "loop": [
+    {
+     "edge": "4c3f48f2-03a7-4080-aad6-56e206b6a4ec",
+     "reversed": false
+    },
+    {
+     "edge": "4dbdf6fd-4c05-4053-abf9-f1cd83f1bd77",
+     "reversed": false
+    },
+    {
+     "edge": "0f01a3ca-9db8-450c-ad9d-b71ac1ac2ba8",
+     "reversed": false
+    },
+    {
+     "edge": "e8946463-da2f-4cd5-aec5-ed93e2654a49",
+     "reversed": false
+    }
+   ],
+   "name": "Rec room",
+   "outdoor": false
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "b0c8c066-c0df-582f-8204-9cc4a77f163a",
+   "loop": [
+    {
+     "edge": "77d77dac-d446-4f02-acbd-b1bc8b02b04e",
+     "reversed": false
+    },
+    {
+     "edge": "52c6e47c-61f6-4ea2-a67d-684c0d9a1fde",
+     "reversed": false
+    },
+    {
+     "edge": "904698a5-fa54-42db-a6a5-09b5c8959aef",
+     "reversed": false
+    },
+    {
+     "edge": "4dbdf6fd-4c05-4053-abf9-f1cd83f1bd77",
+     "reversed": true
+    }
+   ],
+   "name": "Bunk room",
+   "outdoor": false
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "8624b732-712b-5521-a19a-b14b83f0bbf8",
+   "loop": [
+    {
+     "edge": "cdf40bf5-8c21-4f1b-a3ad-7085481a965f",
+     "reversed": false
+    },
+    {
+     "edge": "4d5d9fc7-b26c-4555-aa01-9e17aaa43709",
+     "reversed": false
+    },
+    {
+     "edge": "0b29cbec-0afb-4b12-ad0d-f0fcd11fb8a6",
+     "reversed": false
+    },
+    {
+     "edge": "74c49be8-31d8-4c5e-ada1-79383001b572",
+     "reversed": false
+    }
+   ],
+   "name": "Patio",
+   "outdoor": true
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "0e696247-34b7-597c-b712-d8693010b300",
+   "loop": [
+    {
+     "edge": "e415ace2-5a48-41d4-aa54-38126c6b9408",
+     "reversed": false
+    },
+    {
+     "edge": "2e215462-6690-43f8-aea7-0d72e1586e74",
+     "reversed": false
+    },
+    {
+     "edge": "1e575e17-82ef-48f9-aa62-5e47b6231685",
+     "reversed": false
+    },
+    {
+     "edge": "4d5d9fc7-b26c-4555-aa01-9e17aaa43709",
+     "reversed": true
+    }
+   ],
+   "name": "Hot tub",
+   "outdoor": true
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "3c975513-cd81-43f9-ac09-bfc37660d345",
+   "loop": [
+    {
+     "edge": "4037ec1a-55ca-4ea4-a45a-b2aa99356cb0",
+     "reversed": false
+    },
+    {
+     "edge": "8b1a9a3c-d861-4c62-a88d-aacc551e542e",
+     "reversed": false
+    },
+    {
+     "edge": "52a4b19c-337e-41de-a6fb-24ac5ecc652a",
+     "reversed": false
+    },
+    {
+     "edge": "ae3879f9-2fb4-4573-aced-49a97e1691c7",
+     "reversed": false
+    },
+    {
+     "edge": "db619ec2-c6ee-43a0-a938-f352a23fe834",
+     "reversed": false
+    },
+    {
+     "edge": "1c053202-3e7f-4a64-aae5-1972b2b64788",
+     "reversed": false
+    },
+    {
+     "edge": "bf6596c7-42a6-42c1-a913-d1d712e36b6d",
+     "reversed": false
+    }
+   ],
+   "name": "Lounge",
+   "outdoor": false
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "3d9756a6-ca81-4f40-ad09-c1567360ce8c",
+   "loop": [
+    {
+     "edge": "9c6c8cae-2656-44d8-a6c0-defea8ae2904",
+     "reversed": false
+    },
+    {
+     "edge": "aefd08c4-eae4-4c8a-a3af-7774ab8eecfe",
+     "reversed": false
+    },
+    {
+     "edge": "95a8eb5e-1848-4da4-a504-254ef512e028",
+     "reversed": false
+    },
+    {
+     "edge": "52a4b19c-337e-41de-a6fb-24ac5ecc652a",
+     "reversed": true
+    }
+   ],
+   "name": "Room 2",
+   "outdoor": false
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "3e975839-cb81-40d3-ae09-c2e97460d01f",
+   "loop": [
+    {
+     "edge": "1c053202-3e7f-4a64-aae5-1972b2b64788",
+     "reversed": true
+    },
+    {
+     "edge": "4e2b2394-851d-4062-a7f1-c38472585786",
+     "reversed": false
+    },
+    {
+     "edge": "68679e97-b339-43c1-a25f-c1a7542fce05",
+     "reversed": false
+    },
+    {
+     "edge": "fe1b2b0a-9a52-4e90-a928-2e1af16e3414",
+     "reversed": false
+    },
+    {
+     "edge": "24328651-a965-49fb-a13d-36e15933bc8f",
+     "reversed": false
+    }
+   ],
+   "name": "Room 3",
+   "outdoor": false
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "3f9759cc-d081-48b2-af09-c47c7160cb66",
+   "loop": [
+    {
+     "edge": "99a5a2bc-9bff-4322-aa19-8e4c68681e76",
+     "reversed": false
+    },
+    {
+     "edge": "879f2240-f8c3-426a-a8a5-2210732b25ce",
+     "reversed": false
+    },
+    {
+     "edge": "6810fe98-036d-46d2-adc7-3388c7e8e0f6",
+     "reversed": false
+    },
+    {
+     "edge": "aefd08c4-eae4-4c8a-a3af-7774ab8eecfe",
+     "reversed": true
+    }
+   ],
+   "name": "Room 4",
+   "outdoor": false
+  }
+ ],
+ "schema_version": 1,
+ "vertices": [
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "2c0f0601-edde-463b-ad34-525104d9414f",
+   "x": 0,
+   "y": 0
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "df8eb8d0-f949-4c0e-ab9c-7e20af009f22",
+   "x": 300,
+   "y": 0
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "bc895d62-421a-436c-a9c5-2032370d4e38",
+   "x": 300,
+   "y": 240
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "b76bce77-65f1-416d-ae67-8547982611d9",
+   "x": 0,
+   "y": 240
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "55f4ade7-c5be-4b6d-a163-d8f786662929",
+   "x": 420,
+   "y": 0
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "fb405a30-60ca-456e-ac2f-2440f10dc102",
+   "x": 420,
+   "y": 140
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "4e05981f-1ece-4fad-aa04-efeff3c16819",
+   "x": 300,
+   "y": 140
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "10449d18-d289-47c6-ac43-f4e8b9a67d9a",
+   "x": 600,
+   "y": 140
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "ccf8b6f9-e2f0-46f3-a8f8-0ec949e583d7",
+   "x": 600,
+   "y": 240
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "5623f99e-16f1-41f8-a193-24ae4d7e68b4",
+   "x": 720,
+   "y": 0
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "a76c703d-ed08-4627-a998-6ecd877ac2bb",
+   "x": 720,
+   "y": 140
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "4a8cbea7-49e8-47bd-ab7b-88b764a95cb1",
+   "x": 720,
+   "y": 340
+  },
+  {
+   "floor": "68a436f7-7431-55b6-b765-67953092fa4f",
+   "id": "de75bb36-8459-4328-aa74-4986cb4e1dac",
+   "x": 600,
+   "y": 340
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "8a5e0848-30ae-498a-a443-a9985e723e5e",
+   "x": 0,
+   "y": -200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "66d26f0e-a992-4b9c-ab90-c49ebdb0f658",
+   "x": 420,
+   "y": -200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f1de2f6f-eada-406d-a186-f45f253a38b9",
+   "x": 420,
+   "y": 0
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "40492c49-ff14-433b-a13f-0a7997d5899f",
+   "x": 0,
+   "y": 0
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "a37e110f-b4cc-49fd-a9ae-717fe6f3fc99",
+   "x": 240,
+   "y": 0
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "ec4ab13d-2813-418f-a547-1eade160deeb",
+   "x": 240,
+   "y": 200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "7dbacd9b-f303-4cc9-ab25-4ecb45ad794d",
+   "x": 0,
+   "y": 200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "9d8f1c1d-443d-44ff-a1d1-c20dddb5c70b",
+   "x": 420,
+   "y": 200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "95831b44-b1b4-4dfa-ae6e-86f43d98c14e",
+   "x": 560,
+   "y": 0
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f9cfc0e8-2b70-4922-a556-c5f80307e9fe",
+   "x": 580,
+   "y": -36
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "fb95e9af-e965-4e79-ac0d-2a7fc00064bd",
+   "x": 660,
+   "y": -36
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "89ef749f-865b-498d-a0be-6f4f3f7e26d9",
+   "x": 680,
+   "y": 0
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "7e86c006-3c0d-46f8-ae30-4e76f9976d04",
+   "x": 720,
+   "y": 0
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "76ed5696-a99b-4ed8-ae89-a20674c26cac",
+   "x": 720,
+   "y": 260
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "918a8c0b-402e-4429-a5cd-31fbe9ba571d",
+   "x": 420,
+   "y": 260
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "70252514-55f1-4dae-a810-91c4b15bc1aa",
+   "x": 720,
+   "y": 60
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f2b056ac-be9b-4cee-a0d8-595ccc3d3802",
+   "x": 900,
+   "y": 60
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "705be85e-ad9d-4098-a81b-214efdaf86d4",
+   "x": 900,
+   "y": 260
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "cba59790-6ff5-4406-afb0-ffc06d7b162a",
+   "x": 100,
+   "y": 200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "4b7a323b-ee8c-4a31-ae48-65ebcc1249f5",
+   "x": 100,
+   "y": 300
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "ff236770-14bb-415e-ac8d-e8a0c5d8dea2",
+   "x": 0,
+   "y": 300
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f897f4ce-a424-4928-a193-98be8e9980cc",
+   "x": 300,
+   "y": 200
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "f02694dd-9ac6-4697-a923-024d7526fd53",
+   "x": 300,
+   "y": 340
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "c383e97f-6696-4175-a652-e6af540892b1",
+   "x": 100,
+   "y": 340
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "170236b6-4c5f-4310-aa06-dea6f7284a84",
+   "x": 420,
+   "y": 340
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "dca9ec53-50ff-4cc1-a5a6-59c30743e695",
+   "x": 600,
+   "y": 260
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "8221c95e-5e6d-4028-a9e1-024e9373dbfc",
+   "x": 600,
+   "y": 340
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "e9802caf-23fd-44bd-a11b-ae9fef4ac201",
+   "x": 720,
+   "y": 340
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "59578c80-d929-478e-ad63-be305fc857ba",
+   "x": 100,
+   "y": 420
+  },
+  {
+   "floor": "f963b9aa-9892-5e2c-a855-4d3289731de3",
+   "id": "0377434f-656a-440d-a0e1-c47f9ff0d139",
+   "x": 0,
+   "y": 420
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "d0ec2543-d81c-4e95-a8f3-2613b03c5d11",
+   "x": 0,
+   "y": 0
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "ce8a641f-b673-48a9-a728-f76f07cf6efd",
+   "x": 480,
+   "y": 0
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "1b277d22-4c92-4550-adf3-bdf2eeb60ac4",
+   "x": 480,
+   "y": 300
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "2631a986-63d5-455c-a8c4-9f56c0b18718",
+   "x": 0,
+   "y": 300
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "813e6fe0-7baf-4a9a-affb-c230ca7f0d6e",
+   "x": 720,
+   "y": 0
+  },
+  {
+   "floor": "6e634008-1490-57e9-9a21-fdb57b83b25e",
+   "id": "3088aee1-3043-46bf-a9ba-1231fa9f95d3",
+   "x": 720,
+   "y": 300
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "2785f3e3-e8ce-4219-aa46-913376c08be5",
+   "x": 0,
+   "y": 0
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "abc1eff0-bdd1-468e-aad0-f580a36466f2",
+   "x": 360,
+   "y": 0
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "e0b3c894-49c9-4aba-a154-312495d0285e",
+   "x": 360,
+   "y": 220
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "803a6c03-3d8f-4059-a683-92537324e845",
+   "x": 0,
+   "y": 220
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "477038a6-14a7-4fb0-addc-c4b668cbafa4",
+   "x": 520,
+   "y": 0
+  },
+  {
+   "floor": "4221669a-ba56-5649-b888-ec2d8554bb87",
+   "id": "9c008e72-9d90-4e54-a116-eb0206c67e88",
+   "x": 520,
+   "y": 220
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "3dfd051d-b972-4c03-ad43-bd6dac9a55c7",
+   "x": 36,
+   "y": 36
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "32db7b7e-a176-43b4-acf7-aa0e26b6ea90",
+   "x": 204,
+   "y": 36
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "b5acc461-6537-4167-aecc-aa313da72553",
+   "x": 204,
+   "y": 174
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "e313bcc8-8f11-4e0e-ae2a-7bd800dbb172",
+   "x": 36,
+   "y": 174
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "22d4a689-0d6e-4ef3-acf0-0b99aac2f34f",
+   "x": 204,
+   "y": 60
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "1331ec2d-67d1-47e7-ad4d-513d63d5b7ab",
+   "x": 288,
+   "y": 60
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "898e52ae-d2c5-4bc8-a2ae-387eb249ce04",
+   "x": 288,
+   "y": 126
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "a19fd8f2-d53e-4d7c-aac0-8842bd9b22e0",
+   "x": 204,
+   "y": 126
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "9b833776-9d9d-4aac-a5ef-7786540c3bb0",
+   "x": 120,
+   "y": 174
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "5edb2008-9840-4cfe-a947-601847d93e32",
+   "x": 120,
+   "y": 222
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "8d979c67-122c-43a5-a3be-1fb76f813d11",
+   "x": 78,
+   "y": 252
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "d5a38aca-b21a-4be0-a0bb-135acc201ee4",
+   "x": 36,
+   "y": 222
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "0f8e796e-5239-4e7c-a356-b13ec1a76b98",
+   "x": 360,
+   "y": 60
+  },
+  {
+   "floor": "6456d609-f4e8-40c3-a336-39d96390b427",
+   "id": "b76104b7-cfbd-4e7d-ab91-784784e25231",
+   "x": 360,
+   "y": 126
+  }
+ ]
+}
