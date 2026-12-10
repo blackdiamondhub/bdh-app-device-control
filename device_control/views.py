@@ -79,6 +79,9 @@ def device_control_view(request):
     shows the draft the same way, published or not, with the tabs guests
     would get if it were published."""
     preview = request.GET.get("plan_preview") == "1" and is_admin(request)
+    # One read of the published plan: the tabs, the plan and the shell's
+    # fingerprint all come from this snapshot, so a publish landing
+    # mid-request can't pair one plan's tabs with another's fingerprint.
     pub = plan_store.published()
     shown = plan_store.ensure_draft().doc if preview else (pub.doc if pub else None)
     tabs = plan_tabs(TABS, shown)
@@ -89,13 +92,13 @@ def device_control_view(request):
         "plan_published": pub is not None,
         "plan_preview": preview,
         "show_plan": show_plan,
-        "tabs_sig": "" if preview else _tabs_sig(),
+        "tabs_sig": "" if preview else _tabs_sig(pub),
     })
 
 
-def _tabs_sig():
-    """The guest tab shell's fingerprint now (see plan.reach.tabs_signature)."""
-    pub = plan_store.published()
+def _tabs_sig(pub):
+    """The guest tab shell's fingerprint for the published-plan snapshot
+    ``pub`` (or None; see plan.reach.tabs_signature)."""
     return plan_reach.tabs_signature(TABS, pub.doc if pub else None)
 
 
@@ -133,13 +136,15 @@ def device_control_states(request):
 
     Returns JSON: { entity_id: { state, friendly_name, current_position? } }
     """
-    all_ids = _catalog_ids_for_guests()
+    # The entity list and the X-DC-Tabs fingerprint from one snapshot.
+    pub = plan_store.published()
+    all_ids = plan_store.old_route_ids(get_all_entity_ids(), pub)
     try:
         raw_states = get_entity_states(all_ids)
     except HA_ERRORS as exc:
         logger.warning("States fetch failed: %s", exc)
         response = JsonResponse({"error": str(exc)}, status=502)
-        response["X-DC-Tabs"] = _tabs_sig()
+        response["X-DC-Tabs"] = _tabs_sig(pub)
         return response
 
     result = {}
@@ -163,7 +168,7 @@ def device_control_states(request):
         result[eid] = entry
 
     response = JsonResponse(result)
-    response["X-DC-Tabs"] = _tabs_sig()
+    response["X-DC-Tabs"] = _tabs_sig(pub)
     return response
 
 

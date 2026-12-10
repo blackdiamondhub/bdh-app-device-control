@@ -350,8 +350,10 @@ window.BDHAdapter = (function () {
   }
 
   function deviceFields(d) {
+    // `floor` is the device's home floor (Floor off, the More controls
+    // sheet). A pin can sit on another floor; the home floor stays put.
     return { device: d.id, kind: d.kind, icon: d.icon == null ? null : d.icon, counts_as: d.counts_as,
-      in_floor_off: d.in_floor_off, hidden: d.hidden, in_more_controls: d.in_more_controls };
+      in_floor_off: d.in_floor_off, hidden: d.hidden, in_more_controls: d.in_more_controls, floor: d.floor || null };
   }
 
   /* ---------- FPS -> BDH ---------- */
@@ -816,13 +818,17 @@ window.BDHAdapter = (function () {
    * projects; `after` is changed in place. Returns the ids kept. */
   function devicesIn(project) {
     const out = new Map();
+    const floorIds = new Set((project.floors || []).map((f) => f.id));
+    // The saved home floor when the item carries one; else the floor the
+    // pin or window is on (a device placed in this session).
+    const home = (b, f) => (b && b.floor && floorIds.has(b.floor) ? b.floor : f.id);
     for (const f of project.floors || []) {
       for (const it of f.items || []) {
         if (it.kind === 'furniture') continue;
         const b = (it.props && it.props.bdh) || {};
         const id = b.device || 'item:' + it.id;
         if (!out.has(id)) {
-          out.set(id, { id, floor: f.id, entity_id: it.entity || null, label: it.name || it.entity || 'Device',
+          out.set(id, { id, floor: home(b, f), entity_id: it.entity || null, label: it.name || it.entity || 'Device',
             kind: b.kind || (it.kind === 'fixture' ? 'light' : DEVICE_KIND[it.kind + '.' + it.type] || 'switch'), b });
         }
       }
@@ -830,7 +836,7 @@ window.BDHAdapter = (function () {
         const sh = op.bdh && op.bdh.shade;
         if (!sh || !sh.entity_id) continue;
         const id = sh.device || 'op:' + op.id;
-        if (!out.has(id)) out.set(id, { id, floor: f.id, entity_id: sh.entity_id, label: sh.label || sh.entity_id, kind: 'shade', b: sh });
+        if (!out.has(id)) out.set(id, { id, floor: home(sh, f), entity_id: sh.entity_id, label: sh.label || sh.entity_id, kind: 'shade', b: sh });
       }
     }
     return out;

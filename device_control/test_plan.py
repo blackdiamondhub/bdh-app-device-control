@@ -1506,6 +1506,59 @@ class GuestPageTests(PlanTestBase):
         self.assertEqual(r.status_code, 502)
         self.assertTrue(r["X-DC-Tabs"])
 
+    def test_page_and_states_use_one_plan_snapshot(self):
+        """A publish landing between reading the tabs and reading the
+        fingerprint must not pair the old tabs with the new fingerprint (the
+        page would never reload into the new shell). Both come from one
+        snapshot, so the stale page carries the old fingerprint and the next
+        poll's new one makes it reload."""
+        from . import views
+        self.publish_doc()
+        old_doc = store.published().doc
+        old_sig = plan_reach.tabs_signature(views.TABS, old_doc)
+        new = self.p.build()
+        tv = sorted(e for e in get_all_entity_ids() if e.startswith("switch.")
+                    and e not in store.bound_entities(new))[0]
+        device_by(new, self.p.dev["light"])["entity_id"] = tv
+        device_by(new, self.p.dev["light"])["kind"] = "switch"
+        new_sig = plan_reach.tabs_signature(views.TABS, new)
+        self.assertNotEqual(old_sig, new_sig)
+        real_tabs = views.plan_tabs
+        fired = []
+
+        def tabs_then_publish(tabs, doc):
+            out = real_tabs(tabs, doc)
+            if not fired:
+                fired.append(1)
+                self.publish_doc(new)   # lands after the tabs were built
+            return out
+
+        with patch("device_control.views.plan_tabs", side_effect=tabs_then_publish):
+            html = self.client.get(reverse("device_control")).content.decode()
+        self.assertTrue(fired)
+        self.assertEqual(re.search(r'const TABS_SIG = "([0-9a-f]*)"', html).group(1), old_sig)
+        # The old shell still shows the TV card the new plan binds.
+        self.assertNotEqual(real_tabs(views.TABS, old_doc), real_tabs(views.TABS, new))
+
+        # The states poll: the entity list and the header from one snapshot.
+        newer = copy.deepcopy(new)
+        device_by(newer, self.p.dev["light"])["entity_id"] = CATALOG_LIGHT
+        device_by(newer, self.p.dev["light"])["kind"] = "light"
+        asked = []
+
+        def states_then_publish(ids):
+            asked.append(set(ids))
+            self.publish_doc(newer)
+            return {}
+
+        with patch("device_control.views.get_entity_states", side_effect=states_then_publish):
+            r = self.client.get(reverse("device_control_states"))
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn(tv, asked[0])          # read under the plan that bound the TV switch
+        self.assertEqual(r["X-DC-Tabs"], new_sig)
+        with patch("device_control.views.get_entity_states", return_value={}):
+            self.assertEqual(self.client.get(reverse("device_control_states"))["X-DC-Tabs"],
+                             plan_reach.tabs_signature(views.TABS, newer))
 
 class PlanTabsTests(PlanTestBase):
     """Once a plan is published, Shades, Fans, Garage and Deck lose the devices
@@ -2095,6 +2148,38 @@ class ArchiveTests(PlanTestBase):
         exported = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
         archive._precheck_directory(io.BytesIO(exported))
 
+    def test_zip64_locator_before_a_long_comment_is_found(self):
+        """A maximum-length archive comment puts the end record at the very
+        start of the tail we scan, so the ZIP64 locator in front of it lies
+        outside that buffer. zipfile still reads the locator (and the ZIP64
+        record's entry count), so the check reads it at its own offset."""
+        import struct
+        rec = struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"a"
+        cd = rec
+        z64_at = len(cd)
+        z64 = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 200000, 200000, len(cd), 0)
+        loc = struct.pack("<4sLQL", b"PK\x06\x07", 0, z64_at, 1)
+        comment = b"c" * 0xFFFF
+        eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), 0, len(comment))
+        data = cd + z64 + loc + eocd + comment
+        # The locator is outside the last 22 + 65535 bytes ...
+        self.assertGreater(len(data) - (len(cd) + len(z64)), 22 + 0xFFFF)
+        # ... and zipfile uses it: it would see 200000 entries, not 1.
+        self.assertEqual(zipfile._EndRecData(io.BytesIO(data))[zipfile._ECD_ENTRIES_TOTAL], 200000)
+        with self.assertRaises(archive.ArchiveError) as cm:
+            archive._precheck_directory(io.BytesIO(data))
+        self.assertIn("unsupported", str(cm.exception))
+        before = self.snapshot()
+        with patch.object(archive.zipfile, "ZipFile", side_effect=AssertionError("ZipFile parsed it")):
+            r = self.do_import(data)
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(self.snapshot(), before)
+        # A normal archive with a maximum-length comment still passes.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            zf.writestr("plan.json", "{}")
+            zf.comment = comment
+        archive._precheck_directory(io.BytesIO(out.getvalue()))
     def test_export_streams_under_asgi(self):
         """The app runs under uvicorn. Django reads a sync iterator into a
         list before sending it under ASGI; the download must go out a chunk
@@ -2250,6 +2335,49 @@ class AdapterRoundTripTests(TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout.strip().splitlines()[-1]), [])
 
+    def test_deleting_the_last_pin_on_another_floor_keeps_floor_off_on_the_home_floor(self):
+        """A More-controls light lives on the main floor but its only pin is
+        upstairs. Deleting that pin in the editor keeps it in More controls
+        on the main floor: the main floor's Floor off still turns it off and
+        the upper floor's doesn't pick it up."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed")
+        p = Doc()
+        doc = p.build()
+        lid = p.dev["light"]
+        for dev in doc["devices"]:
+            if dev["id"] == lid:
+                dev.update(entity_id="light.moved_lamp", in_more_controls=True, in_floor_off=True)
+        for pin in doc["pins"]:
+            if pin["device"] == lid:
+                pin["floor"] = p.floor2
+        schema.validate(doc, lambda _m: True)
+        self.assertIn("light.moved_lamp", store.floor_off_targets(doc, p.floor))
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const A = window.BDHAdapter;"
+            "const doc = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const id = process.argv[2];"
+            "const before = A.toFps(JSON.parse(JSON.stringify(doc)));"
+            "const after = JSON.parse(JSON.stringify(before));"
+            "for (const f of after.floors) f.items = f.items.filter((it) => !(it.props && it.props.bdh && it.props.bdh.device === id));"
+            "A.keepMoreControls(before, after);"
+            "console.log(JSON.stringify(A.fromFps(after, doc)));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS, lid],
+                             input=json.dumps(doc), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        saved = json.loads(out.stdout.strip().splitlines()[-1])
+        schema.validate(saved, lambda _m: True)
+        dev = next(d for d in saved["devices"] if d["id"] == lid)
+        self.assertEqual(dev["floor"], p.floor)
+        self.assertTrue(dev["in_more_controls"])
+        self.assertFalse([x for x in saved["pins"] if x["device"] == lid])
+        self.assertIn(lid, store.guest_devices(saved))
+        self.assertIn("light.moved_lamp", store.floor_off_targets(saved, p.floor))
+        self.assertNotIn("light.moved_lamp", store.floor_off_targets(saved, p.floor2))
     def test_unchanged_save_keeps_the_revision(self):
         """The server side of a no-op save: the same document doesn't move
         the draft revision or rewrite the row."""
@@ -2537,8 +2665,11 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         doc["pins"].append({"id": U(), "device": dimmer, "floor": self.garden, "x": 300, "y": 200})
         d = store.ensure_draft()
         store.publish(store.save_draft(doc, d.revision).revision)
+        self.doc = doc
         ha = FakeHA({"light.garden_path": {"state": "off", "attributes": {}},
                      "light.garden_string": on(**DIMMABLE, brightness=200),
+                     "light.garden_a": on(), "light.garden_b": {"state": "off", "attributes": {}},
+                     "light.garden_c": on(),
                      CATALOG_LIGHT: on(**DIMMABLE, brightness=128)})
         patcher = patch("device_control.plan_views.get_entity_states", side_effect=ha)
         patcher.start()
@@ -2563,9 +2694,8 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         inside = b.execute_script(
             "return [...document.querySelectorAll('.dcp-layer .dcp-btn')].map(e => e.className)")
         self.assertTrue(inside and all("dot" in c and "loose" not in c for c in inside), inside)
-        seg = [e for e in b.find_elements(By.CSS_SELECTOR, ".dcp-seg-btn") if e.text.strip() == "Outside"]
-        self.assertTrue(seg, "no Outside segment")
-        seg[0].click()
+        # Found and clicked in one script: the segment re-renders on each poll.
+        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
         wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-btn.dot.loose').length == 2"))
         r = b.execute_script("""
             const out = [];
@@ -2611,3 +2741,113 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
             ".find(e => !(e.getAttribute('aria-label') || '').includes('Garden path'))")
         dim.click()
         wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-slider"))
+
+    OUTSIDE_JS = """
+        const s = [...document.querySelectorAll('.dcp-seg-btn')].find(e => e.textContent.trim() === 'Outside');
+        if (!s) return false; s.click(); return true;"""
+    # A real tap at a point: the element there gets a click with coordinates
+    # (SVG elements have no .click(), and the room tap reads clientX/Y).
+    CLICK_AT_JS = """
+        const e = document.elementFromPoint(arguments[0], arguments[1]);
+        e.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window,
+                                                 clientX: arguments[0], clientY: arguments[1]}));"""
+
+    # Every tappable pin on screen: its hit box (the element, or the loose
+    # dot's ::before) is at least 48x48 px, and the pin at its own centre and
+    # at eight points 23 px out is the pin itself (nothing else covers it).
+    HIT_JS = """
+        const out = [];
+        document.querySelectorAll('.dcp-layer .dcp-btn').forEach(btn => {
+          if (getComputedStyle(btn).pointerEvents === 'none') return;
+          const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const pre = getComputedStyle(btn, '::before');
+          const w = Math.max(r.width, pre.content !== 'none' ? parseFloat(pre.width) || 0 : 0);
+          const h = Math.max(r.height, pre.content !== 'none' ? parseFloat(pre.height) || 0 : 0);
+          const at = (x, y) => { const e = document.elementFromPoint(x, y); return !!e && (e === btn || btn.contains(e)); };
+          // Eight points on a 46 px circle: a round 48 px pin and a square
+          // 48 px box both have to own all of them.
+          const miss = [];
+          for (let k = 0; k < 8; k++) {
+            const x = cx + 23 * Math.cos(k * Math.PI / 4), y = cy + 23 * Math.sin(k * Math.PI / 4);
+            if (!at(x, y)) { const e = document.elementFromPoint(x, y);
+              miss.push(k + ':' + (e ? e.tagName + '.' + (e.getAttribute('class') || '') : 'none')); }
+          }
+          out.push({label: btn.getAttribute('aria-label') || '', cx: cx, cy: cy, w: w, h: h,
+                    centre: at(cx, cy), corners: !miss.length, miss: miss});
+        });
+        return out;"""
+
+    def assert_hit_boxes(self, hits, gap=8):
+        self.assertTrue(hits, "no tappable pins")
+        for x in hits:
+            self.assertGreaterEqual(x["w"], 48, x)
+            self.assertGreaterEqual(x["h"], 48, x)
+            self.assertTrue(x["centre"], "another hit area covers this pin: %s" % x)
+            self.assertTrue(x["corners"], "the 48x48 hit box is covered or cut off: %s" % x)
+        for i, a in enumerate(hits):
+            for b2 in hits[i + 1:]:
+                apart = max(abs(a["cx"] - b2["cx"]) - (a["w"] + b2["w"]) / 2,
+                            abs(a["cy"] - b2["cy"]) - (a["h"] + b2["h"]) / 2)
+                self.assertGreaterEqual(apart, gap - 0.5, "hit areas closer than %d px: %s / %s" % (gap, a, b2))
+
+    def _phone(self):
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        return b
+
+    def test_close_and_coincident_loose_pins_keep_their_own_hit_areas(self):
+        """Loose phone dots are laid out like full pins: 8 px between 48 px
+        hit areas, and two pins at the same spot are pulled apart, so a tap
+        on any dot opens that dot's sheet, never a neighbour's."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        for ent, label, x, y in (("light.garden_a", "Lantern A", 60, 40),     # same spot as Garden path
+                                 ("light.garden_b", "Lantern B", 60, 40),     # and again
+                                 ("light.garden_c", "Lantern C", 63, 42)):    # 3 plan units away
+            dev = U()
+            doc["devices"].append({"id": dev, "entity_id": ent, "label": label, "icon": None, "kind": "light",
+                                   "floor": self.garden, "counts_as": "outside", "in_floor_off": False,
+                                   "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": dev, "floor": self.garden, "x": x, "y": y})
+        d = store.ensure_draft()
+        store.publish(store.save_draft(doc, d.revision).revision)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-btn.dot.loose').length == 5"))
+        hits = b.execute_script(self.HIT_JS)
+        self.assertEqual(len(hits), 5, hits)
+        self.assert_hit_boxes(hits)
+        # Every dot inside the stage, and a tap on each opens its own sheet.
+        stage = b.execute_script("return document.querySelector('.dcp-stage').getBoundingClientRect().toJSON()")
+        for x in hits:
+            self.assertGreaterEqual(x["cx"] - 24, stage["left"] - 0.5, x)
+            self.assertLessEqual(x["cx"] + 24, stage["right"] + 0.5, x)
+            self.assertGreaterEqual(x["cy"] - 24, stage["top"] - 0.5, x)
+            self.assertLessEqual(x["cy"] + 24, stage["bottom"] + 0.5, x)
+        for x in hits:
+            name = x["label"].split(":")[0]
+            b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+            panel = wait.until(lambda br: br.find_element(By.CSS_SELECTOR, ".dcp-panel"))
+            self.assertEqual(panel.find_element(By.CSS_SELECTOR, ".dcp-panel-name").text.strip(), name)
+            b.execute_script("document.querySelector('.dcp-stage').click()")
+            wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+        self.call.assert_not_called()
+
+    def test_zoomed_room_pins_have_48px_hit_areas(self):
+        """Phone, room zoomed: every pin is a full button, 48x48 or larger."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn.dot').length > 0"))
+        # Tap the room under a dot (dots inside rooms take no taps).
+        r = b.execute_script("return document.querySelector('.dcp-layer .dcp-btn.dot').getBoundingClientRect().toJSON()")
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-layer .dcp-btn:not(.dot)"))
+        self.assert_hit_boxes(b.execute_script(self.HIT_JS))

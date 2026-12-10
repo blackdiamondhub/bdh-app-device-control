@@ -245,14 +245,20 @@ def floor_off_targets(doc, floor_id):
     return out
 
 
-def old_route_ids(catalog_ids):
+_NOW = object()
+
+
+def old_route_ids(catalog_ids, pub=_NOW):
     """The entities the pre-plan ``/api/states/`` and ``/api/action/`` may
     touch: the catalog, minus every entity the published plan binds. A
     bound entity belongs to the plan and only the plan route (which carries
     ``plan_revision``) controls it, whether or not guests can reach it there.
-    Unbound catalog controls (TV, Sonos, the tabs we keep) work as before."""
+    Unbound catalog controls (TV, Sonos, the tabs we keep) work as before.
+    ``pub`` is a published-plan snapshot the caller already read (or None);
+    by default it's read now."""
     catalog_ids = set(catalog_ids)
-    pub = published()
+    if pub is _NOW:
+        pub = published()
     if pub is None:
         return catalog_ids
     return catalog_ids - bound_entities(pub.doc)

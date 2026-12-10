@@ -592,8 +592,16 @@
     // Hit areas are boxes, so the gap is measured box to box: the larger of
     // the x and y gaps must reach GAP. Pins move apart along that axis.
     var GAP = 8;
-    function spread(items, size) {
+    var LOOSE_HIT = 48;       // a loose phone dot's hit box (CSS .dcp-btn.dot.loose::before)
+    function spread(items, size, bounds) {
         var min = size + GAP + 0.5;
+        function keepIn(p) {
+            if (!bounds) return;
+            var h = size / 2;
+            p.sx = Math.max(bounds.l + h, Math.min(bounds.r - h, p.sx));
+            p.sy = Math.max(bounds.t + h, Math.min(bounds.b - h, p.sy));
+        }
+        items.forEach(keepIn);
         for (var it = 0; it < 60; it++) {
             var moved = false;
             for (var i = 0; i < items.length; i++) {
@@ -609,6 +617,7 @@
                         var py = (min - Math.abs(dy)) / 2, sy = dy < 0 ? -1 : 1;
                         a.sy -= sy * py; b.sy += sy * py;
                     }
+                    keepIn(a); keepIn(b);
                     moved = true;
                 }
             }
@@ -667,13 +676,23 @@
             items.push({ el: b, sx: T.x(p.x), sy: T.y(p.y), pin: b.classList.contains('dcp-btn') });
         });
         var pins = items.filter(function (i) { return i.pin; });
-        // The phone overview draws dots with no hit areas: no need to spread.
-        if (!(PHONE.matches && !zoomRoom)) spread(pins, size);
+        var overview = PHONE.matches && !zoomRoom;
+        if (!overview) spread(pins, size);
+        // Phone overview: dots inside rooms have no hit areas (the room is the
+        // target). Dots outside every room take taps with a LOOSE_HIT box, so
+        // they are spread like full pins: GAP px between hit areas, and pins
+        // at the same spot pulled apart, so no hit area covers another dot.
+        else {
+            // Kept inside the card (the stage), in layer coordinates.
+            var st = ui.stage.getBoundingClientRect(), lr = T.rect;
+            spread(pins.filter(function (i) { return i.el.classList.contains('loose'); }), LOOSE_HIT,
+                { l: st.left - lr.left, t: st.top - lr.top, r: st.right - lr.left, b: st.bottom - lr.top });
+        }
         var boxes = [];
         items.forEach(function (i) {
             i.el.style.left = i.sx + 'px';
             i.el.style.top = i.sy + 'px';
-            var half = i.pin ? (PHONE.matches && !zoomRoom ? 7 : size / 2 + 4) : 0;
+            var half = i.pin ? (overview ? (i.el.classList.contains('loose') ? LOOSE_HIT / 2 : 7) : size / 2 + 4) : 0;
             if (i.pin) boxes.push({ l: i.sx - half, r: i.sx + half, t: i.sy - half, b: i.sy + half });
             else boxes.push({ l: i.sx - i.el.offsetWidth / 2, r: i.sx + i.el.offsetWidth / 2, t: i.sy - 12, b: i.sy + i.el.offsetHeight });
         });

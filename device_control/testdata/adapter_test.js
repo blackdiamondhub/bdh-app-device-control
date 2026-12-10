@@ -352,6 +352,35 @@ function adapterTests(A, doc) {
     check('more: guests still reach them', store_guest(d).has(light.id) && store_guest(d).has(shade.id));
     check('more: nothing kept twice', A.keepMoreControls(before, after).length === 0);
   }
+  // 14. Deleting a device's last pin when that pin is on another floor
+  //     keeps the device's saved home floor (reviewer: it took the pin's
+  //     floor, moving the light into the other floor's Floor off).
+  {
+    const m = clone(doc);
+    const main = m.floors[0].id, upper = m.floors[1].id;
+    const light = m.devices.find((x) => x.label === 'Light');
+    light.in_more_controls = true;
+    light.in_floor_off = true;
+    for (const p of m.pins) if (p.device === light.id) p.floor = upper;
+    const before = A.toFps(clone(m));
+    const after = clone(before);
+    for (const f of after.floors) f.items = f.items.filter((it) => !(it.props && it.props.bdh && it.props.bdh.device === light.id));
+    A.keepMoreControls(before, after);
+    const loose = (after.bdhLoose || []).find((l) => l.id === light.id);
+    check('home floor: loose entry keeps the saved floor', loose && loose.floor === main, canon(loose));
+    const d = save(after, clone(m));
+    const l2 = d.devices.find((x) => x.id === light.id);
+    check('home floor: device keeps the saved floor', l2 && l2.floor === main && l2.in_more_controls, canon(l2));
+    // A device placed in this session (no saved floor) takes its pin's floor.
+    const fresh = clone(before);
+    const it = fresh.floors[1].items.find((x) => x.props && x.props.bdh && x.props.bdh.device === light.id);
+    delete it.props.bdh.floor;
+    const after2 = clone(fresh);
+    for (const f of after2.floors) f.items = f.items.filter((x) => !(x.props && x.props.bdh && x.props.bdh.device === light.id));
+    A.keepMoreControls(fresh, after2);
+    const loose2 = (after2.bdhLoose || []).find((l) => l.id === light.id);
+    check('home floor: unsaved device takes its pin floor', loose2 && loose2.floor === upper, canon(loose2));
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {

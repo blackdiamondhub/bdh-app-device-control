@@ -198,6 +198,9 @@
   function allDevices() {
     const out = new Map();
     const P = S().project;
+    // The device's saved home floor (b.floor), not the floor a pin happens
+    // to be on; a device placed in this session has none yet.
+    const home = (b, f) => (b && b.floor && (P.floors || []).find((x) => x.id === b.floor)) || f;
     for (const f of P.floors || []) {
       for (const it of f.items || []) {
         if (it.kind === 'furniture') continue;
@@ -205,7 +208,7 @@
         const id = b.device || 'item:' + it.id;
         let d = out.get(id);
         if (!d) {
-          d = { id, kind: b.kind || kindOfItem(it), entity: it.entity || null, name: it.name || it.entity || 'Device', b, pins: [], shade: null, loose: null, floor: f };
+          d = { id, kind: b.kind || kindOfItem(it), entity: it.entity || null, name: it.name || it.entity || 'Device', b, pins: [], shade: null, loose: null, floor: home(b, f) };
           d.icon = shownIcon(Object.assign({ kind: d.kind }, b), d.entity);
           out.set(id, d);
         }
@@ -215,7 +218,7 @@
         const sh = op.bdh && op.bdh.shade;
         if (!sh || !sh.entity_id) continue;
         const id = sh.device || 'op:' + op.id;
-        out.set(id, { id, kind: 'shade', entity: sh.entity_id, name: sh.label || sh.entity_id, b: sh, pins: [], shade: { floor: f, op }, loose: null, floor: f,
+        out.set(id, { id, kind: 'shade', entity: sh.entity_id, name: sh.label || sh.entity_id, b: sh, pins: [], shade: { floor: f, op }, loose: null, floor: home(sh, f),
           icon: shownIcon(Object.assign({ kind: 'shade' }, sh), sh.entity_id) });
       }
     }

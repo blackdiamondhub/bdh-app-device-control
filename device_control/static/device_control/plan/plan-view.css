@@ -127,10 +127,11 @@
 .dcp-btn.dot .dcp-ico, .dcp-btn.dot .dcp-ring { display: none; }
 .dcp-btn.dot.square { border-radius: 4px; }
 .dcp-btn.dot.round.on { box-shadow: 0 0 10px 3px rgba(255, 180, 90, .6); }
-/* A phone dot outside every room is tappable itself: 48 px hit area. */
+/* A phone dot outside every room is tappable itself: a 48x48 px hit box
+   (square, so it matches the box plan-view.js spreads dots by: LOOSE_HIT). */
 .dcp-layer .dcp-btn.dot.loose { pointer-events: auto; cursor: pointer; }
 .dcp-btn.dot.loose::before { content: ''; position: absolute; left: 50%; top: 50%;
-    width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 50%; }
+    width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 0; }
 .dcp-btn:focus-visible { outline: 3px solid var(--dcp-blue); outline-offset: 4px; }
 
 /* panel: brightness slider or Up / Stop / Down */

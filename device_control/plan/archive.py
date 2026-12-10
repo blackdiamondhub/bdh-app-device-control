@@ -35,6 +35,7 @@ MAX_DIRECTORY_BYTES = 64 * 1024
 _EOCD_SIG = b"PK\x05\x06"
 _ZIP64_LOCATOR_SIG = b"PK\x06\x07"
 _EOCD_SIZE = 22
+_ZIP64_LOCATOR_SIZE = 20
 MAX_PLAN_JSON_BYTES = 4 * schema.MAX_DOC_BYTES
 TOO_BIG = "Use a plan download under 20 MB"
 _MEDIA_NAME = re.compile(
@@ -109,7 +110,15 @@ def _precheck_directory(fileobj):
     (_sig, disk, cd_disk, here, total, cd_size, cd_offset, _clen) = struct.unpack(
         "<4s4H2LH", tail[at:at + _EOCD_SIZE])
     eocd_pos = size - tail_len + at
-    zip64 = (eocd_pos >= 20 and tail[max(at - 20, 0):at][:4] == _ZIP64_LOCATOR_SIG) or \
+    # The ZIP64 locator sits right before the record. Read it at its
+    # absolute offset, as zipfile does: with a long archive comment the
+    # record starts the tail buffer and the locator lies before it.
+    locator = b""
+    if eocd_pos >= _ZIP64_LOCATOR_SIZE:
+        fileobj.seek(eocd_pos - _ZIP64_LOCATOR_SIZE)
+        locator = fileobj.read(_ZIP64_LOCATOR_SIZE)
+        fileobj.seek(0)
+    zip64 = locator[:4] == _ZIP64_LOCATOR_SIG or \
         0xFFFF in (disk, cd_disk, here, total) or 0xFFFFFFFF in (cd_size, cd_offset)
     if zip64 or disk or cd_disk or here != total:
         raise ArchiveError("That isn't a plan download (unsupported zip format)")
