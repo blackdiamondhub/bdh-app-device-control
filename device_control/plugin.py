@@ -1,4 +1,4 @@
-from bdh_sdk import PluginSpec, Setting, Tile
+from bdh_sdk import PluginSpec, Setting, SettingsPage, Tile
 from bdh_sdk.plugins import INT, LIFECYCLE_ALWAYS, NETWORK_NONE
 
 spec = PluginSpec(
@@ -41,12 +41,19 @@ spec = PluginSpec(
                  "again after this many minutes. 0 leaves them on.",
         ),
     ),
+    # The floor plan editor (admins only).
+    settings_pages=(
+        SettingsPage("Floor plan", "device_control_plan_settings",
+                     subtitle="Draw the home and place its lights and shades",
+                     icon="fas fa-map"),
+    ),
     api_version=2,
     # Lights/switches/shades tabs and scenes.
     permissions=(
         "ha.read:switch.*",
         "ha.read:light.*",
         "ha.read:cover.*",
+        "ha.read:fan.*",
         "ha.read:scene.*",
         "ha.call:switch.turn_on",
         "ha.call:switch.turn_off",
@@ -59,6 +66,8 @@ spec = PluginSpec(
         "ha.call:cover.stop_cover",
         "ha.call:cover.set_cover_position",
         "ha.call:scene.turn_on",
+        "ha.call:fan.turn_on",
+        "ha.call:fan.turn_off",
     ),
     # Home Assistant is reached through the hub broker; nothing else is needed.
     network=NETWORK_NONE,
@@ -68,3 +77,4 @@ spec = PluginSpec(
     lifecycle=LIFECYCLE_ALWAYS,
     memory_mb=96,
 )
+

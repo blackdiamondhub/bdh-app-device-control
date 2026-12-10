@@ -250,7 +250,16 @@
 <!-- Content -->
 <div class="dc-container">
     {% for tab in tabs %}
-    <div id="panel-{{ tab.key }}" class="dc-panel{% if forloop.first %} active{% endif %}">
+    <div id="panel-{{ tab.key }}" class="dc-panel{% if forloop.first %} active{% endif %}{% if plan_published and tab.key == "lights" %} dc-has-plan{% endif %}">
+        {% if plan_published and tab.key == "lights" %}
+        <div class="dcp" id="dc-plan"
+             data-plan-url="{% url 'device_control_plan' %}"
+             data-states-url="{% url 'device_control_plan_states' %}"
+             data-action-url="{% url 'device_control_plan_action' %}"
+             data-floor-off-url="{% url 'device_control_plan_floor_off' %}">
+            <div class="dcp-msg" id="dcp-msg"><i class="fas fa-spinner fa-spin"></i> Loading the plan…</div>
+        </div>
+        {% endif %}
         {% if tab.key == "scenes" %}
         <div class="sc-msg" id="scMsg"><i class="fas fa-spinner fa-spin"></i> Loading scenes...</div>
         <div class="sc-grid" id="scGrid"></div>
@@ -1072,4 +1081,8 @@
         });
     }
 </script>
-{% endblock %}
+{% if plan_published %}
+<link rel="stylesheet" href="{% static 'device_control/plan/plan-view.css' %}">
+<script src="{% static 'device_control/plan/plan-icons.js' %}"></script>
+<script src="{% static 'device_control/plan/plan-view.js' %}"></script>
+{% endif %}{% endblock %}

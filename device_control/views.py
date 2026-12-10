@@ -24,6 +24,7 @@ from .ha_client import (
     get_all_states,
     get_entity_states,
 )
+from .plan import store as plan_store
 from .scenes import activate_scene, get_scenes
 
 logger = logging.getLogger(__name__)
@@ -54,9 +55,21 @@ SERVICE_MAP = {
 }
 
 
+def _catalog_ids_for_guests():
+    """The catalog entities these pre-plan routes may touch. Once a floor
+    plan is published, lights, shades, fans and anything the plan binds go
+    through the plan's guest set instead (see plan.store.old_route_ids)."""
+    return plan_store.old_route_ids(get_all_entity_ids())
+
+
 def device_control_view(request):
-    """Render the device control page shell with tab definitions."""
-    return render(request, "device_control/device_control.html", {"tabs": TABS})
+    """Render the device control page shell with tab definitions. With a
+    published floor plan the Lights tab shows the plan (plan-view.js, never
+    the editor)."""
+    return render(request, "device_control/device_control.html", {
+        "tabs": TABS,
+        "plan_published": plan_store.published() is not None,
+    })
 
 
 def device_control_scenes(request):
@@ -93,7 +106,7 @@ def device_control_states(request):
 
     Returns JSON: { entity_id: { state, friendly_name, current_position? } }
     """
-    all_ids = get_all_entity_ids()
+    all_ids = _catalog_ids_for_guests()
     try:
         raw_states = get_entity_states(all_ids)
     except HA_ERRORS as exc:
@@ -142,9 +155,9 @@ def device_control_action(request):
     action = body.get("action", "")
     device_type = body.get("type", "")
 
-    # Validate entity is in our config
-    allowed = get_all_entity_ids()
-    if entity_id not in allowed:
+    # Validate entity is in our config (and, with a published floor plan, in its guest set)
+    allowed = _catalog_ids_for_guests()
+    if not isinstance(entity_id, str) or entity_id not in allowed:
         return JsonResponse({"error": "Entity not allowed"}, status=403)
 
     # Look up the service call

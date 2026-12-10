@@ -1,0 +1,9 @@
+.fps-back { display: inline-flex; align-items: center; gap: 8px; height: 48px; padding: 0 18px 0 12px; margin-bottom: 6px;
+  border-radius: 12px; background: rgba(255,255,255,.05); color: var(--acc2, #7cc4ff); text-decoration: none; font-size: 15px; font-weight: 600; }
+.fps-back:hover { background: rgba(91,164,230,.14); }
+.fp-danger { color: var(--red, #ff9a9a) !important; }
+.fp-phone { display: none; }
+@media (max-width: 600px) {
+  .fp-wide { display: none !important; }
+  .fp-phone { display: flex; }
+}
