@@ -283,5 +283,10 @@
     .dcp-room-name { font-size: 13px; }
     .dcp-zoomed .dcp-room-name { font-size: 16px; }
     .dcp-panel { width: 160px; }
+    /* A zoomed plan is too short for the dimmer: the panel becomes a sheet
+       along the bottom of the screen; the ring on the pin marks which one. */
+    .dcp-panel { position: fixed; left: 12px !important; right: 12px; top: auto !important; bottom: 12px;
+        width: auto; max-height: calc(100vh - 24px); overflow-y: auto; z-index: 50; }
+    .dcp-panel .dcp-panel-arrow { display: none; }
     .dcp-btn.round.on { box-shadow: 0 0 0 2px rgba(255, 182, 85, .25), 0 0 24px 8px rgba(255, 170, 60, .28); }
 }

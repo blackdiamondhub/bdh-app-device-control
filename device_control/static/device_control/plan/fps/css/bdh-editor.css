@@ -76,7 +76,8 @@ body.insp-on .xinsp { display: flex; }
 /* ---------- bottom bar ---------- */
 .canvas-wrap .statusbar { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; min-height: 56px; border-top: 1px solid var(--line); background: #0d131c; display: flex; flex-wrap: nowrap; align-items: center; gap: 12px; padding: 0 12px; font-size: 16px; color: var(--muted); z-index: 11; }
 .statusbar .sp { flex: 1; }
-.statusbar .xhint { display: flex; align-items: center; gap: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.statusbar .xhint { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.statusbar .xhint > svg { vertical-align: middle; margin-right: 8px; }
 .xlegend { display: flex; gap: 8px; }
 .xzoom { width: 56px; text-align: center; }
 .chipb { height: 48px; padding: 0 14px; border-radius: 10px; border: 1px solid #33496b; background: transparent; display: flex; align-items: center; gap: 8px; font-size: 16px; color: #c9d6e6 !important; white-space: nowrap; cursor: pointer; flex: 0 0 auto; }
@@ -158,7 +159,8 @@ button.li { cursor: pointer; }
 /* ---------- on-canvas pieces ---------- */
 .coach { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); background: rgba(16,26,40,.96); border: 1px solid var(--accent); border-radius: 14px; padding: 10px 18px; font-size: 18px; display: flex; gap: 12px; align-items: center; white-space: nowrap; box-shadow: 0 8px 30px rgba(0,0,0,.5); min-height: 56px; box-sizing: border-box; }
 .coach svg.i { color: var(--accent2); }
-.banner { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); display: flex; gap: 14px; align-items: center; background: #2a1418; border: 1px solid #a0414d; border-radius: 14px; padding: 10px 12px 10px 18px; font-size: 18px; color: #ffd0d0; box-shadow: 0 8px 30px rgba(0,0,0,.5); z-index: 7; max-width: calc(100% - 40px); }
+.banner { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); display: flex; gap: 14px; align-items: center; background: #2a1418; border: 1px solid #a0414d; border-radius: 14px; padding: 10px 12px 10px 18px; font-size: 18px; color: #ffd0d0; box-shadow: 0 8px 30px rgba(0,0,0,.5); z-index: 7; width: max-content; max-width: calc(100% - 40px); }
+/* left: 50% leaves a shrink-to-fit box only half the canvas; width: max-content stops it wrapping a word a line. */
 .pop { position: absolute; left: 12px; bottom: 64px; background: rgba(14,20,30,.98); border: 1px solid #3b4b63; border-radius: 16px; padding: 16px; box-shadow: 0 12px 40px rgba(0,0,0,.6); display: flex; flex-direction: column; gap: 8px; width: 420px; z-index: 20; }
 .pop h4 { margin: 0; font-size: 19px; font-weight: normal; }
 .xtb { position: absolute; display: flex; gap: 4px; background: rgba(14,20,30,.97); border: 1px solid #3b4b63; border-radius: 14px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,.55); white-space: nowrap; z-index: 9; }
