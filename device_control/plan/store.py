@@ -181,14 +181,22 @@ def history():
 # --- the guest rules -------------------------------------------------------
 
 
+def placed_devices(doc):
+    """Device ids drawn on a floor: a pin on one of the plan's floors, or a
+    shade bound to a window or door (its button sits on the opening)."""
+    floors = {f["id"] for f in doc.get("floors", [])}
+    placed = {p["device"] for p in doc.get("pins", []) if p["floor"] in floors}
+    placed |= {o["device"] for o in doc.get("openings", []) if o.get("device")}
+    return placed
+
+
 def guest_devices(doc):
     """The one guest-eligibility rule: devices that are linked, not hidden,
-    and have a pin on one of the plan's floors or are in More controls.
-    Returns ``{device_id: device}`` in document order."""
+    and are placed on a floor (see :func:`placed_devices`) or are in More
+    controls. Returns ``{device_id: device}`` in document order."""
     if not doc:
         return {}
-    floors = {f["id"] for f in doc.get("floors", [])}
-    pinned = {p["device"] for p in doc.get("pins", []) if p["floor"] in floors}
+    pinned = placed_devices(doc)
     return {d["id"]: d for d in doc.get("devices", [])
             if d.get("entity_id") and not d.get("hidden")
             and (d["id"] in pinned or d.get("in_more_controls"))}
@@ -256,8 +264,7 @@ def publish_check(doc, current_doc, catalog_lights_shades, live_entity_ids=None)
     when it couldn't be asked).
     """
     devices = doc.get("devices", [])
-    floors = {f["id"] for f in doc.get("floors", [])}
-    pinned = {p["device"] for p in doc.get("pins", []) if p["floor"] in floors}
+    pinned = placed_devices(doc)
     broken = []
     if live_entity_ids is not None:
         broken = [{"device_id": d["id"], "label": d["label"], "entity_id": d["entity_id"]}

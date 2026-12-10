@@ -487,6 +487,16 @@ class GuestSetTests(PlanTestBase):
         doc["floors"] = doc["floors"][:1]
         self.assertNotIn(self.p.dev["other_floor"], store.guest_devices(doc))
 
+    def test_a_shade_on_its_window_is_placed_without_a_pin(self):
+        doc = self.p.build()
+        shade = self.p.dev["shade"]
+        doc["pins"] = [p for p in doc["pins"] if p["device"] != shade]
+        self.assertIn(shade, store.guest_devices(doc))
+        self.assertNotIn(shade, [x["device_id"] for x in
+                                 store.publish_check(doc, None, {})["not_placed"]])
+        for o in doc["openings"]:
+            o["device"] = None
+        self.assertNotIn(shade, store.guest_devices(doc))
     def test_publish_check_lists_lost_access(self):
         catalog = {CATALOG_LIGHT: "Main Lights", "light.kitchen": "Kitchen"}
         check = store.publish_check(self.doc, None, catalog, live_entity_ids={CATALOG_LIGHT})
@@ -494,9 +504,12 @@ class GuestSetTests(PlanTestBase):
         self.assertEqual([x["device_id"] for x in check["not_linked"]], [self.p.dev["unlinked"]])
         self.assertEqual([x["device_id"] for x in check["not_placed"]], [self.p.dev["nopin"]])
         self.assertIn("light.in_more", [x["entity_id"] for x in check["broken_links"]])
-        # Against a published plan: the shade loses its pin and isn't in More controls.
+        # Against a published plan: the shade loses its pin and its window,
+        # and isn't in More controls.
         draft = self.p.build()
         draft["pins"] = [p for p in draft["pins"] if p["device"] != self.p.dev["shade"]]
+        for o in draft["openings"]:
+            o["device"] = None
         check = store.publish_check(draft, self.doc, catalog)
         self.assertEqual([x["entity_id"] for x in check["losing_access"]], ["cover.living_shade"])
         self.assertEqual(check["broken_links"], [])

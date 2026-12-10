@@ -21,7 +21,10 @@ whole document.
 visible}``. An opening's ``offset`` is the distance from the edge's ``v1``
 to the opening's centre; ``hinge`` is the end the door hangs from, ``swing``
 the side of the edge (looking from ``v1`` to ``v2``) it opens towards, and
-``opens_into`` the room on that side, or null.
+``opens_into`` the room on that side, or null. A shade bound to an opening
+(``device``) is drawn on it, so it needs no pin. Furniture ``x``/``y`` is
+the centre; ``w`` runs along the piece before ``rotation`` (degrees,
+clockwise), ``mirror`` flips it left to right.
 
 :func:`validate` is the only way a document reaches the database. It is
 strict: unknown keys, wrong types, out-of-range numbers, dangling
