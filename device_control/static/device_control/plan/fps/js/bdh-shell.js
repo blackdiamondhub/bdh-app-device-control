@@ -718,7 +718,14 @@
       const s = at(ws[0], ws[1]);
       if (s) {
         const el = h('div', { class: 'xh ws', style: `left:${s.x}px;top:${s.y}px`, 'aria-label': 'Wall screen marker: drag to move', role: 'button', title: 'Drag to move the wall screen' });
-        dragEl(el, (ft) => { fl.bdh.wall_screen = [Math.round(ft.x * 12) / 12, Math.round(ft.y * 12) / 12]; }, 'move wall screen', () => fl.bdh.wall_screen.slice());
+        /* Moves by how far the pointer went, snapped on each axis on its own
+         * (it used to jump its centre to the pointer and ignore the grid). */
+        let grab = null, start = null;
+        dragEl(el, (ft, first) => {
+          if (first) { grab = ft; start = fl.bdh.wall_screen.slice(); return; }
+          const dx = Store.snap(ft.x) - Store.snap(grab.x), dy = Store.snap(ft.y) - Store.snap(grab.y);
+          fl.bdh.wall_screen = [Math.round((start[0] + dx) * 12) / 12, Math.round((start[1] + dy) * 12) / 12];
+        }, 'move wall screen', () => fl.bdh.wall_screen.slice());
         handles.push(el);
         $('xov').append(el);
       }
@@ -1036,6 +1043,6 @@
     showDevice,
     openAttention,
     closePanels,
-    _test: { cornerDrag, norm, startPlacing },
+    _test: { cornerDrag, norm, startPlacing, addFloor },
   };
 }());

@@ -1,7 +1,8 @@
 /* Modified by BlackDiamondHub (see ../FORK.md): trace-photo backdrop, no
  * daylight fill, mirrored furniture, BDH device pins, fixed-size labels and
- * pins on screen, and an overlay layer (opts.backdropNodes, noDaylight,
- * pinNodes, pinRadius, labelScale, overlayNodes). */
+ * pins on screen, an overlay layer (opts.backdropNodes, noDaylight,
+ * pinNodes, pinRadius, labelScale, overlayNodes), and a frame that grows to
+ * take in anything moved above or left of the origin. */
 /**
  * plan-scene.js — composes a floor into a flat SCENE DESCRIPTION.
  *
@@ -3183,6 +3184,28 @@
       const pad = 16 * (opts.annotationScale || 1);
       minX = Math.min(minX, x-pad); minY = Math.min(minY, y-pad);
       maxX = Math.max(maxX, x+pad); maxY = Math.max(maxY, y+pad);
+    }
+    // BDH: nothing stops a room, a pin or a piece of furniture being dragged
+    // above or left of the board's origin, and the schema allows it. Grow the
+    // frame to take it in (with a margin) instead of clipping it at 0.
+    {
+      const pad = P.S(2);
+      const take = (x, y) => {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        minX = Math.min(minX, P.X(x) - pad); minY = Math.min(minY, P.Y(y) - pad);
+      };
+      for (const r of floor.rooms || []) {
+        if (Array.isArray(r.points)) for (const p of r.points) take(p[0], p[1]);
+        if (Array.isArray(r.rect)) take(r.rect[0], r.rect[1]);
+      }
+      for (const it of floor.items || []) if (Array.isArray(it.at)) {
+        const p = it.props || {}, w = num(p.w, 0), h = num(p.h, 0);
+        take(it.at[0] - w / 2, it.at[1] - h / 2);
+      }
+      const ws = floor.bdh && floor.bdh.wall_screen;
+      if (Array.isArray(ws)) take(ws[0] - 1, ws[1] - 1);
+      const bg = floor.bdh && floor.bdh.background;
+      if (bg && Number.isFinite(bg.x)) take(bg.x, bg.y);
     }
     if (minX < 0 || minY < 0 || maxX > width || maxY > height) {
       P = makeProjector({...project, origin:[P.X(0)-minX,P.Y(0)-minY]});

@@ -34,12 +34,24 @@ and that this list and the manifest agree.
   hook) and `pickEntity` exported for the BDH link button.
 - `js/canvas.js`: after the upstream align snap, dragged furniture calls
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
+  Moving a room, item or group follows the pointer on both axes (grid snap
+  per axis; Shift constrains to one axis); the upstream axis latch is kept
+  for corner drags only, and its diagonal latch now lets go. A room that
+  moves (drag, group drag, arrow keys, align) carries its doors and windows
+  with it; upstream left them behind on straight walls. When the board grows
+  left or up to take in something moved past the origin, the scroll moves
+  with it so the drawing stays put under the pointer. Fit frames
+  the floor's content, or a 40 by 30 ft patch at the origin on an empty
+  floor, at no more than 2x, in the part of the pane the tablet's floating
+  palette and inspector leave uncovered, and every floor switch fits.
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
 - `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
   editor, mirrored furniture, BDH device pins in place of FPS markers,
-  labels and pins a fixed size on screen, and an overlay layer for the
-  wall-screen marker.
+  labels and pins a fixed size on screen, an overlay layer for the
+  wall-screen marker, and a frame (`frameOf`) that grows to take in rooms,
+  items, the wall screen and the trace photo moved above or left of the
+  origin instead of clipping them.
 - `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
   device in More controls when its last pin or window is deleted
   (`BDHAdapter.keepMoreControls`).

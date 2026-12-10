@@ -2696,6 +2696,271 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(failed, [])
 
 
+    # ---- Where the editor opens, and how things move (issue #24) ----
+
+    VIEW_SIZES = ((1920, 1080), (1440, 900), (1180, 820))
+
+    VIEW_JS = """
+        const box = arguments[0];
+        const wr = document.getElementById('canvasScroll').getBoundingClientRect();
+        // The uncovered part of the pane: on a tablet the palette and the
+        // inspector float over the canvas.
+        let left = wr.left, right = wr.right;
+        for (const el of document.querySelectorAll('.xpal, .xinsp')) {
+          const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+          if (cs.display === 'none' || cs.position !== 'absolute' || !r.width) continue;
+          if (r.left <= left + 1) left = Math.max(left, r.right); else if (r.right >= right - 1) right = Math.min(right, r.left);
+        }
+        const wrap = {left, right, top: wr.top, bottom: wr.bottom};
+        let b = box;
+        if (!b) {
+          const f = Store.floor(), xs = [], ys = [];
+          for (const r of f.rooms || []) for (const p of PlanScene.roomPoints(r)) { xs.push(p[0]); ys.push(p[1]); }
+          for (const it of f.items || []) if (it.at) { xs.push(it.at[0]); ys.push(it.at[1]); }
+          b = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+        }
+        const a = Canvas.screenOf(b[0], b[1]), c = Canvas.screenOf(b[2], b[3]);
+        return {wrap: [wrap.left, wrap.top, wrap.right, wrap.bottom], a: [a.x, a.y], c: [c.x, c.y],
+                zoom: Store.S.view.zoom, box: b, floor: Store.floor().name};
+    """
+
+    def _empty_plan(self):
+        d = store.ensure_draft()
+        store.save_draft(schema.empty_doc(), d.revision)
+
+    def _wait_project(self):
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 15).until(
+            lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length && Canvas.screenOf(0, 0))"))
+        time.sleep(0.4)  # the rAF fit and any ResizeObserver refit
+
+    def _assert_in_view(self, v, centred=False, label=""):
+        l, t, r, btm = v["wrap"]
+        msg = "%s %r" % (label, v)
+        for x, y in (v["a"], v["c"]):
+            self.assertTrue(l - 1 <= x <= r + 1 and t - 1 <= y <= btm + 1, "off screen: " + msg)
+        self.assertLessEqual(v["zoom"], 2.0001, msg)
+        if centred:
+            cx, cy = (v["a"][0] + v["c"][0]) / 2, (v["a"][1] + v["c"][1]) / 2
+            self.assertLess(abs(cx - (l + r) / 2), (r - l) * 0.1, "not centred: " + msg)
+            self.assertLess(abs(cy - (t + btm) / 2), (btm - t) * 0.1, "not centred: " + msg)
+            # A sensible zoom: the 40 x 30 ft patch fills at least half the pane one way.
+            self.assertGreater(max((v["c"][0] - v["a"][0]) / (r - l), (v["c"][1] - v["a"][1]) / (btm - t)), 0.5, msg)
+
+    def _shot(self, name):
+        out = os.environ.get("DC_SHOTS")
+        if out:
+            self.browser.save_screenshot(os.path.join(out, name))
+
+    def test_a_new_plan_opens_on_its_grid_at_every_width(self):
+        """Stefan: a new plan opened scrolled to the bottom right, with the
+        grid off screen. A new floor opens with its origin and a 40 x 30 ft
+        patch centred in the pane, at 1920, 1440 and 1180."""
+        for w, h in self.VIEW_SIZES:
+            with self.subTest(width=w):
+                self._empty_plan()
+                self.open_editor(w, h)
+                self._wait_project()
+                self.browser.execute_script(
+                    "[...document.querySelectorAll('#bdhStart button')].find((b) => /Create floor/.test(b.textContent)).click()")
+                time.sleep(0.6)
+                v = self.browser.execute_script(self.VIEW_JS, [0, 0, 40, 30])
+                self._assert_in_view(v, centred=True, label="new plan at %d" % w)
+                if w in (1920, 1180):
+                    self._shot("editor-new-plan-%d%s.png" % (w, "t" if w == 1180 else ""))
+
+    def test_a_plan_with_content_opens_fitted_and_floor_switches_follow(self):
+        """A plan with rooms opens with all of them in view. Switching floors
+        applies the same rule, even after a zoom by hand: a floor with
+        content fits it, and an empty floor opens centred on its grid."""
+        p = Doc()
+        d = store.ensure_draft()
+        store.save_draft(p.build(), d.revision)
+        for w, h in self.VIEW_SIZES:
+            with self.subTest(width=w):
+                self.open_editor(w, h)
+                self._wait_project()
+                self._assert_in_view(self.browser.execute_script(self.VIEW_JS, None), label="content at %d" % w)
+                self.browser.execute_script("Canvas.zoomTo(5)")
+                go = "Store.S.activeFloorId = arguments[0]; Store.emit('floor');"
+                self.browser.execute_script(go, p.floor2)
+                time.sleep(0.3)
+                self._assert_in_view(self.browser.execute_script(self.VIEW_JS, None), label="upper at %d" % w)
+                self.browser.execute_script("Canvas.zoomTo(0.25)")
+                self.browser.execute_script("BDHShell._test.addFloor(null, 'indoor', 'below')")
+                time.sleep(0.3)
+                self._assert_in_view(self.browser.execute_script(self.VIEW_JS, [0, 0, 40, 30]), centred=True,
+                                     label="added floor at %d" % w)
+                self.browser.execute_script(go, p.floor)
+                time.sleep(0.3)
+                self._assert_in_view(self.browser.execute_script(self.VIEW_JS, None), label="back to main at %d" % w)
+
+    @staticmethod
+    def drag_doc():
+        """One floor: a 20 x 15 ft room with a window and a door, a 10 x 10 ft
+        room beside it, a light pin, a sofa and the wall-screen marker."""
+        fl = U()
+        pts = {"a": (0, 0), "b": (240, 0), "c": (240, 180), "d": (0, 180),
+               "e": (360, 0), "f": (480, 0), "g": (480, 120), "h": (360, 120)}
+        v = {k: U() for k in pts}
+        e = {k: U() for k in ("ab", "bc", "cd", "da", "ef", "fg", "gh", "he")}
+        ra, rb, lamp = U(), U(), U()
+        return {
+            "schema_version": 1,
+            "floors": [{"id": fl, "name": "Main floor", "order": 1, "kind": "indoor", "wall_screen": {"x": 420, "y": 60}}],
+            "vertices": [{"id": v[k], "floor": fl, "x": x, "y": y} for k, (x, y) in pts.items()],
+            "edges": [{"id": e[k], "floor": fl, "v1": v[k[0]], "v2": v[k[1]], "kind": "wall"} for k in e],
+            "rooms": [
+                {"id": ra, "floor": fl, "name": "Great room", "outdoor": False,
+                 "loop": [{"edge": e[k], "reversed": False} for k in ("ab", "bc", "cd", "da")]},
+                {"id": rb, "floor": fl, "name": "Den", "outdoor": False,
+                 "loop": [{"edge": e[k], "reversed": False} for k in ("ef", "fg", "gh", "he")]},
+            ],
+            "openings": [
+                {"id": U(), "edge": e["ab"], "offset": 60, "width": 36, "kind": "window",
+                 "hinge": "start", "swing": "left", "opens_into": None, "device": None},
+                {"id": U(), "edge": e["cd"], "offset": 100, "width": 32, "kind": "door",
+                 "hinge": "end", "swing": "right", "opens_into": ra, "device": None},
+            ],
+            "furniture": [{"id": U(), "floor": fl, "kind": "sofa", "x": 100, "y": 100, "w": 60, "h": 30,
+                           "rotation": 0, "mirror": False}],
+            "devices": [{"id": lamp, "entity_id": "light.drag_lamp", "label": "Lamp", "icon": "ceiling",
+                         "kind": "light", "floor": fl, "counts_as": "inside", "in_floor_off": True,
+                         "hidden": False, "in_more_controls": False}],
+            "pins": [{"id": U(), "device": lamp, "floor": fl, "x": 60, "y": 60}],
+        }
+
+    GRAB_JS = """
+        const kind = arguments[0], f = Store.floor();
+        const o = Canvas.screenOf(0, 0), px = Canvas.screenOf(1, 0).x - o.x;
+        const hits = (s, test) => { const el = document.elementFromPoint(s.x, s.y); return !!(el && test(el)); };
+        let pos = null, at = null;
+        if (kind === 'room') {
+          const r = f.rooms.find((x) => x.name === 'Great room');
+          pos = PlanScene.roomPoints(r);
+          const xs = pos.map((p) => p[0]), ys = pos.map((p) => p[1]);
+          const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+          search: for (const fx of [.15, .3, .7, .85, .2, .8]) for (const fy of [.2, .4, .6, .8, .3, .7]) {
+            const s = Canvas.screenOf(x0 + (x1 - x0) * fx, y0 + (y1 - y0) * fy);
+            if (hits(s, (el) => el.dataset && el.dataset.room === String(r.id))) { at = s; break search; }
+          }
+        } else if (kind === 'pin' || kind === 'furniture') {
+          const it = f.items.find((x) => kind === 'pin' ? x.entity === 'light.drag_lamp' : x.kind === 'furniture');
+          pos = [it.at.slice()];
+          const c = kind === 'pin' ? it.at : [it.at[0] + it.props.w / 2, it.at[1] + it.props.h / 2];
+          const s = Canvas.screenOf(c[0], c[1]);
+          if (hits(s, (el) => el.closest && el.closest('[data-item="' + it.id + '"]'))) at = s;
+        } else if (kind === 'wall screen') {
+          pos = [f.bdh.wall_screen.slice()];
+          const el = document.querySelector('.xh.ws');
+          if (el) { const r = el.getBoundingClientRect(); at = {x: r.left + r.width / 2, y: r.top + r.height / 2}; }
+        }
+        let doc = null, clipped = null;
+        if (kind === 'room') {
+          const d = BDHAdapter.fromFps(JSON.parse(JSON.stringify(Store.S.project)), API.state.doc);
+          doc = {openings: d.openings.map((x) => [x.id, x.edge, x.offset, x.width, x.kind]).sort()};
+          // A room moved above or left of the board's origin is still drawn
+          // whole: every corner lies inside the SVG, which clips at its edge.
+          const b = document.querySelector('#canvas').getBoundingClientRect();
+          clipped = pos.filter((p) => { const s = Canvas.screenOf(p[0], p[1]);
+            return s.x < b.left - .5 || s.x > b.right + .5 || s.y < b.top - .5 || s.y > b.bottom + .5; });
+        }
+        return {pos, at, px, doc, clipped, scr: pos ? Canvas.screenOf(pos[0][0], pos[0][1]) : null};
+    """
+
+    def _mouse(self, kind, x, y, buttons=1):
+        self.browser.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+
+    def _drag(self, at, legs):
+        """Press at `at`, then move along each (dx, dy) leg in 4 px steps, then let go."""
+        x, y = at["x"], at["y"]
+        self._mouse("mouseMoved", x, y, 0)
+        self._mouse("mousePressed", x, y)
+        for dx, dy in legs:
+            n = max(1, int(max(abs(dx), abs(dy)) / 4))
+            for i in range(n):
+                x += dx / n
+                y += dy / n
+                self._mouse("mouseMoved", x, y)
+        self._mouse("mouseReleased", x, y, 0)
+        time.sleep(0.3)
+
+    def test_moves_follow_the_pointer_on_each_axis_for_every_kind(self):
+        """Stefan: a rectangle room only moved diagonally. A drag that started
+        on a slant latched onto the 45-degree line for good. For a room, a
+        light pin, a sofa and the wall-screen marker: a sideways drag moves
+        only x, an up-down drag only y, and a drag that starts on a slant and
+        then runs straight ends where the pointer went. Doors and windows
+        ride on their walls: a room move keeps them on the same walls at the
+        same offsets."""
+        paths = (
+            ("sideways", [(96, 0)], True, False),
+            ("up-down", [(0, 72)], False, True),
+            ("slant, then sideways", [(-30, -30), (-110, 0)], True, True),
+            ("slant, then up-down", [(30, -30), (0, -60)], True, True),
+        )
+        tol = {"room": 0.51, "pin": 1.0, "furniture": 1.0, "wall screen": 0.6}
+        for kind in ("room", "pin", "furniture", "wall screen"):
+            d = store.ensure_draft()
+            store.save_draft(self.drag_doc(), d.revision)
+            self.open_editor(1440, 900)
+            self._wait_project()
+            for name, legs, moves_x, moves_y in paths:
+                with self.subTest(kind=kind, path=name):
+                    self.browser.execute_script("Store.select(null)")
+                    time.sleep(0.2)
+                    g0 = self.browser.execute_script(self.GRAB_JS, kind)
+                    self.assertIsNotNone(g0["at"], "can't find the %s on screen: %r" % (kind, g0))
+                    if kind == "room" and name.startswith("slant, then sideways"):
+                        self._shot("editor-drag-before-1440.png")
+                    self._drag(g0["at"], legs)
+                    g1 = self.browser.execute_script(self.GRAB_JS, kind)
+                    if kind == "room" and name.startswith("slant, then sideways"):
+                        self._shot("editor-drag-after-1440.png")
+                    want = (sum(x for x, _ in legs) / g0["px"], sum(y for _, y in legs) / g0["px"])
+                    deltas = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(g0["pos"], g1["pos"])]
+                    self.assertEqual(len(g0["pos"]), len(g1["pos"]))
+                    msg = "%s %s: wanted %r, moved %r" % (kind, name, want, deltas)
+                    for ddx, ddy in deltas:
+                        # Every point of the thing moves by the same amount.
+                        self.assertAlmostEqual(ddx, deltas[0][0], 3, msg)
+                        self.assertAlmostEqual(ddy, deltas[0][1], 3, msg)
+                    ddx, ddy = deltas[0]
+                    if moves_x:
+                        self.assertLessEqual(abs(ddx - want[0]), tol[kind], msg)
+                    else:
+                        self.assertAlmostEqual(ddx, 0, 3, msg)
+                    if moves_y:
+                        self.assertLessEqual(abs(ddy - want[1]), tol[kind], msg)
+                    else:
+                        self.assertAlmostEqual(ddy, 0, 3, msg)
+                    if kind == "room":
+                        self.assertEqual(g0["doc"], g1["doc"], "a door or window left its wall")
+                        self.assertEqual(g1["clipped"], [], "%s: the room is cut off at the board's edge" % msg)
+                        # On screen the room went where the pointer went, even
+                        # when the board grew to take it in.
+                        sx = g1["scr"]["x"] - g0["scr"]["x"]
+                        sy = g1["scr"]["y"] - g0["scr"]["y"]
+                        lx, ly = sum(x for x, _ in legs), sum(y for _, y in legs)
+                        self.assertLessEqual(abs(sx - lx), tol[kind] * g0["px"] + 1, "%s; on screen %r" % (msg, (sx, sy)))
+                        self.assertLessEqual(abs(sy - ly), tol[kind] * g0["px"] + 1, "%s; on screen %r" % (msg, (sx, sy)))
+            if kind == "room":
+                with self.subTest(kind=kind, path="arrow keys and undo"):
+                    # The keyboard nudge and undo carry the openings too.
+                    g0 = self.browser.execute_script(self.GRAB_JS, kind)
+                    self.browser.execute_script(
+                        "Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id);"
+                        "Canvas.nudgePosition(2, 0); Canvas.nudgePosition(0, -1.5);")
+                    g1 = self.browser.execute_script(self.GRAB_JS, kind)
+                    self.assertAlmostEqual(g1["pos"][0][0] - g0["pos"][0][0], 2, 3)
+                    self.assertAlmostEqual(g1["pos"][0][1] - g0["pos"][0][1], -1.5, 3)
+                    self.assertEqual(g0["doc"], g1["doc"], "a door or window left its wall")
+                    self.browser.execute_script("Store.undo(); Store.undo();")
+                    g2 = self.browser.execute_script(self.GRAB_JS, kind)
+                    self.assertEqual(g0["pos"], g2["pos"])
+                    self.assertEqual(g0["doc"], g2["doc"])
+
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):
     """The guest plan on a 390 px phone, in a real browser."""
