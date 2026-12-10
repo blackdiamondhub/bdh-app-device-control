@@ -233,7 +233,7 @@
 <div class="dc-bar">
     <div class="dc-tabs">
         {% for tab in tabs %}
-        <button class="dc-tab{% if forloop.first %} active{% endif %}"
+        <button class="dc-tab{% if tab.key == initial_tab %} active{% endif %}" data-tab="{{ tab.key }}"
                 onclick="switchTab('{{ tab.key }}', this)">
             <i class="fas {{ tab.icon }}"></i>
             {{ tab.label }}
@@ -241,7 +241,7 @@
         </button>
         {% endfor %}
     </div>
-    <div class="dc-filter-bar{% if tabs.0.key != 'lights' and tabs.0.key != 'shades' %} hidden{% endif %}" id="filter-bar">
+    <div class="dc-filter-bar{% if show_plan or initial_tab != 'lights' and initial_tab != 'shades' %} hidden{% endif %}" id="filter-bar">
         <button class="dc-filter-btn" id="filter-btn" onclick="toggleFilter()">
             <i class="fas fa-filter"></i> Active only
         </button>
@@ -250,7 +250,17 @@
 <!-- Content -->
 <div class="dc-container">
     {% for tab in tabs %}
-    <div id="panel-{{ tab.key }}" class="dc-panel{% if forloop.first %} active{% endif %}">
+    <div id="panel-{{ tab.key }}" class="dc-panel{% if tab.key == initial_tab %} active{% endif %}{% if show_plan and tab.key == "lights" %} dc-has-plan{% endif %}">
+        {% if show_plan and tab.key == "lights" %}
+        <div class="dcp" id="dc-plan"{% if plan_preview %} data-preview="1"{% endif %}
+             data-csrf="{{ csrf_token }}"
+             data-plan-url="{% url 'device_control_plan' %}"
+             data-states-url="{% url 'device_control_plan_states' %}"
+             data-action-url="{% url 'device_control_plan_action' %}"
+             data-floor-off-url="{% url 'device_control_plan_floor_off' %}">
+            <div class="dcp-msg" id="dcp-msg"><i class="fas fa-spinner fa-spin"></i> Loading the plan…</div>
+        </div>
+        {% endif %}
         {% if tab.key == "scenes" %}
         <div class="sc-msg" id="scMsg"><i class="fas fa-spinner fa-spin"></i> Loading scenes...</div>
         <div class="sc-grid" id="scGrid"></div>
@@ -408,7 +418,7 @@
     const FILTERABLE_TABS = new Set(['lights', 'shades']);
 
     // ── Tab switching ──
-    let currentTab = '{{ tabs.0.key }}';
+    let currentTab = '{{ initial_tab }}';
     function switchTab(key, btn) {
         document.querySelectorAll('.dc-tab').forEach(t => t.classList.remove('active'));
         document.querySelectorAll('.dc-panel').forEach(p => p.classList.remove('active'));
@@ -418,7 +428,8 @@
 
         // Show/hide filter bar based on whether tab is filterable
         const bar = document.getElementById('filter-bar');
-        bar.classList.toggle('hidden', !FILTERABLE_TABS.has(key));
+        bar.classList.toggle('hidden', !FILTERABLE_TABS.has(key)
+            || document.getElementById('panel-' + key).classList.contains('dc-has-plan'));
 
         // Re-apply filter for the newly visible tab
         applyFilters();
@@ -484,9 +495,19 @@
     }
 
     // ── Fetch states ──
+    // The server sends the guest tab shell's fingerprint with every poll. If
+    // a plan was published, removed or re-bound since this page loaded, the
+    // tabs and cards here are out of date (a bound card would only be
+    // refused), so the page reloads. Preview pages have no fingerprint.
+    const TABS_SIG = "{{ tabs_sig }}";
+    function shellChanged(r) {
+        const sig = r.headers.get('X-DC-Tabs');
+        if (TABS_SIG && sig && sig !== TABS_SIG) { location.reload(); return true; }
+        return false;
+    }
     function fetchStates() {
         fetch(STATES_URL)
-            .then(r => r.json())
+            .then(r => { if (shellChanged(r)) throw new Error('reloading'); return r.json(); })
             .then(data => {
                 // Preserve optimistic state for entities mid-power-cycle
                 for (const eid of powerCyclingEntities) {
@@ -654,7 +675,8 @@
     function updateSummary() {
         document.querySelectorAll('.dc-panel').forEach(panel => {
             const badge = document.getElementById('tabcount-' + panel.id.slice(6));
-            if (!badge) return;
+            // With a plan, plan-view.js owns the Lights badge (plan lights on, every floor).
+            if (!badge || panel.classList.contains('dc-has-plan')) return;
             const n = panel.querySelectorAll('.dc-card.is-on').length;
             badge.textContent = n;
             badge.hidden = n === 0;
@@ -1072,4 +1094,8 @@
         });
     }
 </script>
-{% endblock %}
+{% if show_plan %}
+<link rel="stylesheet" href="{% static 'device_control/plan/plan-view.css' %}">
+<script src="{% static 'device_control/plan/plan-icons.js' %}"></script>
+<script src="{% static 'device_control/plan/plan-view.js' %}"></script>
+{% endif %}{% endblock %}

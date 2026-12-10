@@ -1,0 +1,3480 @@
+"""Tests for the Controls floor plan (issue #22): validator, draft and
+publish, the guest set, guest actions, floor off, the pre-plan routes,
+photos and Download/Import."""
+
+import copy
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import zipfile
+from unittest.mock import patch
+
+from django.conf import settings as django_settings
+from django.contrib.auth import get_user_model
+from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.test import TestCase, override_settings, tag
+from django.urls import reverse
+
+from . import plan_views
+from .device_config import get_all_entity_ids
+from .models import Plan, PlanCounter, PlanMedia, PlanRevision
+from .plan import archive, imaging, schema, store
+from .plan import media as plan_media
+from .plan import reach as plan_reach
+
+
+def U():
+    return str(uuid.uuid4())
+
+
+CATALOG_LIGHT = "light.master_bedroom_main_lights"
+CATALOG_SWITCH = sorted(e for e in get_all_entity_ids() if e.startswith("switch."))[0]
+
+
+class Doc:
+    """A small plan: two rooms sharing part of a wall (the long wall of A is
+    split where B's wall meets it), a window with a shade, a door, furniture
+    and a set of devices that covers every guest-set case."""
+
+    def __init__(self):
+        self.floor = U()
+        self.floor2 = U()
+        v = {k: U() for k in "abcdefg"}
+        self.v = v
+        pts = {"a": (0, 0), "b": (120, 0), "c": (120, 60), "d": (120, 120), "e": (0, 120),
+               "f": (240, 0), "g": (240, 60)}
+        self.vertices = [{"id": v[k], "floor": self.floor, "x": x, "y": y} for k, (x, y) in pts.items()]
+        e = {k: U() for k in ("ab", "bc", "cd", "de", "ea", "bf", "fg", "gc")}
+        self.e = e
+        self.edges = [{"id": e[k], "floor": self.floor, "v1": v[k[0]], "v2": v[k[1]], "kind": "wall"}
+                      for k in e]
+        self.room_a, self.room_b = U(), U()
+        self.rooms = [
+            {"id": self.room_a, "floor": self.floor, "name": "Living", "outdoor": False,
+             "loop": [{"edge": e[k], "reversed": False} for k in ("ab", "bc", "cd", "de", "ea")]},
+            {"id": self.room_b, "floor": self.floor, "name": "Office", "outdoor": False,
+             "loop": [{"edge": e["bf"], "reversed": False}, {"edge": e["fg"], "reversed": False},
+                      {"edge": e["gc"], "reversed": False}, {"edge": e["bc"], "reversed": True}]},
+        ]
+        self.dev = {k: U() for k in ("light", "hidden", "nopin", "more", "shade", "switch_hidden",
+                                     "dup", "unlinked", "other_floor", "heater")}
+        d = self.dev
+
+        def device(key, entity, kind="light", **kw):
+            base = {"id": d[key], "entity_id": entity, "label": key.title(), "icon": None,
+                    "kind": kind, "floor": self.floor, "counts_as": "inside", "in_floor_off": True,
+                    "hidden": False, "in_more_controls": False}
+            base.update(kw)
+            return base
+
+        self.devices = [
+            device("light", CATALOG_LIGHT, icon="ceiling"),
+            device("hidden", "light.hidden_lamp", hidden=True),
+            device("nopin", "light.no_pin"),
+            device("more", "light.in_more", in_more_controls=True),
+            device("shade", "cover.living_shade", kind="shade", icon="shade", in_floor_off=False),
+            device("switch_hidden", CATALOG_SWITCH, kind="switch", hidden=True),
+            device("dup", CATALOG_LIGHT),
+            device("unlinked", None),
+            device("other_floor", "light.upstairs", floor=self.floor2),
+            device("heater", "switch.patio_deck_heaters", kind="heater", in_floor_off=False),
+        ]
+        self.window = U()
+        self.openings = [
+            {"id": self.window, "edge": e["ab"], "offset": 60, "width": 36, "kind": "window",
+             "hinge": "start", "swing": "left", "opens_into": None, "device": d["shade"]},
+            {"id": U(), "edge": e["bc"], "offset": 30, "width": 32, "kind": "door",
+             "hinge": "end", "swing": "right", "opens_into": self.room_b, "device": None},
+        ]
+        self.furniture = [{"id": U(), "floor": self.floor, "kind": "sofa", "x": 10, "y": 90,
+                           "w": 84, "h": 36, "rotation": 0, "mirror": False}]
+
+        def pin(key, floor=None, x=50, y=50):
+            return {"id": U(), "device": d[key], "floor": floor or self.floor, "x": x, "y": y}
+
+        self.pins = [pin("light"), pin("hidden"), pin("shade"), pin("switch_hidden"), pin("dup", x=70),
+                     pin("unlinked"), pin("other_floor", floor=self.floor2), pin("heater")]
+
+    def build(self):
+        return copy.deepcopy({
+            "schema_version": 1,
+            "floors": [{"id": self.floor, "name": "Main floor", "order": 1, "kind": "indoor"},
+                       {"id": self.floor2, "name": "Upper floor", "order": 2, "kind": "indoor"}],
+            "vertices": self.vertices, "edges": self.edges, "rooms": self.rooms,
+            "openings": self.openings, "furniture": self.furniture, "devices": self.devices,
+            "pins": self.pins,
+        })
+
+
+def device_by(doc, did):
+    return next(d for d in doc["devices"] if d["id"] == did)
+
+
+class IconAssetTests(TestCase):
+    """One icon set: schema.ICONS, plan-icons.js, icons/glyphs.json, the
+    adapter's list and the README's keyword table all agree."""
+
+    STATIC = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan")
+
+    def _read(self, *parts):
+        with open(os.path.join(self.STATIC, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_glyphs_match(self):
+        glyphs = json.loads(self._read("icons", "glyphs.json"))
+        self.assertEqual(tuple(glyphs), schema.ICONS)
+        js = self._read("plan-icons.js")
+        m = re.search(r"var GLYPHS = (\{.*?\n\});", js, re.S)
+        self.assertEqual(json.loads(m.group(1)), glyphs)
+        self.assertNotIn("Preliminary", js)
+        sprite = self._read("icons", "bdh-glyphs.svg")
+        for name in schema.ICONS:
+            self.assertIn(f'id="bdh-glyph-{name}"', sprite)
+
+    def test_adapter_list_matches(self):
+        js = self._read("fps", "js", "bdh-adapter.js")
+        m = re.search(r"const ICON_NAMES = \[(.*?)\];", js, re.S)
+        self.assertEqual(tuple(re.findall(r"'([a-z]+)'", m.group(1))), schema.ICONS)
+
+    def test_readme_table_matches_keywords(self):
+        md = self._read("icons", "README.md")
+        table = md.split("<!-- keyword-table")[1].split("<!-- /keyword-table")[0]
+        rows = [r for r in table.splitlines() if r.startswith("| ") and not r.startswith("| Words")]
+        got = tuple((icon.strip(), tuple(w.strip() for w in words.split(",")))
+                    for words, icon in (r.strip("| ").split(" | ") for r in rows))
+        self.assertEqual(got, schema.ICON_KEYWORDS)
+
+
+class IconGuessTests(TestCase):
+    """The server's keyword table decides default icons (single source)."""
+
+    def test_table(self):
+        cases = [
+            ("Kitchen island pendants", "", "light.k", "pendant"),
+            ("Dining chandelier", "", "light.d", "chandelier"),
+            ("Hall wall lights", "", "light.h", "sconce"),
+            ("Hallway", "", "light.hw", "ceiling"),      # "wall" is a whole word only
+            ("Track", "", "light.t", "track"),
+            ("Under-cabinet", "", "light.u", "strip"),
+            ("Under cabinet lights", "", "light.u2", "strip"),
+            ("Stair steps", "", "light.s", "strip"),
+            ("Reading lamp", "", "light.l", "lamp"),
+            ("Fireplace embers", "", "light.f", "fireplace"),
+            ("Porch", "", "light.p", "flood"),
+            ("Porch fan", "", "switch.pf", "fan"),
+            ("Patio heaters", "", "switch.ph", "heater"),
+            ("Bath exhaust", "", "switch.bx", "fan"),
+            ("Great room", "", "cover.gr", "shade"),
+            ("Ceiling", "", "fan.c", "fan"),
+            ("Garage outlet", "", "switch.g", "switch"),
+            ("Main lights", "", "light.m", "ceiling"),
+            ("Lights", "exterior", "light.e", "flood"),
+            ("Lampshade", "", "light.x", "ceiling"),    # no partial words
+        ]
+        for name, area, eid, want in cases:
+            with self.subTest(name=name):
+                self.assertEqual(schema.guess_icon(name, area, eid), want)
+
+    def test_every_guess_is_a_valid_icon(self):
+        for icon, _words in schema.ICON_KEYWORDS:
+            self.assertIn(icon, schema.ICONS)
+        for eid in ("light.a", "switch.a", "cover.a", "fan.a"):
+            self.assertIn(schema.guess_icon("x", "", eid), schema.ICONS)
+
+class ValidatorTests(TestCase):
+    def setUp(self):
+        self.p = Doc()
+        self.doc = self.p.build()
+
+    def assertInvalid(self, doc, path_part, media_exists=lambda m: False):
+        with self.assertRaises(schema.PlanInvalid) as cm:
+            schema.validate(doc, media_exists)
+        paths = " ".join(p + " " + m for p, m in cm.exception.errors)
+        self.assertIn(path_part, paths)
+        return cm.exception
+
+    def test_valid_plan_with_partly_shared_wall(self):
+        self.assertIs(schema.validate(self.doc), self.doc)
+
+    def test_empty_doc_is_valid(self):
+        schema.validate(schema.empty_doc())
+
+    def test_unknown_icon_rejected(self):
+        self.doc["devices"][0]["icon"] = "disco_ball"
+        self.assertInvalid(self.doc, "$.devices[0].icon")
+
+    def test_every_icon_accepted(self):
+        for icon in schema.ICONS:
+            self.doc["devices"][0]["icon"] = icon
+            schema.validate(self.doc)
+
+    def test_unknown_field_rejected(self):
+        self.doc["devices"][0]["onclick"] = "x"
+        self.assertInvalid(self.doc, "$.devices[0].onclick")
+
+    def test_hidden_and_more_controls_rejected(self):
+        self.doc["devices"][1]["in_more_controls"] = True
+        self.assertInvalid(self.doc, "hidden and in More controls")
+
+    def test_kind_domain_map(self):
+        ok = [("light", "light.x"), ("light", "switch.x"), ("fan", "fan.x"), ("fan", "switch.x"),
+              ("heater", "switch.x"), ("switch", "switch.x"), ("shade", "cover.x")]
+        bad = [("shade", "light.x"), ("heater", "fan.x"), ("light", "cover.x"), ("switch", "light.x")]
+        for kind, eid in ok:
+            self.doc["devices"][0].update(kind=kind, entity_id=eid)
+            schema.validate(self.doc)
+        for kind, eid in bad:
+            self.doc["devices"][0].update(kind=kind, entity_id=eid)
+            self.assertInvalid(self.doc, "$.devices[0].entity_id")
+
+    def test_entity_domain_outside_the_app_rejected(self):
+        self.doc["devices"][0]["entity_id"] = "lock.front_door"
+        self.assertInvalid(self.doc, "$.devices[0].entity_id")
+
+    def test_edge_in_three_rooms_rejected(self):
+        e = self.p.e
+        third = {"id": U(), "floor": self.p.floor, "name": "Ghost", "outdoor": False,
+                 "loop": [{"edge": e["bf"], "reversed": False}, {"edge": e["fg"], "reversed": False},
+                          {"edge": e["gc"], "reversed": False}, {"edge": e["bc"], "reversed": True}]}
+        self.doc["rooms"].append(third)
+        self.assertInvalid(self.doc, "at most 2 can share a wall")
+
+    def test_open_loop_rejected(self):
+        self.doc["rooms"][0]["loop"].pop()
+        self.assertInvalid(self.doc, "$.rooms[0].loop")
+
+    def test_self_crossing_loop_rejected(self):
+        # A bow tie: a(0,0) -> b(120,0) -> e(0,120) -> d(120,120) -> a
+        v, f = self.p.v, self.p.floor
+        e1, e2, e3, e4 = U(), U(), U(), U()
+        self.doc["edges"] += [
+            {"id": e1, "floor": f, "v1": v["b"], "v2": v["e"], "kind": "wall"},
+            {"id": e2, "floor": f, "v1": v["d"], "v2": v["a"], "kind": "wall"},
+        ]
+        self.doc["rooms"].append({"id": U(), "floor": f, "name": "Bow", "outdoor": False, "loop": [
+            {"edge": self.p.e["ab"], "reversed": False}, {"edge": e1, "reversed": False},
+            {"edge": self.p.e["de"], "reversed": True}, {"edge": e2, "reversed": False}]})
+        self.assertInvalid(self.doc, "crosses itself")
+
+    def test_reference_to_other_floor_rejected(self):
+        self.doc["edges"][0]["floor"] = self.p.floor2
+        self.assertInvalid(self.doc, "is on another floor")
+
+    def test_dangling_references_rejected(self):
+        self.doc["pins"][0]["device"] = U()
+        self.assertInvalid(self.doc, "$.pins[0].device")
+        doc = self.p.build()
+        doc["openings"][0]["edge"] = U()
+        self.assertInvalid(doc, "$.openings[0].edge")
+
+    def test_window_device_must_be_shade(self):
+        self.doc["openings"][0]["device"] = self.p.dev["light"]
+        self.assertInvalid(self.doc, "only a shade")
+
+    def test_opening_must_fit_its_wall(self):
+        self.doc["openings"][0]["offset"] = 110
+        self.assertInvalid(self.doc, "doesn't fit")
+
+    def test_markup_and_urls_rejected(self):
+        for bad in ("<b>x</b>", "http://evil", "javascript:alert(1)", "a\x00b", "x" * 81, " "):
+            doc = self.p.build()
+            doc["rooms"][0]["name"] = bad if bad != " " else "<"
+            self.assertInvalid(doc, "$.rooms[0].name")
+
+    def test_bounds(self):
+        self.doc["vertices"][0]["x"] = 100_001
+        self.assertInvalid(self.doc, "$.vertices[0].x")
+        doc = self.p.build()
+        doc["vertices"][0]["x"] = True
+        self.assertInvalid(doc, "$.vertices[0].x")
+        doc = self.p.build()
+        doc["vertices"][0]["x"] = 1.5
+        self.assertInvalid(doc, "$.vertices[0].x")
+
+    def test_limits(self):
+        doc = self.p.build()
+        doc["floors"] = [{"id": U(), "name": f"F{i}", "order": i, "kind": "indoor"} for i in range(11)]
+        self.assertInvalid(doc, "at most 10 floors")
+        doc = schema.empty_doc()
+        doc["furniture"] = [{}] * (schema.MAX_ELEMENTS + 1)
+        self.assertInvalid(doc, "limit is 5000")
+        doc = schema.empty_doc()
+        doc["floors"] = [{"id": U(), "name": "x" * 80, "order": 1, "kind": "indoor"}]
+        doc["junk"] = "x" * (schema.MAX_DOC_BYTES + 1)
+        self.assertInvalid(doc, "the limit is")
+
+    def test_duplicate_ids_rejected(self):
+        self.doc["furniture"][0]["id"] = self.p.floor
+        self.assertInvalid(self.doc, "used twice")
+
+    def test_floor_kind(self):
+        self.doc["floors"][0]["kind"] = "basement"
+        self.assertInvalid(self.doc, "$.floors[0].kind")
+        doc = self.p.build()
+        doc["floors"][0]["kind"] = "outside"
+        schema.validate(doc)
+
+    def test_background_media_must_exist(self):
+        mid = U()
+        self.doc["floors"][0]["background"] = {"media_id": mid, "x": 0, "y": 0, "w": 100, "h": 100,
+                                               "rotation": 0, "opacity": 0.5, "locked": True,
+                                               "visible": True}
+        self.assertInvalid(self.doc, "not an uploaded photo")
+        schema.validate(self.doc, lambda m: m == mid)
+
+
+def admin_client(test):
+    user = get_user_model().objects.create_user("plan_admin", password="x", is_staff=True)
+    test.client.force_login(user)
+    return user
+
+
+class PlanTestBase(TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        o = override_settings(DATA_DIR=self.tmp)
+        o.enable()
+        self.addCleanup(o.disable)
+        self.p = Doc()
+        self.doc = self.p.build()
+
+    def publish_doc(self, doc=None, user=None):
+        d = store.ensure_draft(user)
+        d = store.save_draft(doc or self.doc, d.revision, user)
+        return store.publish(d.revision, user)
+
+    def post(self, name, body, **kw):
+        return self.client.post(reverse(name), json.dumps(body), content_type="application/json", **kw)
+
+
+class AdminOnlyTests(PlanTestBase):
+    ADMIN_GETS = ["device_control_plan_settings", "device_control_plan_editor",
+                  "device_control_plan_status", "device_control_plan_draft",
+                  "device_control_plan_publish_check", "device_control_plan_export",
+                  "device_control_plan_entities"]
+    ADMIN_POSTS = ["device_control_plan_publish", "device_control_plan_restore",
+                   "device_control_plan_discard", "device_control_plan_remove",
+                   "device_control_plan_media_upload", "device_control_plan_import"]
+
+    def test_every_editor_route_refuses_guests_and_non_staff(self):
+        for login in (False, True):
+            if login:
+                user = get_user_model().objects.create_user("guest", password="x")
+                self.client.force_login(user)
+            for name in self.ADMIN_GETS:
+                self.assertEqual(self.client.get(reverse(name)).status_code, 403, name)
+            for name in self.ADMIN_POSTS:
+                self.assertEqual(self.post(name, {}).status_code, 403, name)
+            r = self.client.put(reverse("device_control_plan_draft"), "{}", content_type="application/json")
+            self.assertEqual(r.status_code, 403)
+            r = self.client.get(reverse("device_control_plan_media", args=[U()]))
+            self.assertEqual(r.status_code, 403)
+        self.assertFalse(Plan.objects.filter(state=Plan.PUBLISHED).exists())
+
+    def test_preview_is_admin_only(self):
+        r = self.client.get(reverse("device_control_plan") + "?preview=1")
+        self.assertEqual(r.status_code, 403)
+        admin_client(self)
+        r = self.client.get(reverse("device_control_plan") + "?preview=1")
+        self.assertEqual(r.status_code, 200)
+
+    def test_settings_page_renders_for_admin(self):
+        admin_client(self)
+        r = self.client.get(reverse("device_control_plan_settings"))
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "Open editor")
+        self.assertContains(r, "Edit on a computer or tablet")
+        self.assertContains(r, 'id="fp-discard"')
+        self.assertContains(r, "Remove floor plan")
+
+    def test_settings_status_summary(self):
+        """The card says when it was published, by whom and what (the v3
+        card), and when the draft was saved."""
+        doc = copy.deepcopy(self.doc)
+        d = store.ensure_draft()
+        d = store.save_draft(doc, d.revision)
+        store.publish(d.revision)
+        s = store.status()
+        self.assertTrue(s["published"])
+        self.assertEqual(s["published_summary"], store.floors_summary(doc))
+        self.assertTrue(s["draft_saved_at"])
+        self.assertEqual(store.floors_summary({"floors": [{"kind": "indoor"}]}), "1 floor")
+        self.assertEqual(store.floors_summary({"floors": [{"kind": "indoor"}, {"kind": "indoor"}, {"kind": "outside"}]}),
+                         "2 floors and Outside")
+
+    def test_settings_page_is_registered(self):
+        from .plugin import spec
+        self.assertEqual([p.url_name for p in spec.settings_pages], ["device_control_plan_settings"])
+        self.assertIn("ha.read:fan.*", spec.permissions)
+        # Not grantable as a scoped call until the SDK's table has fan services.
+        from bdh_sdk.ha_scope import SERVICES
+        for svc in ("turn_on", "turn_off"):
+            self.assertEqual(f"ha.call:fan.{svc}" in spec.permissions, ("fan", svc) in SERVICES)
+
+
+class EntityListTests(PlanTestBase):
+    """The editor's entity list includes every entity the draft links, so a
+    switch-bound device isn't drawn as missing just because switches are
+    only listed when searched for."""
+
+    STATES = [
+        {"entity_id": "light.kitchen", "state": "on", "attributes": {"friendly_name": "Kitchen"}},
+        {"entity_id": CATALOG_SWITCH, "state": "off", "attributes": {"friendly_name": "Fan switch"}},
+        {"entity_id": "switch.unrelated", "state": "off", "attributes": {"friendly_name": "Pump"}},
+    ]
+
+    def test_bound_switch_listed_unsearched(self):
+        admin_client(self)
+        d = store.ensure_draft()
+        store.save_draft(self.doc, d.revision)
+        with patch("device_control.plan_views.get_all_states", return_value=self.STATES):
+            rows = self.client.get(reverse("device_control_plan_entities")).json()["entities"]
+        ids = {r["entity_id"]: r for r in rows}
+        self.assertIn(CATALOG_SWITCH, ids)
+        self.assertTrue(ids[CATALOG_SWITCH]["bound"])
+        self.assertNotIn("switch.unrelated", ids)
+        self.assertIn("light.kitchen", ids)
+        with patch("device_control.plan_views.get_all_states", return_value=self.STATES):
+            rows = self.client.get(reverse("device_control_plan_entities") + "?q=pump").json()["entities"]
+        self.assertEqual([r["entity_id"] for r in rows], ["switch.unrelated"])
+
+    def test_bound_entity_survives_the_list_cap(self):
+        """A home with more lights than the cap: the linked switch sorts
+        after them all, and must still be listed (or the editor calls it
+        missing in Home Assistant)."""
+        admin_client(self)
+        d = store.ensure_draft()
+        store.save_draft(self.doc, d.revision)
+        many = [{"entity_id": f"light.l{i:04d}", "state": "off", "attributes": {"friendly_name": f"L{i:04d}"}}
+                for i in range(plan_views.ENTITY_LIST_CAP + 20)]
+        with patch("device_control.plan_views.get_all_states", return_value=many + self.STATES):
+            rows = self.client.get(reverse("device_control_plan_entities")).json()["entities"]
+        ids = {r["entity_id"] for r in rows}
+        self.assertIn(CATALOG_SWITCH, ids)
+        self.assertEqual(len(ids - {CATALOG_SWITCH}), plan_views.ENTITY_LIST_CAP)
+
+
+class DraftPublishTests(PlanTestBase):
+    def setUp(self):
+        super().setUp()
+        self.user = admin_client(self)
+
+    def get_draft(self):
+        return self.client.get(reverse("device_control_plan_draft")).json()
+
+    def put(self, doc, base):
+        return self.client.put(reverse("device_control_plan_draft"),
+                               json.dumps({"doc": doc, "base_revision": base}),
+                               content_type="application/json")
+
+    def test_save_reload(self):
+        d = self.get_draft()
+        r = self.put(self.doc, d["revision"])
+        self.assertEqual(r.status_code, 200)
+        again = self.get_draft()
+        self.assertEqual(again["doc"], self.doc)
+        self.assertEqual(again["revision"], r.json()["revision"])
+
+    def test_editor_produced_doc_saves_and_publishes(self):
+        """A plan written by the editor's adapter (captured from the gate run:
+        rooms drawn as rects and a polygon, a shared wall, a door, a window
+        with a bound shade, furniture and pinned lights) passes the validator
+        and survives save, reload and publish unchanged."""
+        path = os.path.join(os.path.dirname(__file__), "testdata", "adapter_doc.json")
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        schema.validate(copy.deepcopy(doc))
+        d = self.get_draft()
+        r = self.put(doc, d["revision"])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.get_draft()["doc"], doc)
+        p = self.post("device_control_plan_publish", {"draft_revision": r.json()["revision"]})
+        self.assertEqual(p.status_code, 200, p.content)
+    def test_stale_save_is_409_and_changes_nothing(self):
+        d = self.get_draft()
+        first = self.put(self.doc, d["revision"]).json()["revision"]
+        other = self.p.build()
+        other["rooms"][0]["name"] = "Changed elsewhere"
+        r = self.put(other, d["revision"])
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("changed in another window", r.json()["error"])
+        self.assertEqual(r.json()["current_revision"], first)
+        self.assertEqual(self.get_draft()["doc"]["rooms"][0]["name"], "Living")
+
+    def test_invalid_save_is_400_with_paths_and_changes_nothing(self):
+        d = self.get_draft()
+        self.put(self.doc, d["revision"])
+        before = self.get_draft()
+        bad = self.p.build()
+        bad["devices"][0]["icon"] = "nope"
+        r = self.put(bad, before["revision"])
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("$.devices[0].icon", [e["path"] for e in r.json()["errors"]])
+        self.assertEqual(self.get_draft(), before)
+
+    def test_publish_and_stale_publish(self):
+        d = self.get_draft()
+        rev = self.put(self.doc, d["revision"]).json()["revision"]
+        r = self.post("device_control_plan_publish", {"draft_revision": rev - 1})
+        self.assertEqual(r.status_code, 409)
+        self.assertFalse(Plan.objects.filter(state=Plan.PUBLISHED).exists())
+        r = self.post("device_control_plan_publish", {"draft_revision": rev})
+        self.assertEqual(r.status_code, 200)
+        pub = store.published()
+        self.assertEqual(pub.doc, self.doc)
+        self.assertGreater(pub.revision, rev)
+        self.assertEqual(PlanRevision.objects.count(), 1)
+        self.assertEqual(pub.updated_by, "plan_admin")
+
+    def test_keeps_last_20_revisions(self):
+        for i in range(23):
+            doc = self.p.build()
+            doc["rooms"][0]["name"] = f"Living {i}"
+            self.publish_doc(doc, self.user)
+        self.assertEqual(PlanRevision.objects.count(), 20)
+        names = [r.doc["rooms"][0]["name"] for r in PlanRevision.objects.order_by("revision")]
+        self.assertEqual(names[0], "Living 3")
+        self.assertEqual(names[-1], "Living 22")
+
+    def test_restore_loads_into_draft_without_publishing(self):
+        self.publish_doc()
+        old_rev = PlanRevision.objects.get().revision
+        doc2 = self.p.build()
+        doc2["rooms"][0]["name"] = "Second"
+        pub2 = self.publish_doc(doc2)
+        d = store.draft()
+        r = self.post("device_control_plan_restore", {"revision": old_rev, "base_revision": d.revision})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(store.draft().doc["rooms"][0]["name"], "Living")
+        self.assertEqual(store.published().doc["rooms"][0]["name"], "Second")
+        self.assertEqual(store.published().revision, pub2.revision)
+        self.assertTrue(store.status()["unpublished_changes"])
+        # And a stale restore is refused.
+        r = self.post("device_control_plan_restore", {"revision": old_rev, "base_revision": d.revision})
+        self.assertEqual(r.status_code, 409)
+
+    def test_discard_resets_draft_to_published(self):
+        self.publish_doc()
+        doc2 = self.p.build()
+        doc2["rooms"][0]["name"] = "Unpublished"
+        d = store.save_draft(doc2, store.draft().revision)
+        r = self.post("device_control_plan_discard", {"base_revision": d.revision})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(store.draft().doc, store.published().doc)
+        self.assertFalse(store.status()["unpublished_changes"])
+
+    def test_revision_counter_only_goes_up(self):
+        seen = []
+        seen.append(store.ensure_draft().revision)
+        pub = self.publish_doc()
+        seen.append(pub.revision)
+        store.remove()
+        counter_after_remove = PlanCounter.objects.get().value
+        self.assertGreater(counter_after_remove, pub.revision)
+        pub2 = store.publish(store.draft().revision)
+        seen.append(pub2.revision)
+        self.assertEqual(seen, sorted(set(seen)))
+        self.assertGreater(pub2.revision, counter_after_remove)
+
+
+class GuestSetTests(PlanTestBase):
+    def test_guest_set(self):
+        g = store.guest_devices(self.doc)
+        d = self.p.dev
+        self.assertEqual(set(g), {d["light"], d["more"], d["shade"], d["dup"], d["other_floor"],
+                                  d["heater"]})
+
+    def test_floor_off_targets_filtered_then_deduplicated(self):
+        targets = store.floor_off_targets(self.doc, self.p.floor)
+        # light and dup share an entity: once. nopin (no pin, not in More
+        # controls, floor off on) is not targeted; hidden isn't either; the
+        # More-controls light is; the upstairs light is on another floor.
+        self.assertEqual(targets, [CATALOG_LIGHT, "light.in_more"])
+
+    def test_a_pin_on_a_floor_that_is_not_in_the_plan_does_not_count(self):
+        doc = self.p.build()
+        self.assertIn(self.p.dev["other_floor"], store.guest_devices(doc))
+        doc["floors"] = doc["floors"][:1]
+        self.assertNotIn(self.p.dev["other_floor"], store.guest_devices(doc))
+
+    def test_a_shade_on_its_window_is_placed_without_a_pin(self):
+        doc = self.p.build()
+        shade = self.p.dev["shade"]
+        doc["pins"] = [p for p in doc["pins"] if p["device"] != shade]
+        self.assertIn(shade, store.guest_devices(doc))
+        self.assertNotIn(shade, [x["device_id"] for x in
+                                 store.publish_check(doc, None, [])["not_placed"]])
+        for o in doc["openings"]:
+            o["device"] = None
+        self.assertNotIn(shade, store.guest_devices(doc))
+
+    def test_publish_check_rows(self):
+        check = store.publish_check(self.doc, None, [], live_entity_ids={CATALOG_LIGHT})
+        self.assertEqual([x["device_id"] for x in check["not_linked"]], [self.p.dev["unlinked"]])
+        self.assertEqual([x["device_id"] for x in check["not_placed"]], [self.p.dev["nopin"]])
+        self.assertIn("light.in_more", [x["entity_id"] for x in check["broken_links"]])
+
+
+def card(eid, name, room=None):
+    c = {"entity_id": eid, "name": name}
+    if room:
+        c["room"] = room
+    return c
+
+
+# A Controls catalog in the shape of device_config.TABS, small enough to
+# reason about: the plan's fixture binds CATALOG_LIGHT, cover.living_shade,
+# CATALOG_SWITCH (hidden) and the deck heater switch.
+REACH_TABS = [
+    {"key": "scenes", "label": "Scenes", "devices": {}},
+    {"key": "lights", "label": "Lights", "devices": {
+        "Bedroom": [card(CATALOG_LIGHT, "Main Lights")],
+        "Kitchen": [card("light.kitchen", "Kitchen pendants")]}},
+    {"key": "shades", "label": "Shades", "devices": {
+        "Living": [card("cover.living_shade", "Shade"), card("cover.office_shade", "Office shade")]}},
+    {"key": "deck", "label": "Deck", "devices": {
+        "Deck": [card("switch.patio_deck_heaters", "Heaters")]}},
+    {"key": "tvs", "label": "TVs", "devices": {
+        "Living": [card(CATALOG_SWITCH, "TV socket", room="Living")],
+        "Office": [card("switch.office_tv", "TV", room="Office")]}},
+]
+
+
+class ReachTests(PlanTestBase):
+    """One rule decides what guests reach, before and after a publish: the
+    plan's guest set plus the catalog cards it leaves visible, every kind
+    (reviewer finding 2), and the same rule decides which cards the page
+    shows (finding 3)."""
+
+    def lost(self, current, draft, tabs=REACH_TABS):
+        return [x["entity_id"] for x in store.publish_check(draft, current, tabs)["losing_access"]]
+
+    def test_first_publish_loses_the_old_lights_tab_but_not_other_tabs(self):
+        """With a plan the Lights tab is the plan, so an unbound catalog
+        light is lost. The unbound shade and TV keep their tabs; the bound
+        hidden TV switch is lost."""
+        self.assertEqual(self.lost(None, self.doc), ["light.kitchen", CATALOG_SWITCH])
+
+    def test_an_unbound_shade_is_not_lost(self):
+        """A shade the draft stops binding goes back to its Shades card."""
+        draft = self.p.build()
+        draft["devices"] = [d for d in draft["devices"] if d["id"] != self.p.dev["shade"]]
+        draft["pins"] = [p for p in draft["pins"] if p["device"] != self.p.dev["shade"]]
+        for o in draft["openings"]:
+            o["device"] = None
+        self.assertEqual(self.lost(self.doc, draft), [])
+        self.assertIn("cover.living_shade", plan_reach.reachable(REACH_TABS, draft))
+
+    def test_an_unpinned_bound_shade_is_lost(self):
+        draft = self.p.build()
+        draft["pins"] = [p for p in draft["pins"] if p["device"] != self.p.dev["shade"]]
+        for o in draft["openings"]:
+            o["device"] = None
+        self.assertEqual(self.lost(self.doc, draft), ["cover.living_shade"])
+
+    def test_a_hidden_deck_heater_is_lost(self):
+        """The heater's Deck card went when the plan bound it; hiding it now
+        leaves guests no way to reach it."""
+        draft = self.p.build()
+        device_by(draft, self.p.dev["heater"])["hidden"] = True
+        self.assertEqual(self.lost(self.doc, draft), ["switch.patio_deck_heaters"])
+        self.assertNotIn("deck", [t["key"] for t in plan_reach.tabs_for(REACH_TABS, draft)])
+
+    def test_a_bound_tv_switch_leaves_the_tvs_tab_and_is_lost_if_hidden(self):
+        draft = self.p.build()
+        tv = device_by(draft, self.p.dev["light"])
+        tv["entity_id"], tv["kind"] = "switch.office_tv", "switch"
+        keys = [t["key"] for t in plan_reach.tabs_for(REACH_TABS, draft)]
+        # Both TV cards are now bound (the other one is the hidden switch),
+        # so the TVs tab goes.
+        self.assertNotIn("tvs", keys)
+        self.assertIn("switch.office_tv", plan_reach.reachable(REACH_TABS, draft))
+        self.assertEqual(self.lost(self.doc, draft), [])  # still reachable: its pin
+        tv["hidden"] = True
+        self.assertIn("switch.office_tv", self.lost(self.doc, draft))
+
+    def test_unbound_cards_stay_and_an_empty_tab_disappears(self):
+        keys = {t["key"]: t for t in plan_reach.tabs_for(REACH_TABS, self.doc)}
+        self.assertEqual(list(keys), ["scenes", "lights", "shades", "tvs"])  # deck: all bound
+        self.assertEqual([d["entity_id"] for ds in keys["shades"]["devices"].values() for d in ds],
+                         ["cover.office_shade"])
+        self.assertEqual([d["entity_id"] for ds in keys["tvs"]["devices"].values() for d in ds],
+                         ["switch.office_tv"])
+        self.assertEqual(plan_reach.tabs_for(REACH_TABS, None), REACH_TABS)
+
+    def test_every_kind_counts(self):
+        """Fans, heaters and switches in the guest set are reachable, not
+        only lights and shades."""
+        r = plan_reach.reachable(REACH_TABS, self.doc)
+        self.assertIn("switch.patio_deck_heaters", r)
+        self.assertIn("cover.living_shade", r)
+        self.assertIn("light.in_more", r)
+        self.assertNotIn(CATALOG_SWITCH, r)  # bound and hidden
+
+    def test_the_real_catalog_has_no_bound_card_left(self):
+        """Every visible card in the shipped catalog is one the old routes
+        will serve: none is bound by the plan."""
+        from .device_config import TABS
+        bound = store.bound_entities(self.doc)
+        for t in plan_reach.tabs_for(TABS, self.doc):
+            if t["key"] == plan_reach.PLAN_TAB:
+                continue
+            for ds in t["devices"].values():
+                for d in ds:
+                    self.assertNotIn(d["entity_id"], bound, t["key"])
+
+    def test_signature_changes_with_ownership(self):
+        sig = lambda doc: plan_reach.tabs_signature(REACH_TABS, doc)  # noqa: E731
+        none, plan = sig(None), sig(self.doc)
+        self.assertNotEqual(none, plan)
+        draft = self.p.build()
+        device_by(draft, self.p.dev["light"])["entity_id"] = "switch.office_tv"
+        self.assertNotEqual(sig(draft), plan)
+        self.assertEqual(sig(self.p.build()), plan)  # deterministic
+
+
+class PublishCheckApiTests(PlanTestBase):
+    """Each row of the Publish window comes from data that triggers it: OK
+    (nothing listed), missing (Fix), guests will lose (Review) and not
+    linked (information); HA down lists no false 'missing' rows."""
+
+    LIVE = (CATALOG_LIGHT, "light.hidden_lamp", "light.no_pin", "light.in_more", "cover.living_shade",
+            CATALOG_SWITCH, "light.upstairs", "switch.patio_deck_heaters")
+
+    def setUp(self):
+        super().setUp()
+        admin_client(self)
+        self.publish_doc()
+
+    def check(self, draft, live=LIVE, down=False):
+        d = store.save_draft(draft, store.ensure_draft().revision)
+        ha = FakeHA({e: on() for e in live}, down=down)
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha):
+            r = self.client.get(reverse("device_control_plan_publish_check"), {"revision": d.revision})
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def clean(self):
+        doc = self.p.build()
+        drop = {self.p.dev["unlinked"], self.p.dev["nopin"]}
+        doc["devices"] = [d for d in doc["devices"] if d["id"] not in drop]
+        doc["pins"] = [p for p in doc["pins"] if p["device"] not in drop]
+        return doc
+
+    def test_ok(self):
+        c = self.check(self.clean())
+        self.assertTrue(c["ha_ok"])
+        for row in ("broken_links", "not_linked", "not_placed", "losing_access"):
+            self.assertEqual(c[row], [], row)
+
+    def test_missing(self):
+        c = self.check(self.clean(), live=[e for e in self.LIVE if e != "light.in_more"])
+        self.assertEqual([x["entity_id"] for x in c["broken_links"]], ["light.in_more"])
+        self.assertEqual(c["losing_access"], [])
+
+    def test_guests_will_lose(self):
+        doc = self.clean()
+        device_by(doc, self.p.dev["more"])["in_more_controls"] = False
+        device_by(doc, self.p.dev["more"])["hidden"] = True
+        c = self.check(doc)
+        self.assertEqual([x["entity_id"] for x in c["losing_access"]], ["light.in_more"])
+
+    def test_not_linked(self):
+        c = self.check(self.p.build())
+        self.assertEqual([x["device_id"] for x in c["not_linked"]], [self.p.dev["unlinked"]])
+        self.assertEqual([x["device_id"] for x in c["not_placed"]], [self.p.dev["nopin"]])
+
+    def test_ha_down_is_not_missing(self):
+        c = self.check(self.clean(), down=True)
+        self.assertFalse(c["ha_ok"])
+        self.assertEqual(c["broken_links"], [])
+
+    def test_two_windows_publish_only_what_was_reviewed(self):
+        """Window A saved revision N; window B then saved N+1. A's check for
+        N is refused (409, with the newer revision), and A's Publish for N
+        is refused, so the draft A never reviewed isn't published (reviewer
+        finding 1)."""
+        url = reverse("device_control_plan_publish_check")
+        a = store.save_draft(self.clean(), store.ensure_draft().revision)
+        other = self.clean()
+        device_by(other, self.p.dev["light"])["label"] = "Renamed in window B"
+        b = store.save_draft(other, a.revision)
+        with patch("device_control.plan_views.get_entity_states", side_effect=FakeHA()):
+            r = self.client.get(url, {"revision": a.revision})
+            self.assertEqual(r.status_code, 409, r.content)
+            self.assertEqual(r.json()["current_revision"], b.revision)
+            self.assertEqual(self.client.get(url).status_code, 400)
+            self.assertEqual(self.client.get(url, {"revision": "x"}).status_code, 400)
+            before = store.published().revision
+            r = self.post("device_control_plan_publish", {"draft_revision": a.revision})
+            self.assertEqual(r.status_code, 409, r.content)
+            self.assertEqual(store.published().revision, before)
+            # B, which reviewed N+1, can.
+            self.assertEqual(self.client.get(url, {"revision": b.revision}).status_code, 200)
+            r = self.post("device_control_plan_publish", {"draft_revision": b.revision})
+            self.assertEqual(r.status_code, 200, r.content)
+
+    def test_editor_publishes_the_revision_it_checked(self):
+        """The editor asks the check for its own saved revision and sends
+        that same revision to Publish, never the one the check returns."""
+        js = open(os.path.join(os.path.dirname(__file__), "static", "device_control", "plan",
+                               "fps", "js", "bdh-editor.js"), encoding="utf-8").read()
+        body = js[js.index("async function publish("):]
+        body = body[:body.index("\n  async function ", 10) if "\n  async function " in body[10:] else len(body)]
+        body = body[:body.index("\n  function ", 10)] if "\n  function " in body[10:] else body
+        self.assertIn("const reviewed = API.state.revision", body)
+        self.assertIn("'?revision=' + encodeURIComponent(reviewed)", body)
+        self.assertIn("draft_revision: reviewed", body)
+        self.assertNotIn("draft_revision: c.", body)
+
+
+class FakeHA:
+    """A stand-in for the SDK's ``get_entity_states`` that behaves like the
+    hub broker: it answers only for the ids asked, refuses a whole call
+    when any id in it is in a denied domain, and returns {} when HA is down."""
+
+    def __init__(self, states=None, denied=(), down=False):
+        self.states = dict(states or {})
+        self.denied = set(denied)
+        self.down = down
+        self.calls = []
+
+    def __call__(self, ids, *a, **kw):
+        ids = list(ids)
+        self.calls.append(ids)
+        if any(schema.entity_domain(e) in self.denied for e in ids):
+            from .plan_views import PermissionDenied
+            raise PermissionDenied("ha.read not granted")
+        if self.down:
+            return {}
+        return {e: self.states[e] for e in ids if e in self.states}
+
+
+def on(**attrs):
+    return {"state": "on", "attributes": attrs}
+
+
+DIMMABLE = {"supported_color_modes": ["brightness"]}
+
+
+class GuestApiTests(PlanTestBase):
+    def setUp(self):
+        super().setUp()
+        self.pub = self.publish_doc()
+        self.ha = FakeHA({
+            CATALOG_LIGHT: on(**DIMMABLE, brightness=128),
+            "light.in_more": on(),
+            "light.upstairs": on(),
+            "cover.living_shade": {"state": "open", "attributes": {"supported_features": 15}},
+            "switch.patio_deck_heaters": {"state": "off", "attributes": {}},
+        })
+        p = patch("device_control.plan_views.get_entity_states", side_effect=self.ha)
+        p.start()
+        self.addCleanup(p.stop)
+        c = patch("device_control.plan_views.call_service", return_value=(True, None))
+        self.call = c.start()
+        self.addCleanup(c.stop)
+
+    def act(self, key, action="on", value=None, revision=None, **extra):
+        body = {"device_id": self.p.dev[key] if key in self.p.dev else key,
+                "plan_revision": self.pub.revision if revision is None else revision,
+                "action": action, **extra}
+        if value is not None:
+            body["value"] = value
+        return self.post("device_control_plan_action", body)
+
+    def floor_off(self, floor=None, revision=None, **extra):
+        return self.post("device_control_plan_floor_off", {
+            "floor_id": floor or self.p.floor,
+            "plan_revision": self.pub.revision if revision is None else revision, **extra})
+
+    def called(self):
+        return [c.args[2] for c in self.call.call_args_list]
+
+    def test_guest_plan_hides_entities_photos_and_non_guest_devices(self):
+        r = self.client.get(reverse("device_control_plan")).json()
+        self.assertTrue(r["published"])
+        self.assertEqual(r["revision"], self.pub.revision)
+        text = json.dumps(r)
+        self.assertNotIn("entity_id", text)
+        self.assertNotIn(CATALOG_LIGHT, text)
+        self.assertNotIn("background", text)
+        ids = {d["id"] for d in r["devices"]}
+        for gone in ("hidden", "nopin", "switch_hidden", "unlinked"):
+            self.assertNotIn(self.p.dev[gone], ids)
+            self.assertNotIn(self.p.dev[gone], {p["device"] for p in r["pins"]})
+
+    def test_no_plan(self):
+        store.remove()
+        self.assertEqual(self.client.get(reverse("device_control_plan")).json(), {"published": False})
+
+    def test_action_by_device_id(self):
+        r = self.act("light", "off")
+        self.assertEqual(r.status_code, 200)
+        self.call.assert_called_once()
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_off", CATALOG_LIGHT))
+
+    def test_brightness_and_position(self):
+        r = self.act("light", "on", 40)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.call.call_args.kwargs["extra_data"], {"brightness_pct": 40})
+        r = self.act("shade", "set_position", 30)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.call.call_args.args[:2], ("cover", "set_cover_position"))
+        self.assertEqual(self.call.call_args.kwargs["extra_data"], {"position": 30})
+
+    def test_capabilities_enforced(self):
+        self.ha.states[CATALOG_LIGHT] = on(supported_color_modes=["onoff"])
+        self.assertEqual(self.act("light", "on", 40).status_code, 400)
+        self.assertEqual(self.act("light", "on", 140).status_code, 400)
+        self.assertEqual(self.act("shade", "on").status_code, 400)
+        self.assertEqual(self.act("heater", "on", 50).status_code, 400)
+        self.assertEqual(self.act("light", "open").status_code, 400)
+        self.call.assert_not_called()
+
+    def test_dim_and_position_need_capability_data(self):
+        """No capability attributes read: dim and position are refused, not
+        sent blind. Plain on/off still works."""
+        self.ha.states[CATALOG_LIGHT] = on()
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {}}
+        self.assertEqual(self.act("light", "on", 40).status_code, 400)
+        self.assertEqual(self.act("shade", "set_position", 30).status_code, 400)
+        self.call.assert_not_called()
+        self.assertEqual(self.act("light", "on").status_code, 200)
+        self.assertEqual(self.act("shade", "open").status_code, 200)
+
+    def test_missing_unavailable_denied_and_unreachable_targets_send_nothing(self):
+        scenarios = [
+            ("missing", 409, lambda ha: ha.states.pop(CATALOG_LIGHT)),
+            ("unavailable", 409, lambda ha: ha.states.__setitem__(
+                CATALOG_LIGHT, {"state": "unavailable", "attributes": {}})),
+            ("unavailable", 409, lambda ha: ha.states.__setitem__(
+                CATALOG_LIGHT, {"state": "unknown", "attributes": {}})),
+            ("denied", 403, lambda ha: ha.denied.add("light")),
+            ("unreachable", 502, lambda ha: setattr(ha, "down", True)),
+        ]
+        for reason, status, setup in scenarios:
+            with self.subTest(reason=reason):
+                self.ha.states[CATALOG_LIGHT] = on(**DIMMABLE)
+                self.ha.denied.clear()
+                self.ha.down = False
+                setup(self.ha)
+                self.call.reset_mock()
+                r = self.act("light", "off")
+                self.assertEqual(r.status_code, status, r.content)
+                self.assertEqual(r.json()["reason"], reason)
+                self.call.assert_not_called()
+
+    def test_ha_errors_while_reading_are_unreachable(self):
+        from .ha_client import HAError
+        with patch("device_control.plan_views.get_entity_states", side_effect=HAError("timeout")):
+            r = self.act("light", "off")
+            self.assertEqual(r.status_code, 502)
+            self.assertEqual(r.json()["reason"], "unreachable")
+            s = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+            self.assertEqual(s.status_code, 502)
+        self.call.assert_not_called()
+
+    def test_non_guest_devices_refused(self):
+        for key in ("hidden", "nopin", "switch_hidden", "unlinked"):
+            self.assertEqual(self.act(key).status_code, 403, key)
+        self.assertEqual(self.act(U()).status_code, 403)
+        self.call.assert_not_called()
+
+    def test_draft_only_device_refused(self):
+        doc = self.p.build()
+        new = U()
+        doc["devices"].append({**device_by(doc, self.p.dev["light"]), "id": new,
+                               "entity_id": "light.draft_only"})
+        doc["pins"].append({"id": U(), "device": new, "floor": self.p.floor, "x": 1, "y": 1})
+        store.save_draft(doc, store.draft().revision)
+        self.ha.states["light.draft_only"] = on()
+        self.assertEqual(self.act(new).status_code, 403)
+        self.call.assert_not_called()
+
+    def test_guest_cannot_use_the_draft(self):
+        """``preview`` is the admin's draft: a guest asking for it gets 403
+        on every guest route and nothing is sent, even for a device that's
+        only in the draft."""
+        doc = self.p.build()
+        new = U()
+        doc["devices"].append({**device_by(doc, self.p.dev["light"]), "id": new,
+                               "entity_id": "light.draft_only"})
+        doc["pins"].append({"id": U(), "device": new, "floor": self.p.floor, "x": 1, "y": 1})
+        d = store.save_draft(doc, store.draft().revision)
+        self.ha.states["light.draft_only"] = on()
+        for login in (False, True):
+            if login:
+                self.client.force_login(get_user_model().objects.create_user("guest", password="x"))
+            self.assertEqual(self.act(new, revision=d.revision, preview=True).status_code, 403)
+            self.assertEqual(self.floor_off(revision=d.revision, preview=True).status_code, 403)
+            self.assertEqual(self.client.get(reverse("device_control_plan") + "?preview=1").status_code, 403)
+            r = self.client.get(reverse("device_control_plan_states") + f"?revision={d.revision}&preview=1")
+            self.assertEqual(r.status_code, 403)
+        self.call.assert_not_called()
+        # The admin can.
+        admin_client(self)
+        self.assertEqual(self.client.get(reverse("device_control_plan") + "?preview=1").status_code, 200)
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={d.revision}&preview=1")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["states"][new]["state"], "on")
+        self.assertEqual(self.act(new, revision=d.revision, preview=True).status_code, 200)
+        self.assertEqual(self.called(), ["light.draft_only"])
+
+    def test_stale_revision_is_409(self):
+        r = self.act("light", revision=self.pub.revision - 1)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"], "Plan updated, try again")
+        self.call.assert_not_called()
+
+    def test_remove_and_republish_rejects_old_revision(self):
+        old = self.pub.revision
+        store.remove()
+        self.assertEqual(self.act("light", revision=old).status_code, 409)
+        store.publish(store.draft().revision)
+        self.assertEqual(self.act("light", revision=old).status_code, 409)
+        self.call.assert_not_called()
+
+    @patch("device_control.plan_views.appliances.cancel_off")
+    def test_heater_clears_auto_off_like_today(self, cancel):
+        r = self.act("heater", "off")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_off", "switch.patio_deck_heaters"))
+        cancel.assert_called_once_with("switch.patio_deck_heaters")
+
+    def test_states(self):
+        self.ha.states["cover.living_shade"] = {"state": "unavailable", "attributes": {}}
+        del self.ha.states["light.in_more"]
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        s = r.json()["states"]
+        self.assertEqual(s[self.p.dev["light"]], {"state": "on", "dimmable": True, "brightness": 50})
+        self.assertEqual(s[self.p.dev["shade"]]["state"], "unavailable")
+        self.assertEqual(s[self.p.dev["more"]], {"state": "missing"})
+        self.assertNotIn(self.p.dev["hidden"], s)
+        r = self.client.get(reverse("device_control_plan_states") + "?revision=1")
+        self.assertEqual(r.status_code, 409)
+
+    def test_one_denied_domain_does_not_fail_the_rest(self):
+        """The broker refuses a whole read if any id isn't granted. Reading
+        per domain means a declined cover read marks only the shade."""
+        self.ha.denied.add("cover")
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        self.assertEqual(r.status_code, 200)
+        s = r.json()["states"]
+        self.assertEqual(s[self.p.dev["shade"]], {"state": "needs_permission"})
+        self.assertEqual(s[self.p.dev["light"]]["state"], "on")
+        self.assertEqual(s[self.p.dev["heater"]]["state"], "off")
+        # No read call mixed domains.
+        for ids in self.ha.calls:
+            self.assertEqual(len({schema.entity_domain(e) for e in ids}), 1, ids)
+
+    def test_ha_down_is_offline_not_missing(self):
+        self.ha.down = True
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        self.assertEqual(r.status_code, 502)
+        self.assertFalse(r.json()["ha_ok"])
+
+    def fan_plan(self):
+        """The published plan plus a native fan.* fan and a switch.* fan."""
+        doc = self.p.build()
+        self.native_fan, self.switch_fan = U(), U()
+        for did, eid in ((self.native_fan, "fan.bath_ceiling"), (self.switch_fan, "switch.bath_exhaust")):
+            doc["devices"].append({"id": did, "entity_id": eid, "label": eid, "icon": "fan", "kind": "fan",
+                                   "floor": self.p.floor, "counts_as": "inside", "in_floor_off": False,
+                                   "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": did, "floor": self.p.floor, "x": 90, "y": 90})
+        self.pub = self.publish_doc(doc)
+        self.ha.states["fan.bath_ceiling"] = on()
+        self.ha.states["switch.bath_exhaust"] = {"state": "off", "attributes": {}}
+
+    def test_native_fan_needs_permission_switch_fan_works(self):
+        """The SDK's scoped service table has no fan.* services yet: native
+        fans show "needs permission" and nothing is sent; switch.* fans
+        (both Sun Peaks exhaust fans) work now."""
+        from bdh_sdk.ha_scope import SERVICES
+        if ("fan", "turn_on") in SERVICES:
+            self.skipTest("The SDK grants fan.* now; this test should be updated")
+        self.fan_plan()
+        s = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}").json()["states"]
+        self.assertEqual(s[self.native_fan], {"state": "needs_permission"})
+        self.assertEqual(s[self.switch_fan], {"state": "off"})
+        r = self.act(self.native_fan, "on")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["reason"], "unsupported")
+        self.call.assert_not_called()
+        self.assertEqual(self.act(self.switch_fan, "on").status_code, 200)
+        self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_on", "switch.bath_exhaust"))
+
+    def test_declined_fan_read_marks_only_fans(self):
+        self.fan_plan()
+        self.ha.denied.add("fan")
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        self.assertEqual(r.status_code, 200)
+        s = r.json()["states"]
+        self.assertEqual(s[self.native_fan], {"state": "needs_permission"})
+        self.assertEqual(s[self.p.dev["light"]]["state"], "on")
+        self.assertEqual(s[self.switch_fan]["state"], "off")
+
+    def test_floor_off(self):
+        del self.ha.states["light.in_more"]
+        r = self.floor_off()
+        out = r.json()
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(out["ok"])
+        # The More-controls light is missing from HA: skipped, not a failure.
+        self.assertEqual(out["failed"], [])
+        self.assertEqual(len(out["skipped"]), 1)
+        self.assertEqual(self.called(), [CATALOG_LIGHT])
+
+    def test_floor_off_skips_unavailable_and_already_off(self):
+        self.ha.states["light.in_more"] = {"state": "unavailable", "attributes": {}}
+        self.ha.states[CATALOG_LIGHT] = {"state": "off", "attributes": {}}
+        out = self.floor_off().json()
+        self.assertEqual(self.called(), [])
+        self.assertEqual(len(out["skipped"]), 1)
+        self.assertEqual(len(out["succeeded"]), 1)
+
+    def test_floor_off_sends_nothing_when_the_read_fails(self):
+        from .ha_client import HAError
+        for name, setup in (
+                ("HA down", lambda: setattr(self.ha, "down", True)),
+                ("all refused", lambda: self.ha.denied.add("light")),
+                ("empty", lambda: self.ha.states.clear()),
+                ("error", None)):
+            with self.subTest(name):
+                self.ha.down, self.ha.denied = False, set()
+                self.call.reset_mock()
+                if setup:
+                    setup()
+                    r = self.floor_off()
+                else:
+                    with patch("device_control.plan_views.get_entity_states", side_effect=HAError("x")):
+                        r = self.floor_off()
+                self.assertEqual(r.status_code, 502, r.content)
+                self.assertFalse(r.json()["ok"])
+                self.call.assert_not_called()
+
+    def test_floor_off_takes_no_list_from_the_client(self):
+        self.ha.states["light.hidden_lamp"] = on()
+        r = self.floor_off(entity_ids=["light.hidden_lamp"])
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("light.hidden_lamp", self.called())
+
+    def test_floor_off_stale_and_unknown_floor(self):
+        r = self.floor_off(revision=1)
+        self.assertEqual(r.status_code, 409)
+        r = self.floor_off(floor=U())
+        self.assertEqual(r.status_code, 400)
+        self.call.assert_not_called()
+
+
+class MainFloorOffTests(PlanTestBase):
+    """Turn off main floor lights, exactly: the garage and storage lights
+    (indoor lights on the main floor) go off; the deck light (on the
+    Outside floor) and the entry flood (on the main floor, but a flood that
+    counts as outside) are left alone, as are fans and heaters."""
+
+    def test_exact_targets(self):
+        main, outside = U(), U()
+        doc = {"schema_version": 1,
+               "floors": [{"id": main, "name": "Main floor", "order": 1, "kind": "indoor"},
+                          {"id": outside, "name": "Outside", "order": 2, "kind": "outside"}],
+               "vertices": [], "edges": [], "rooms": [], "openings": [], "furniture": [],
+               "devices": [], "pins": []}
+
+        def add(eid, floor, kind="light", icon=None, counts_as="inside", in_floor_off=None):
+            did = U()
+            if in_floor_off is None:
+                # The editor's default (lead ruling): indoor lights on, outside
+                # floors and floods off.
+                in_floor_off = (kind == "light" and floor == main and icon != "flood")
+            doc["devices"].append({"id": did, "entity_id": eid, "label": eid.split(".")[1], "icon": icon,
+                                   "kind": kind, "floor": floor, "counts_as": counts_as,
+                                   "in_floor_off": in_floor_off, "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": did, "floor": floor, "x": 10, "y": 10})
+
+        add("light.garage", main, icon="ceiling")
+        add("light.storage", main, icon="ceiling")
+        add("light.entry_flood", main, icon="flood", counts_as="outside")
+        add("light.deck", outside, icon="flood", counts_as="outside")
+        add("switch.garage_fan", main, kind="fan", icon="fan")
+        add("switch.garage_heater", main, kind="heater", icon="heater")
+        schema.validate(doc)
+        pub = self.publish_doc(doc)
+        self.assertEqual(store.floor_off_targets(doc, main), ["light.garage", "light.storage"])
+        ha = FakeHA({e: on() for e in ("light.garage", "light.storage", "light.entry_flood", "light.deck",
+                                         "switch.garage_fan", "switch.garage_heater")})
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha), \
+                patch("device_control.plan_views.call_service", return_value=(True, None)) as call:
+            r = self.post("device_control_plan_floor_off", {"floor_id": main, "plan_revision": pub.revision})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(sorted(c.args[2] for c in call.call_args_list), ["light.garage", "light.storage"])
+        self.assertEqual(sorted(r.json()["succeeded"]), ["garage", "storage"])
+
+
+def csrf_from(html, pattern):
+    import re
+    m = re.search(pattern, html)
+    assert m, "no CSRF token rendered"
+    return m.group(1)
+
+
+class CsrfTests(PlanTestBase):
+    """The SDK's CSRF cookie is app-prefixed and HttpOnly, so JS can't read
+    it: every page renders the token and the JS sends that. These run with
+    CSRF enforced, like the real runtime."""
+
+    def setUp(self):
+        super().setUp()
+        from django.test import Client
+        self.client = Client(enforce_csrf_checks=True)
+
+    def test_editor_writes_need_the_rendered_token(self):
+        admin_client(self)
+        html = self.client.get(reverse("device_control_plan_editor")).content.decode()
+        token = csrf_from(html, r'name="csrfmiddlewaretoken" value="([^"]+)"')
+        d = self.client.get(reverse("device_control_plan_draft")).json()
+        body = json.dumps({"doc": self.doc, "base_revision": d["revision"]})
+        r = self.client.put(reverse("device_control_plan_draft"), body, content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+        r = self.client.put(reverse("device_control_plan_draft"), body, content_type="application/json",
+                            HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(r.status_code, 200, r.content)
+        rev = r.json()["revision"]
+        pub = json.dumps({"draft_revision": rev})
+        r = self.client.post(reverse("device_control_plan_publish"), pub, content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+        r = self.client.post(reverse("device_control_plan_publish"), pub, content_type="application/json",
+                             HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_every_editor_write_refuses_without_the_token(self):
+        admin_client(self)
+        self.publish_doc()
+        for name, method in (("device_control_plan_draft", "put"), ("device_control_plan_publish", "post"),
+                             ("device_control_plan_restore", "post"), ("device_control_plan_discard", "post"),
+                             ("device_control_plan_remove", "post"), ("device_control_plan_media_upload", "post"),
+                             ("device_control_plan_import", "post")):
+            r = getattr(self.client, method)(reverse(name), "{}", content_type="application/json")
+            self.assertEqual(r.status_code, 403, name)
+        self.assertIsNotNone(store.published())
+
+    def test_settings_writes_need_the_rendered_token(self):
+        admin_client(self)
+        html = self.client.get(reverse("device_control_plan_settings")).content.decode()
+        token = csrf_from(html, r'name="csrfmiddlewaretoken" value="([^"]+)"')
+        self.publish_doc()
+        r = self.client.post(reverse("device_control_plan_remove"), "{}", content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+        r = self.client.post(reverse("device_control_plan_remove"), "{}", content_type="application/json",
+                             HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_guest_action_uses_the_token_on_the_plan(self):
+        pub = self.publish_doc()
+        html = self.client.get(reverse("device_control")).content.decode()
+        token = csrf_from(html, r'id="dc-plan"[^>]*?data-csrf="([^"]+)"')
+        body = json.dumps({"device_id": self.p.dev["light"], "plan_revision": pub.revision, "action": "off"})
+        ha = FakeHA({CATALOG_LIGHT: on()})
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha), \
+                patch("device_control.plan_views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_plan_action"), body, content_type="application/json")
+            self.assertEqual(r.status_code, 403)
+            call.assert_not_called()
+            r = self.client.post(reverse("device_control_plan_action"), body, content_type="application/json",
+                                 HTTP_X_CSRFTOKEN=token)
+            self.assertEqual(r.status_code, 200, r.content)
+            call.assert_called_once()
+
+    def test_preview_renders_before_the_first_publish(self):
+        """An admin's preview shows the draft even when nothing is published;
+        guests never get the preview flag."""
+        r = self.client.get(reverse("device_control") + "?plan_preview=1")
+        self.assertNotIn('id="dc-plan"', r.content.decode())
+        admin_client(self)
+        store.save_draft(self.doc, store.ensure_draft().revision)
+        self.assertIsNone(store.published())
+        html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.assertIn('id="dc-plan"', html)
+        self.assertRegex(html, r'id="dc-plan"[^>]*data-preview="1"')
+        self.assertNotIn('id="dc-plan"', self.client.get(reverse("device_control")).content.decode())
+
+    def test_no_shipped_js_reads_document_cookie(self):
+        root = os.path.join(os.path.dirname(__file__))
+        found = []
+        for base in (os.path.join(root, "static"), os.path.join(root, "templates")):
+            for dirpath, _dirs, files in os.walk(base):
+                for name in files:
+                    if name.endswith((".js", ".html")):
+                        path = os.path.join(dirpath, name)
+                        with open(path, encoding="utf-8", errors="replace") as f:
+                            if "document.cookie" in f.read():
+                                found.append(os.path.relpath(path, root))
+        self.assertEqual(found, [], "the CSRF cookie is HttpOnly; use the rendered token")
+
+
+class OldRouteScopingTests(PlanTestBase):
+    def old_action(self, eid, kind, action="off"):
+        return self.post("device_control_action", {"entity_id": eid, "action": action, "type": kind})
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_before_publishing_nothing_changes(self, call):
+        self.assertEqual(self.old_action(CATALOG_LIGHT, "light").status_code, 200)
+        self.assertEqual(self.old_action(CATALOG_SWITCH, "switch").status_code, 200)
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_after_publishing(self, call):
+        """Every entity the published plan binds belongs to the plan route,
+        guest-reachable or not; unbound catalog controls keep working."""
+        self.publish_doc()
+        bound = store.bound_entities(self.doc)
+        # Bound and in the guest set: only the plan route controls it now.
+        self.assertIn(CATALOG_LIGHT, bound)
+        self.assertEqual(self.old_action(CATALOG_LIGHT, "light").status_code, 403)
+        # Bound but hidden: refused.
+        self.assertEqual(self.old_action(CATALOG_SWITCH, "switch").status_code, 403)
+        call.assert_not_called()
+        # Catalog lights, covers and switches the plan doesn't bind: as before.
+        catalog = get_all_entity_ids()
+        for prefix in ("light.", "cover.", "switch."):
+            eid = sorted(e for e in catalog if e.startswith(prefix) and e not in bound)[0]
+            with self.subTest(eid=eid):
+                r = self.old_action(eid, prefix[:-1], "close" if prefix == "cover." else "off")
+                self.assertEqual(r.status_code, 200, r.content)
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_service_domain_comes_from_the_entity_not_the_request(self, call):
+        """A light id sent with type "switch" (or anything else) is served
+        as a light."""
+        light = sorted(e for e in get_all_entity_ids() if e.startswith("light."))[0]
+        for kind in ("switch", "cover", "media_player", "nonsense", None):
+            call.reset_mock()
+            r = self.old_action(light, kind)
+            self.assertEqual(r.status_code, 200, (kind, r.content))
+            self.assertEqual(call.call_args.args[:3], ("light", "turn_off", light))
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_bad_brightness_is_400(self, call):
+        light = sorted(e for e in get_all_entity_ids() if e.startswith("light."))[0]
+        r = self.post("device_control_action", {"entity_id": light, "action": "on", "brightness": "lots"})
+        self.assertEqual(r.status_code, 400)
+        call.assert_not_called()
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_draft_only_binding_does_not_change_old_routes(self, call):
+        """Only the published plan decides; binding an entity in the draft
+        alone changes nothing until it's published."""
+        self.publish_doc()
+        other = sorted(e for e in get_all_entity_ids() if e.startswith("light.")
+                       and e not in store.bound_entities(self.doc))[0]
+        doc = self.p.build()
+        doc["devices"][2]["entity_id"] = other  # nopin -> bound in the draft only
+        doc["devices"][2]["in_more_controls"] = True
+        d = store.save_draft(doc, store.draft().revision)
+        self.assertEqual(self.old_action(other, "light").status_code, 200)
+        store.publish(d.revision)
+        self.assertEqual(self.old_action(other, "light").status_code, 403)
+
+    @patch("device_control.views.get_entity_states", return_value={})
+    def test_states_scoped(self, states):
+        self.publish_doc()
+        self.client.get(reverse("device_control_states"))
+        asked = set(states.call_args.args[0])
+        bound = store.bound_entities(self.doc)
+        self.assertFalse(asked & bound)
+        self.assertNotIn(CATALOG_LIGHT, asked)
+        self.assertNotIn(CATALOG_SWITCH, asked)
+        # Unbound catalog entities stay.
+        self.assertEqual(asked, set(get_all_entity_ids()) - bound)
+
+
+class GuestPageTests(PlanTestBase):
+    def test_guest_page_never_loads_the_editor(self):
+        self.publish_doc()
+        r = self.client.get(reverse("device_control"))
+        self.assertEqual(r.status_code, 200)
+        html = r.content.decode()
+        self.assertIn("plan/plan-view.js", html)
+        for editor in ("plan/editor.js", "plan/fps/", "floorplan-studio"):
+            self.assertNotIn(editor, html)
+
+    def test_lights_tab_has_one_count_with_a_plan(self):
+        """The summary line is the only lights-on count with a plan. The tab
+        badge used to count every floor and disagreed with "N lights on,
+        <floor>" (seen live: badge 4, summary 3)."""
+        path = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "plan-view.js")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        body = src[src.index("function updateBadge()"):]
+        body = body[:body.index("\n    }\n")]
+        self.assertIn("badge.hidden = true", body)
+        self.assertNotIn("textContent", body)
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("panel.classList.contains('dc-has-plan')", html)
+
+    def test_guest_page_without_plan_has_no_plan_script(self):
+        r = self.client.get(reverse("device_control"))
+        self.assertNotIn("plan/plan-view.js", r.content.decode())
+
+    def test_opens_on_lights_with_a_plan_and_on_the_first_tab_without(self):
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("currentTab = 'scenes'", html)
+        self.publish_doc()
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("currentTab = 'lights'", html)
+
+    def test_preview_shows_the_draft_to_admins_only(self):
+        admin = admin_client(self)
+        d = store.ensure_draft(admin)
+        store.save_draft(self.doc, d.revision, admin)
+        html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.assertIn("plan/plan-view.js", html)
+        self.assertIn("currentTab = 'lights'", html)
+        self.client.logout()
+        html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.assertNotIn("plan/plan-view.js", html)
+
+    @staticmethod
+    def shell(html):
+        """What the page shell shows: tab keys, the Lights panel's plan flag
+        and the cards in each other tab."""
+        tabs = re.findall(r'data-tab="([^"]+)"', html)
+        plan = re.search(r'id="panel-lights" class="[^"]*dc-has-plan', html) is not None
+        return tabs, plan
+
+    def test_preview_renders_what_guests_get(self):
+        """Preview of a draft equals the guest page once it's published: the
+        same tabs, the plan on Lights and no Lights badge (bdh-ux: preview
+        showed "Lights 9", the guest view no badge)."""
+        admin = admin_client(self)
+        store.save_draft(self.doc, store.ensure_draft(admin).revision, admin)
+        preview = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.client.logout()
+        self.publish_doc()
+        guest = self.client.get(reverse("device_control")).content.decode()
+        self.assertEqual(self.shell(preview), self.shell(guest))
+        self.assertTrue(self.shell(guest)[1])
+        for html in (preview, guest):
+            self.assertRegex(html, r'id="tabcount-lights" hidden')
+
+    @patch("device_control.views.get_entity_states", return_value={})
+    def test_tab_shell_fingerprint_follows_ownership(self, _states):
+        """The states poll carries the tab shell's fingerprint; it matches a
+        fresh page and changes on publish, re-bind and Remove plan, so a
+        mounted guest page reloads instead of showing cards the server now
+        refuses (reviewer finding 3)."""
+        def page_sig():
+            html = self.client.get(reverse("device_control")).content.decode()
+            return re.search(r'const TABS_SIG = "([0-9a-f]*)"', html).group(1)
+
+        def header():
+            r = self.client.get(reverse("device_control_states"))
+            return r["X-DC-Tabs"]
+
+        seen = []
+        none = header()
+        self.assertEqual(page_sig(), none)
+        seen.append(none)
+        self.publish_doc()
+        self.assertNotIn(header(), seen)
+        self.assertEqual(page_sig(), header())
+        seen.append(header())
+        doc = self.p.build()
+        tv = sorted(e for e in get_all_entity_ids() if e.startswith("switch.")
+                    and e not in store.bound_entities(doc))[0]
+        device_by(doc, self.p.dev["light"])["entity_id"] = tv
+        device_by(doc, self.p.dev["light"])["kind"] = "switch"
+        self.publish_doc(doc)
+        self.assertNotIn(header(), seen)
+        self.assertEqual(page_sig(), header())
+        store.remove()
+        self.assertEqual(header(), none)
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("shellChanged(r)", html)
+
+    def test_fingerprint_is_sent_when_ha_is_down(self):
+        from .ha_client import HAError
+        with patch("device_control.views.get_entity_states", side_effect=HAError("down")):
+            r = self.client.get(reverse("device_control_states"))
+        self.assertEqual(r.status_code, 502)
+        self.assertTrue(r["X-DC-Tabs"])
+
+    def test_page_and_states_use_one_plan_snapshot(self):
+        """A publish landing between reading the tabs and reading the
+        fingerprint must not pair the old tabs with the new fingerprint (the
+        page would never reload into the new shell). Both come from one
+        snapshot, so the stale page carries the old fingerprint and the next
+        poll's new one makes it reload."""
+        from . import views
+        self.publish_doc()
+        old_doc = store.published().doc
+        old_sig = plan_reach.tabs_signature(views.TABS, old_doc)
+        new = self.p.build()
+        tv = sorted(e for e in get_all_entity_ids() if e.startswith("switch.")
+                    and e not in store.bound_entities(new))[0]
+        device_by(new, self.p.dev["light"])["entity_id"] = tv
+        device_by(new, self.p.dev["light"])["kind"] = "switch"
+        new_sig = plan_reach.tabs_signature(views.TABS, new)
+        self.assertNotEqual(old_sig, new_sig)
+        real_tabs = views.plan_tabs
+        fired = []
+
+        def tabs_then_publish(tabs, doc):
+            out = real_tabs(tabs, doc)
+            if not fired:
+                fired.append(1)
+                self.publish_doc(new)   # lands after the tabs were built
+            return out
+
+        with patch("device_control.views.plan_tabs", side_effect=tabs_then_publish):
+            html = self.client.get(reverse("device_control")).content.decode()
+        self.assertTrue(fired)
+        self.assertEqual(re.search(r'const TABS_SIG = "([0-9a-f]*)"', html).group(1), old_sig)
+        # The old shell still shows the TV card the new plan binds.
+        self.assertNotEqual(real_tabs(views.TABS, old_doc), real_tabs(views.TABS, new))
+
+        # The states poll: the entity list and the header from one snapshot.
+        newer = copy.deepcopy(new)
+        device_by(newer, self.p.dev["light"])["entity_id"] = CATALOG_LIGHT
+        device_by(newer, self.p.dev["light"])["kind"] = "light"
+        asked = []
+
+        def states_then_publish(ids):
+            asked.append(set(ids))
+            self.publish_doc(newer)
+            return {}
+
+        with patch("device_control.views.get_entity_states", side_effect=states_then_publish):
+            r = self.client.get(reverse("device_control_states"))
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn(tv, asked[0])          # read under the plan that bound the TV switch
+        self.assertEqual(r["X-DC-Tabs"], new_sig)
+        with patch("device_control.views.get_entity_states", return_value={}):
+            self.assertEqual(self.client.get(reverse("device_control_states"))["X-DC-Tabs"],
+                             plan_reach.tabs_signature(views.TABS, newer))
+
+class PlanTabsTests(PlanTestBase):
+    """Once a plan is published, Shades, Fans, Garage and Deck lose the devices
+    the plan binds and vanish when nothing is left; other tabs stay."""
+
+    TABS = [
+        {"key": "scenes", "label": "Scenes", "devices": {}},
+        {"key": "lights", "label": "Lights", "devices": {"Main": [{"entity_id": CATALOG_LIGHT}]}},
+        {"key": "shades", "label": "Shades", "devices": {"Living": [{"entity_id": "cover.living_shade"}]}},
+        {"key": "deck", "label": "Deck", "devices": {
+            "Deck": [{"entity_id": "switch.patio_deck_heaters"}, {"entity_id": "switch.deck_string"}],
+            "Hot tub": [{"entity_id": "light.upstairs"}]}},
+        {"key": "tv", "label": "TV", "devices": {"TV": [{"entity_id": "media_player.tv"}]}},
+    ]
+
+    def test_no_plan_keeps_every_tab(self):
+        from .views import plan_tabs
+        self.assertEqual([t["key"] for t in plan_tabs(self.TABS, None)], ["scenes", "lights", "shades", "deck", "tv"])
+
+    def test_fully_bound_tab_goes_and_partly_bound_tab_keeps_the_rest(self):
+        from .views import plan_tabs
+        out = plan_tabs(self.TABS, self.doc)
+        self.assertEqual([t["key"] for t in out], ["scenes", "lights", "deck", "tv"])
+        deck = next(t for t in out if t["key"] == "deck")
+        self.assertEqual(deck["devices"], {"Deck": [{"entity_id": "switch.deck_string"}]})
+        # The source list isn't changed.
+        self.assertEqual(len(self.TABS[3]["devices"]["Deck"]), 2)
+
+    def test_real_tabs_render_with_the_plan(self):
+        from .device_config import TABS
+        from .views import plan_tabs
+        keys = [t["key"] for t in plan_tabs(TABS, self.doc)]
+        self.assertIn("lights", keys)
+        self.assertIn("scenes", keys)
+
+
+class WallScreenTests(PlanTestBase):
+    def test_valid_marker_saves_and_reaches_the_guest_doc(self):
+        self.doc["floors"][0]["wall_screen"] = {"x": 30, "y": 40}
+        self.doc["floors"][1]["wall_screen"] = None
+        schema.validate(self.doc, lambda m: False)
+        self.publish_doc()
+        r = self.client.get(reverse("device_control_plan"))
+        self.assertEqual(r.status_code, 200)
+        floors = r.json()["floors"]
+        self.assertEqual(floors[0]["wall_screen"], {"x": 30, "y": 40})
+        self.assertIsNone(floors[1]["wall_screen"])
+
+    def test_bad_markers_are_refused(self):
+        for bad in ({"x": "1", "y": 2}, {"x": 1}, [1, 2], {"x": 1, "y": 2, "z": 3}, {"x": 1.5, "y": 2}, "here"):
+            with self.subTest(bad=bad):
+                doc = copy.deepcopy(self.doc)
+                doc["floors"][0]["wall_screen"] = bad
+                with self.assertRaises(schema.PlanInvalid):
+                    schema.validate(doc, lambda m: False)
+
+
+def make_image(fmt, size, noise=False):
+    from PIL import Image
+    im = Image.new("RGB", size, (40, 80, 120))
+    if noise:
+        im = Image.effect_noise(size, 60).convert("RGB")
+    out = io.BytesIO()
+    kw = {"quality": 92} if fmt == "JPEG" else {"compress_level": 1}
+    if fmt == "JPEG":
+        exif = Image.Exif()
+        exif[0x010F] = "SecretCam"
+        kw["exif"] = exif
+    im.save(out, fmt, **kw)
+    return out.getvalue()
+
+
+def png_header_only(w, h):
+    """A PNG whose header claims w x h (no pixel data): the header check
+    must refuse it before decoding."""
+    import struct
+    import zlib
+
+    def chunk(t, data):
+        return struct.pack(">I", len(data)) + t + data + struct.pack(">I", zlib.crc32(t + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IEND", b""))
+
+
+class MediaTests(PlanTestBase):
+    def setUp(self):
+        super().setUp()
+        admin_client(self)
+
+    def upload(self, data, ctype="image/jpeg", **extra):
+        return self.client.generic("POST", reverse("device_control_plan_media_upload"), data,
+                                   content_type=ctype, **extra)
+
+    def test_jpeg_is_shrunk_and_reencoded_without_metadata(self):
+        data = make_image("JPEG", (4000, 3000))
+        r = self.upload(data)
+        self.assertEqual(r.status_code, 200, r.content)
+        m = PlanMedia.objects.get(pk=r.json()["media_id"])
+        self.assertEqual((m.width, m.height), (2000, 1500))
+        with open(plan_media.path_for(m), "rb") as f:
+            stored = f.read()
+        self.assertNotIn(b"SecretCam", stored)
+        got = self.client.get(reverse("device_control_plan_media", args=[m.pk]))
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got["Content-Type"], "image/jpeg")
+        # A tracing photo can show the inside of the house.
+        self.assertEqual(got["Cache-Control"], "no-store, private")
+        self.assertEqual(b"".join(got.streaming_content), stored)
+
+    def test_all_metadata_is_stripped(self):
+        """EXIF, ICC profiles, comments, XMP and PNG text chunks are all
+        dropped when a photo is re-saved, for JPEG and PNG, and for a PNG
+        that is stored as a JPEG."""
+        from PIL import Image, PngImagePlugin
+        icc = b"ICCSECRET" * 40
+        exif = Image.Exif()
+        exif[0x010F] = "SecretCam"
+        exif[0x9286] = "SecretComment"
+        inputs = {}
+        out = io.BytesIO()
+        Image.new("RGB", (300, 200), (10, 20, 30)).save(
+            out, "JPEG", exif=exif, icc_profile=icc, comment=b"SecretJPEGComment",
+            xmp=b"<x:xmpmeta>SecretXMP</x:xmpmeta>")
+        inputs["jpeg"] = out.getvalue()
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Author", "SecretAuthor")
+        info.add_itxt("Description", "SecretItxt", zip=True)
+        info.add_text("Comment", "SecretZtxt", zip=True)
+        for name, im in (("png", Image.new("RGB", (300, 200), (10, 20, 30))),
+                         ("png as jpeg", Image.effect_noise((1100, 1100), 80).convert("RGB"))):
+            out = io.BytesIO()
+            im.save(out, "PNG", pnginfo=info, icc_profile=icc, exif=exif, compress_level=1)
+            inputs[name] = out.getvalue()
+        for name, data in inputs.items():
+            with self.subTest(name):
+                self.assertIn(b"Secret", data)
+                stored, ctype, _w, _h = imaging.reencode(io.BytesIO(data))
+                self.assertEqual(ctype, "image/png" if name == "png" else "image/jpeg")
+                self.assertNotIn(b"Secret", stored)
+                self.assertNotIn(b"ICCSECRET", stored)
+                im = Image.open(io.BytesIO(stored))
+                for key in ("icc_profile", "exif", "comment", "xmp", "XML:com.adobe.xmp",
+                            "Author", "Description", "Comment"):
+                    self.assertNotIn(key, im.info, key)
+                self.assertFalse(getattr(im, "text", {}) if im.format == "PNG" else {})
+                for marker in (b"iCCP", b"tEXt", b"zTXt", b"iTXt", b"eXIf"):
+                    if im.format == "PNG":
+                        self.assertNotIn(marker, stored, marker)
+
+    def test_palette_png_keeps_transparency(self):
+        from PIL import Image
+        im = Image.new("P", (40, 40), 0)
+        im.putpalette([255, 0, 0, 0, 255, 0] + [0] * 762)
+        im.info["transparency"] = 0
+        out = io.BytesIO()
+        im.save(out, "PNG", transparency=0)
+        stored, ctype, _w, _h = imaging.reencode(io.BytesIO(out.getvalue()))
+        self.assertEqual(ctype, "image/png")
+        self.assertEqual(Image.open(io.BytesIO(stored)).info.get("transparency"), 0)
+
+    def test_pixel_buffers_are_handed_back_after_every_photo(self):
+        # Freed decode buffers stayed in the heap (25 MB per photo in 96 MB),
+        # so an import after uploads ran out of memory.
+        with patch.object(imaging, "release_memory") as rel:
+            imaging.reencode(io.BytesIO(make_image("JPEG", (300, 200))))
+            self.assertEqual(rel.call_count, 1)
+            truncated = make_image("PNG", (300, 200))[:400]
+            with self.assertRaises(imaging.MediaError):
+                imaging.reencode(io.BytesIO(truncated))
+            self.assertEqual(rel.call_count, 2)
+        imaging.release_memory()   # the real one runs here (glibc) without error
+
+    def test_malloc_is_tuned_only_in_the_app_container(self):
+        from django.apps import apps as django_apps
+        config = django_apps.get_app_config("device_control")
+        runtime = "/usr/local/lib/python3.13/site-packages/bdh_sdk/runtime/__main__.py"
+        with patch.object(imaging, "tune_malloc") as tune, \
+                patch("device_control.worker.should_start", return_value=False):
+            with patch("sys.argv", ["manage.py", "test"]):
+                config.ready()
+            tune.assert_not_called()   # never inside the hub
+            with patch("sys.argv", [runtime]):
+                config.ready()
+            tune.assert_called_once()
+
+    def test_unpublished_changes_compared_in_the_database(self):
+        self.publish_doc()
+        self.assertFalse(store.has_unpublished_changes())
+        d = store.draft()
+        doc = copy.deepcopy(d.doc)
+        doc["floors"][0]["name"] = "Renamed"
+        store.save_draft(doc, d.revision)
+        self.assertTrue(store.has_unpublished_changes())
+        doc["floors"][0]["name"] = d.doc["floors"][0]["name"]
+        store.save_draft(doc, store.draft().revision)
+        self.assertFalse(store.has_unpublished_changes())
+
+    def test_too_large_body(self):
+        r = self.upload(b"\xff" * (imaging.MAX_UPLOAD_BYTES + 1))
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Use a JPEG or PNG under 8 MB", r.json()["error"])
+
+    def test_too_many_pixels_says_what_to_do(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("L", (2100, 2100)).save(buf, "PNG")
+        r = self.upload(buf.getvalue(), "image/png")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("Save it as a JPEG", r.json()["error"])
+        self.assertNotIn("8 MB", r.json()["error"])
+
+    def test_declared_length_checked_before_reading(self):
+        class Boom(io.BytesIO):
+            def read(self, *a):
+                raise AssertionError("read the body")
+        with self.assertRaises(imaging.MediaError):
+            plan_media.read_limited(Boom(), str(imaging.MAX_UPLOAD_BYTES + 1))
+
+    def test_streamed_length_checked_even_if_declared_small(self):
+        with self.assertRaises(imaging.MediaError):
+            plan_media.read_limited(io.BytesIO(b"x" * (imaging.MAX_UPLOAD_BYTES + 1)), "10")
+
+    def test_not_an_image(self):
+        self.assertEqual(self.upload(b"GIF89a....").status_code, 400)
+        self.assertEqual(self.upload(b"<svg></svg>", "image/svg+xml").status_code, 400)
+        self.assertEqual(PlanMedia.objects.count(), 0)
+
+    def test_png_over_the_pixel_cap_is_refused_from_the_header(self):
+        with patch("PIL.ImageFile.ImageFile.load", side_effect=AssertionError("decoded")):
+            with self.assertRaises(imaging.MediaError):
+                imaging.reencode(io.BytesIO(png_header_only(2048, 2051)))
+        self.assertEqual(self.upload(png_header_only(2048, 2051), "image/png").status_code, 400)
+
+    def test_jpeg_side_and_pixel_caps(self):
+        # 8001 px wide: refused from the header.
+        from PIL import Image
+        out = io.BytesIO()
+        Image.new("RGB", (8001, 8), 0).save(out, "JPEG")
+        with self.assertRaises(imaging.MediaError):
+            imaging.check_header(io.BytesIO(out.getvalue()))
+
+    def test_largest_png_is_accepted(self):
+        data = make_image("PNG", (2048, 2048))
+        self.assertLessEqual(2048 * 2048, imaging.MAX_PNG_PIXELS)
+        r = self.upload(data, "image/png")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["width"], r.json()["height"]), (2048, 2048))
+        wide = self.upload(make_image("PNG", (4096, 1024)), "image/png")
+        self.assertEqual((wide.json()["width"], wide.json()["height"]), (2048, 512))
+
+    def test_every_stored_photo_fits_the_export_cap(self):
+        # Ten floors' photos must always fit a plan download that imports
+        # again (20 MB): each stored photo is at most 1.5 MB, whatever came in.
+        self.assertLessEqual(schema.MAX_FLOORS * imaging.MAX_STORED_BYTES + archive.MAX_PLAN_JSON_BYTES,
+                             archive.MAX_EXPANDED_BYTES)
+        cases = [
+            ("noisy JPEG", make_image("JPEG", (2048, 2048), noise=True), "image/jpeg", "image/jpeg"),
+            ("noisy PNG", make_image("PNG", (1400, 1400), noise=True), "image/png", "image/jpeg"),
+            ("plain PNG", make_image("PNG", (1400, 1400)), "image/png", "image/png"),
+        ]
+        for label, data, ctype, stored_as in cases:
+            with self.subTest(label):
+                self.assertLessEqual(len(data), imaging.MAX_UPLOAD_BYTES)
+                r = self.upload(data, ctype)
+                self.assertEqual(r.status_code, 200, r.content)
+                m = PlanMedia.objects.get(pk=r.json()["media_id"])
+                self.assertLessEqual(os.path.getsize(plan_media.path_for(m)), imaging.MAX_STORED_BYTES)
+                self.assertEqual(m.content_type, stored_as)
+        if len(make_image("JPEG", (2048, 2048), noise=True)) <= imaging.MAX_STORED_BYTES:
+            self.fail("the noisy JPEG case no longer exercises the cap")
+
+    def test_jpeg_decode_scale_keeps_decoded_size_bounded(self):
+        # Every accepted JPEG decodes to at most MAX_DECODE_PIXELS.
+        for w in range(64, imaging.MAX_JPEG_SIDE + 1, 61):
+            for h in (w, w * 3 // 4, w // 2, max(1, w // 5)):
+                if w * h > imaging.MAX_JPEG_PIXELS:
+                    continue
+                s = imaging.decode_scale(w, h)
+                self.assertLessEqual(-(-w // s) * -(-h // s), imaging.MAX_DECODE_PIXELS, (w, h, s))
+
+    def test_cleanup_keeps_photos_in_use(self):
+        keep = plan_media.store(io.BytesIO(make_image("JPEG", (100, 100))))
+        drop = plan_media.store(io.BytesIO(make_image("JPEG", (100, 100))))
+        fresh = plan_media.store(io.BytesIO(make_image("JPEG", (100, 100))))
+        old = plan_media.timezone.now() - plan_media.GRACE * 2
+        PlanMedia.objects.filter(pk__in=[keep.pk, drop.pk]).update(created_at=old)
+        plan_media.collect({str(keep.pk)})
+        self.assertTrue(PlanMedia.objects.filter(pk=keep.pk).exists())
+        self.assertFalse(PlanMedia.objects.filter(pk=drop.pk).exists())
+        self.assertFalse(os.path.exists(plan_media.path_for(drop)))
+        self.assertTrue(PlanMedia.objects.filter(pk=fresh.pk).exists())
+
+    def test_publish_collects_unused_photos(self):
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (100, 100))))
+        PlanMedia.objects.filter(pk=m.pk).update(created_at=plan_media.timezone.now() - plan_media.GRACE * 2)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.publish_doc()
+        self.assertFalse(PlanMedia.objects.filter(pk=m.pk).exists())
+
+
+MAKE_SCRIPT = r"""
+import sys
+from PIL import Image
+fmt, w, h, path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+if fmt == "PNGNOISE":
+    # Pure noise: too big to store as a PNG, so it falls back to JPEG.
+    Image.effect_noise((w, h), 80).convert("RGB").save(path, "PNG", compress_level=1)
+    sys.exit(0)
+g = Image.linear_gradient("L").resize((w, h))
+n = Image.effect_noise((w, h), 24 if fmt == "JPEG" else 6)
+Image.merge("RGB", (g, n, Image.blend(g, n, 0.5))).save(
+    path, fmt, **({"quality": 85} if fmt == "JPEG" else {"compress_level": 1}))
+"""
+
+MEASURE_SCRIPT = r"""
+import io, resource, sys, importlib.util
+spec = importlib.util.spec_from_file_location("imaging", sys.argv[1])
+imaging = importlib.util.module_from_spec(spec); spec.loader.exec_module(imaging)
+with open(sys.argv[2], "rb") as f:
+    data = f.read()
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+ok = "ok"
+try:
+    imaging.reencode(io.BytesIO(data))
+except imaging.MediaError:
+    ok = "refused"
+print(ok, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base)
+"""
+
+
+class PhotoMemoryTests(TestCase):
+    """A photo upload must fit in what the app has left of its 96 MB.
+
+    Measured in the real runtime image (96 MB, no network), the app sits at
+    about 47 MB with the editor open, so one upload may add at most 32 MB,
+    Pillow's own import included (the app imports it on the first upload).
+
+    The image is made in one process and measured in a fresh one that has
+    done nothing else: a high-water mark (ru_maxrss) taken after building the
+    test image in the same process hides the decode's growth, which is how a
+    12 MP JPEG that grew 114 MB passed this test before."""
+
+    BUDGET_KB = 32 * 1024
+
+    def measure(self, fmt, w, h):
+        here = os.path.dirname(os.path.abspath(__file__))
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "photo")
+        subprocess.run([sys.executable, "-c", MAKE_SCRIPT, fmt, str(w), str(h), path],
+                       check=True, timeout=300)
+        out = subprocess.run(
+            [sys.executable, "-c", MEASURE_SCRIPT, os.path.join(here, "plan", "imaging.py"), path],
+            capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        ok, grew = out.stdout.split()
+        return ok, int(grew)
+
+    def test_12mp_jpeg(self):
+        ok, grew = self.measure("JPEG", 4000, 3000)
+        self.assertEqual(ok, "ok")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
+
+    def test_jpeg_decoded_at_full_size(self):
+        # The largest JPEG that libjpeg can't shrink while decoding.
+        ok, grew = self.measure("JPEG", 2048, 2048)
+        self.assertEqual(ok, "ok")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
+
+    def test_largest_accepted_png(self):
+        ok, grew = self.measure("PNG", 2048, 2048)
+        self.assertEqual(ok, "ok")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
+
+    def test_oversized_png_refused_cheaply(self):
+        ok, grew = self.measure("PNG", 2048, 2051)
+        self.assertEqual(ok, "refused")
+        self.assertLess(grew, 12 * 1024, f"grew {grew} KB")
+
+    def test_noisy_png_falls_back_to_jpeg_within_budget(self):
+        # The largest noise PNG under the 8 MB upload limit: the PNG attempt
+        # is stopped at 1.5 MB rather than buffered whole.
+        ok, grew = self.measure("PNGNOISE", 1600, 1600)
+        self.assertEqual(ok, "ok")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
+
+def asgi_get(client, path):
+    return asgi_request(client, "GET", path)
+
+
+def asgi_request(client, method, path, body=b"", headers=()):
+    """GET ``path`` through Django's real ASGIHandler (what uvicorn calls),
+    with ``client``'s session cookie. Returns (status, headers, body parts
+    in the order they were sent)."""
+    from asgiref.sync import async_to_sync
+    import asyncio
+    from django.core import signals
+    from django.core.handlers.asgi import ASGIHandler
+    from django.db import close_old_connections
+
+    cookie = "; ".join(f"{k}={m.value}" for k, m in client.cookies.items()).encode()
+    path, _, query = path.partition("?")
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
+             "root_path": "", "headers": [(b"host", b"testserver"), (b"cookie", cookie),
+                                                     (b"content-length", str(len(body)).encode()), *headers],
+             "server": ("testserver", 80), "client": ("127.0.0.1", 5000)}
+    sent = []
+    asked = []
+
+    async def receive():
+        if not asked:
+            asked.append(1)
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.Event().wait()   # no disconnect; cancelled when the response is done
+
+    async def send(message):
+        sent.append(message)
+
+    # As the test client does: keep the test's transaction open.
+    signals.request_started.disconnect(close_old_connections)
+    signals.request_finished.disconnect(close_old_connections)
+    try:
+        async_to_sync(ASGIHandler())(scope, receive, send)
+    finally:
+        signals.request_started.connect(close_old_connections)
+        signals.request_finished.connect(close_old_connections)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    bodies = [m["body"] for m in sent if m["type"] == "http.response.body" and m.get("body")]
+    return start["status"], {k.lower(): v for k, v in start["headers"]}, bodies
+
+
+class ArchiveTests(PlanTestBase):
+    def setUp(self):
+        super().setUp()
+        admin_client(self)
+        self.photo = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100))))
+        self.doc["floors"][0]["background"] = {
+            "media_id": str(self.photo.pk), "x": 0, "y": 0, "w": 240, "h": 120, "rotation": 0,
+            "opacity": 0.4, "locked": True, "visible": True}
+        self.publish_doc()
+
+    def snapshot(self):
+        return (copy.deepcopy(store.draft().doc), store.draft().revision,
+                copy.deepcopy(store.published().doc), store.published().revision,
+                sorted(str(m.pk) for m in PlanMedia.objects.all()),
+                sorted(os.listdir(plan_media.media_root())))
+
+    def do_import(self, data, base=None):
+        base = store.draft().revision if base is None else base
+        return self.client.generic("POST", reverse("device_control_plan_import") + f"?base_revision={base}",
+                                   data, content_type="application/zip")
+
+    def zip_of(self, entries):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            for name, data in entries:
+                zf.writestr(name, data)
+        return out.getvalue()
+
+    def test_round_trip(self):
+        resp = self.client.get(reverse("device_control_plan_export"))
+        # Streamed from a file on disk, never built in memory: photos can
+        # total far more than the app's 96 MB.
+        self.assertTrue(resp.streaming)
+        self.assertIn("floor-plan.zip", resp["Content-Disposition"])
+        with patch.object(io, "BytesIO", side_effect=AssertionError("archive built in memory")):
+            archive.export_zip(self.doc).close()
+        data = b"".join(resp.streaming_content)
+        names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        self.assertEqual(sorted(names), ["media/%s.jpg" % self.photo.pk, "plan.json"])
+        r = self.do_import(data)
+        self.assertEqual(r.status_code, 200, r.content)
+        new_doc = store.draft().doc
+        new_mid = new_doc["floors"][0]["background"]["media_id"]
+        self.assertNotEqual(new_mid, str(self.photo.pk))
+        self.assertTrue(PlanMedia.objects.filter(pk=new_mid).exists())
+        new_doc["floors"][0]["background"]["media_id"] = str(self.photo.pk)
+        self.assertEqual(new_doc, self.doc)
+
+    def test_failed_imports_change_nothing(self):
+        good_plan = json.dumps(self.doc)
+        mid = str(self.photo.pk)
+        good_photo = make_image("JPEG", (50, 50))
+        cases = {
+            "bad json": [("plan.json", "{nope")],
+            "bad image": [("plan.json", good_plan), (f"media/{mid}.jpg", b"\xff\xd8\xffjunk")],
+            "path traversal": [("plan.json", good_plan), (f"media/{mid}.jpg", good_photo),
+                               ("../../etc/evil.jpg", good_photo)],
+            "absolute path": [("plan.json", good_plan), ("/tmp/evil", b"x")],
+            "too many entries": [("plan.json", good_plan), (f"media/{mid}.jpg", good_photo)]
+            + [(f"media/{U()}.jpg", good_photo) for _ in range(30)],
+            "missing photo": [("plan.json", good_plan)],
+            "invalid plan": [("plan.json", good_plan.replace('"ceiling"', '"disco"')),
+                             (f"media/{mid}.jpg", good_photo)],
+            "not a zip": None,
+            "non-string photo id": [("plan.json", good_plan.replace(f'"{mid}"', f'["{mid}"]')),
+                                    (f"media/{mid}.jpg", good_photo)],
+            "numeric photo id": [("plan.json", good_plan.replace(f'"{mid}"', "12")),
+                                 (f"media/{mid}.jpg", good_photo)],
+            "photo the plan doesn't use": [("plan.json", good_plan), (f"media/{mid}.jpg", good_photo),
+                                           (f"media/{U()}.jpg", good_photo)],
+            "photo with the wrong extension": [("plan.json", good_plan), (f"media/{mid}.gif", good_photo)],
+            "upper-case photo id": [("plan.json", good_plan), (f"media/{mid.upper()}.jpg", good_photo)],
+            "extra file": [("plan.json", good_plan), (f"media/{mid}.jpg", good_photo), ("notes.txt", b"x")],
+            "nested folder": [("plan.json", good_plan), (f"media/x/{mid}.jpg", good_photo)],
+            "plan.json not an object": [("plan.json", "[1, 2]")],
+        }
+        before = self.snapshot()
+        for label, entries in cases.items():
+            data = b"PK not really" if entries is None else self.zip_of(entries)
+            r = self.do_import(data)
+            self.assertEqual(r.status_code, 400, label)
+            self.assertIn("error", r.json(), label)
+            self.assertEqual(self.snapshot(), before, label)
+
+    def test_damaged_entries_are_a_clean_400(self):
+        """A CRC mismatch, a truncated entry or a compression Python can't
+        read must be a 400 with nothing changed, not a server error."""
+        good_plan = json.dumps(self.doc)
+        mid = str(self.photo.pk)
+        good_photo = make_image("JPEG", (50, 50))
+        stored = io.BytesIO()
+        with zipfile.ZipFile(stored, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("plan.json", good_plan)
+            zf.writestr(f"media/{mid}.jpg", good_photo)
+        raw = stored.getvalue()
+        i = raw.index(b'"Living"')
+        bad_plan_crc = raw[:i] + b'"Livinh"' + raw[i + 8:]
+        j = raw.index(good_photo) + len(good_photo) // 2
+        bad_photo_crc = raw[:j] + bytes([raw[j] ^ 0xFF]) + raw[j + 1:]
+        # Claims a compression method Python doesn't implement (99 = AES).
+        k = raw.index(b"PK\x03\x04")
+        unsupported = bytearray(raw)
+        unsupported[k + 8:k + 10] = (99).to_bytes(2, "little")
+        c = raw.index(b"PK\x01\x02")
+        unsupported[c + 10:c + 12] = (99).to_bytes(2, "little")
+        before = self.snapshot()
+        for label, data in (("plan.json CRC", bad_plan_crc), ("photo CRC", bad_photo_crc),
+                            ("unsupported compression", bytes(unsupported)),
+                            ("truncated", raw[:len(raw) // 2])):
+            r = self.do_import(data)
+            self.assertEqual(r.status_code, 400, (label, r.content))
+            self.assertIn("error", r.json(), label)
+            self.assertEqual(self.snapshot(), before, label)
+
+    def test_central_directory_is_checked_before_zipfile_parses_it(self):
+        """zipfile reads and parses every central-directory record the end
+        record points at, whatever entry count it declares: a 20 MB upload
+        of tiny records is hundreds of thousands of ZipInfo objects. The
+        end record is checked first and ZipFile never sees these."""
+        import struct
+
+        def crafted(n_records, declared, cd_size=None, zip64=False, disk=0):
+            rec = struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"a"
+            cd = rec * n_records
+            loc = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(cd), 1) if zip64 else b""
+            eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", disk, 0, declared, declared,
+                               len(cd) if cd_size is None else cd_size, 0, 0)
+            return cd + loc + eocd
+
+        cases = {
+            "many entries declared": crafted(2000, 2000),
+            "few declared, huge directory": crafted(2000, 30),
+            "directory bigger than the file": crafted(1, 1, cd_size=10 * 1024 * 1024),
+            "zip64": crafted(1, 1, zip64=True),
+            "multi-disk": crafted(1, 1, disk=1),
+            "too short": b"PK\x05\x06",
+        }
+        before = self.snapshot()
+        with patch.object(archive.zipfile, "ZipFile", side_effect=AssertionError("ZipFile parsed it")):
+            for label, data in cases.items():
+                with self.subTest(label):
+                    with self.assertRaises(archive.ArchiveError):
+                        archive.import_zip(io.BytesIO(data), store.draft().revision)
+        for label, data in cases.items():
+            r = self.do_import(data)
+            self.assertEqual(r.status_code, 400, (label, r.content))
+            self.assertIn("error", r.json(), label)
+        self.assertEqual(self.snapshot(), before)
+        # A real export, with or without a zip comment, still passes the check.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            zf.writestr("plan.json", "{}")
+            zf.comment = b"a zip comment"
+        archive._precheck_directory(io.BytesIO(out.getvalue()))
+        exported = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
+        archive._precheck_directory(io.BytesIO(exported))
+
+    def test_zip64_locator_before_a_long_comment_is_found(self):
+        """A maximum-length archive comment puts the end record at the very
+        start of the tail we scan, so the ZIP64 locator in front of it lies
+        outside that buffer. zipfile still reads the locator (and the ZIP64
+        record's entry count), so the check reads it at its own offset."""
+        import struct
+        rec = struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"a"
+        cd = rec
+        z64_at = len(cd)
+        z64 = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 200000, 200000, len(cd), 0)
+        loc = struct.pack("<4sLQL", b"PK\x06\x07", 0, z64_at, 1)
+        comment = b"c" * 0xFFFF
+        eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), 0, len(comment))
+        data = cd + z64 + loc + eocd + comment
+        # The locator is outside the last 22 + 65535 bytes ...
+        self.assertGreater(len(data) - (len(cd) + len(z64)), 22 + 0xFFFF)
+        # ... and zipfile uses it: it would see 200000 entries, not 1.
+        self.assertEqual(zipfile._EndRecData(io.BytesIO(data))[zipfile._ECD_ENTRIES_TOTAL], 200000)
+        with self.assertRaises(archive.ArchiveError) as cm:
+            archive._precheck_directory(io.BytesIO(data))
+        self.assertIn("unsupported", str(cm.exception))
+        before = self.snapshot()
+        with patch.object(archive.zipfile, "ZipFile", side_effect=AssertionError("ZipFile parsed it")):
+            r = self.do_import(data)
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(self.snapshot(), before)
+        # A normal archive with a maximum-length comment still passes.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            zf.writestr("plan.json", "{}")
+            zf.comment = comment
+        archive._precheck_directory(io.BytesIO(out.getvalue()))
+    def test_export_streams_under_asgi(self):
+        """The app runs under uvicorn. Django reads a sync iterator into a
+        list before sending it under ASGI; the download must go out a chunk
+        at a time instead."""
+        import warnings
+        from asgiref.sync import async_to_sync
+        from .plan_views import STREAM_CHUNK, FileStream
+
+        f = tempfile.TemporaryFile()
+        f.write(os.urandom(STREAM_CHUNK * 5 + 7))
+        f.seek(0)
+        resp = FileStream(f, "application/zip")
+        self.assertEqual(resp["Content-Length"], str(STREAM_CHUNK * 5 + 7))
+
+        async def collect():
+            return [part async for part in resp]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            parts = async_to_sync(collect)()
+        self.assertEqual(len(parts), 6)
+        self.assertTrue(all(len(p) <= STREAM_CHUNK for p in parts))
+        resp.close()
+
+        # Through Django's own ASGI handler, as uvicorn serves it.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="StreamingHttpResponse must consume synchronous")
+            with patch("device_control.plan_views.STREAM_CHUNK", 1024):
+                status, headers, bodies = asgi_get(self.client, reverse("device_control_plan_export"))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers[b"cache-control"], b"no-store, private")
+        self.assertGreater(len(bodies), 1)
+        self.assertTrue(all(len(b) <= 1024 for b in bodies))
+        data = b"".join(bodies)
+        self.assertEqual(int(headers[b"content-length"]), len(data))
+        self.assertIn("plan.json", zipfile.ZipFile(io.BytesIO(data)).namelist())
+
+    def test_request_body_is_released_before_photos_are_decoded(self):
+        # Under ASGI the body is spooled to /tmp (tmpfs, counted in the
+        # app's 96 MB); holding it while photos decoded left 4 MB spare.
+        from django.core.handlers.asgi import ASGIRequest
+        page = self.client.get(reverse("device_control_plan_editor")).content.decode()
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1).encode()
+        data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
+        order = []
+        real_close, real_reencode = ASGIRequest.close, plan_media.reencode
+
+        def close(req):
+            order.append("decode-after-close" if req._stream.closed else "close")
+            real_close(req)
+
+        def reencode(f):
+            order.append("decode")
+            return real_reencode(f)
+
+        with patch.object(ASGIRequest, "close", close), patch.object(plan_media, "reencode", reencode):
+            url = reverse("device_control_plan_import") + f"?base_revision={store.draft().revision}"
+            status, _h, body = asgi_request(self.client, "POST", url, data,
+                                            [(b"x-csrftoken", token), (b"content-type", b"application/zip")])
+            self.assertEqual(status, 200, body)
+            self.assertEqual(order[:2], ["close", "decode"])
+            order.clear()
+            status, _h, body = asgi_request(self.client, "POST", reverse("device_control_plan_media_upload"),
+                                            make_image("JPEG", (300, 200)),
+                                            [(b"x-csrftoken", token), (b"content-type", b"image/jpeg")])
+            self.assertEqual(status, 200, body)
+            self.assertEqual(order[:2], ["close", "decode"])
+
+    def test_expanded_size_limit(self):
+        before = self.snapshot()
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("plan.json", json.dumps(self.doc))
+            zf.writestr(f"media/{self.photo.pk}.jpg", b"\0" * (archive.MAX_EXPANDED_BYTES + 1))
+        r = self.do_import(out.getvalue())
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("20 MB", r.json()["error"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_largest_possible_export_round_trips(self):
+        # Ten floors, each with the biggest photo we store, and a plan at
+        # the document size limit: the download must import again.
+        doc = copy.deepcopy(self.doc)
+        photo = make_image("JPEG", (2048, 2048), noise=True)
+        bg = dict(doc["floors"][0]["background"])
+        doc["floors"] = doc["floors"][:1]
+        doc["devices"] = [d for d in doc["devices"] if d["floor"] != self.p.floor2]
+        doc["pins"] = [p for p in doc["pins"] if p["floor"] != self.p.floor2]
+        for i in range(schema.MAX_FLOORS):
+            m = plan_media.store(io.BytesIO(photo))
+            self.assertGreater(m.size, imaging.MAX_STORED_BYTES * 0.8, "photo isn't near the cap")
+            if i == 0:
+                doc["floors"][0]["background"] = dict(bg, media_id=str(m.pk))
+            else:
+                doc["floors"].append({"id": U(), "name": f"Floor {i}", "order": i + 1, "kind": "indoor",
+                                      "background": dict(bg, media_id=str(m.pk))})
+        size = lambda: len(json.dumps(doc, separators=(",", ":")).encode())
+        pad = {"entity_id": None, "label": "x" * schema.MAX_STRING, "icon": None, "kind": "light",
+               "floor": self.p.floor, "counts_as": "inside", "in_floor_off": True, "hidden": False,
+               "in_more_controls": False}
+        step = len(json.dumps(dict(pad, id=U()), separators=(",", ":")).encode()) + 1
+        while size() + step <= schema.MAX_DOC_BYTES and sum(len(doc[s]) for s in schema.SECTIONS) < schema.MAX_ELEMENTS:
+            doc["devices"].append(dict(pad, id=U()))
+        self.assertGreater(size(), schema.MAX_DOC_BYTES * 0.9)
+        self.publish_doc(doc)
+        resp = self.client.get(reverse("device_control_plan_export"))
+        data = b"".join(resp.streaming_content)
+        expanded = sum(i.file_size for i in zipfile.ZipFile(io.BytesIO(data)).infolist())
+        self.assertGreater(expanded, 15 * 1024 * 1024)
+        r = self.do_import(data)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(len(store.draft().doc["floors"]), schema.MAX_FLOORS)
+        self.assertEqual(len(store.draft().doc["devices"]), len(doc["devices"]))
+
+    def test_stale_import(self):
+        data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
+        before = self.snapshot()
+        r = self.do_import(data, base=store.draft().revision - 1)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_failure_after_photos_written_removes_them(self):
+        data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
+        before = self.snapshot()
+        with patch("device_control.plan.archive.schema.validate", side_effect=schema.PlanInvalid([("$", "x")])):
+            r = self.do_import(data)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.snapshot(), before)
+
+
+ADAPTER_JS = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps", "js", "bdh-adapter.js")
+ADAPTER_TEST_JS = os.path.join(os.path.dirname(__file__), "testdata", "adapter_test.js")
+
+
+class AdapterRoundTripTests(TestCase):
+    """The editor's adapter keeps ids (no-op save, two pins, moved corner,
+    split wall, renamed room) and the floor-off defaults. The same checks
+    run in the browser in EditorBrowserTests; this one needs node."""
+
+    def test_round_trips_in_node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed; EditorBrowserTests runs the same checks")
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const t = require(process.argv[2]);"
+            "const doc = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const f = t(window.BDHAdapter, doc);"
+            "console.log(JSON.stringify(f));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS, ADAPTER_TEST_JS],
+                             input=json.dumps(Doc().build()), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout.strip().splitlines()[-1]), [])
+
+    def test_deleting_the_last_pin_on_another_floor_keeps_floor_off_on_the_home_floor(self):
+        """A More-controls light lives on the main floor but its only pin is
+        upstairs. Deleting that pin in the editor keeps it in More controls
+        on the main floor: the main floor's Floor off still turns it off and
+        the upper floor's doesn't pick it up."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed")
+        p = Doc()
+        doc = p.build()
+        lid = p.dev["light"]
+        for dev in doc["devices"]:
+            if dev["id"] == lid:
+                dev.update(entity_id="light.moved_lamp", in_more_controls=True, in_floor_off=True)
+        for pin in doc["pins"]:
+            if pin["device"] == lid:
+                pin["floor"] = p.floor2
+        schema.validate(doc, lambda _m: True)
+        self.assertIn("light.moved_lamp", store.floor_off_targets(doc, p.floor))
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const A = window.BDHAdapter;"
+            "const doc = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const id = process.argv[2];"
+            "const before = A.toFps(JSON.parse(JSON.stringify(doc)));"
+            "const after = JSON.parse(JSON.stringify(before));"
+            "for (const f of after.floors) f.items = f.items.filter((it) => !(it.props && it.props.bdh && it.props.bdh.device === id));"
+            "A.keepMoreControls(before, after);"
+            "console.log(JSON.stringify(A.fromFps(after, doc)));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS, lid],
+                             input=json.dumps(doc), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        saved = json.loads(out.stdout.strip().splitlines()[-1])
+        schema.validate(saved, lambda _m: True)
+        dev = next(d for d in saved["devices"] if d["id"] == lid)
+        self.assertEqual(dev["floor"], p.floor)
+        self.assertTrue(dev["in_more_controls"])
+        self.assertFalse([x for x in saved["pins"] if x["device"] == lid])
+        self.assertIn(lid, store.guest_devices(saved))
+        self.assertIn("light.moved_lamp", store.floor_off_targets(saved, p.floor))
+        self.assertNotIn("light.moved_lamp", store.floor_off_targets(saved, p.floor2))
+    def test_unchanged_save_keeps_the_revision(self):
+        """The server side of a no-op save: the same document doesn't move
+        the draft revision or rewrite the row."""
+        doc = Doc().build()
+        d = store.ensure_draft()
+        first = store.save_draft(doc, d.revision)
+        again = store.save_draft(copy.deepcopy(doc), first.revision)
+        self.assertEqual(again.revision, first.revision)
+        self.assertEqual(Plan.objects.get(state=Plan.DRAFT).updated_at, first.updated_at)
+
+
+class ForkInventoryTests(TestCase):
+    """FORK.md says which Floorplan Studio files are unchanged and which we
+    modified. Checked against the sha256 of each upstream file at the pinned
+    commit (testdata/fps_upstream.json), so the list can't drift again (it
+    called plan-scene.js unchanged after heavy edits)."""
+
+    FPS = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps")
+    NOTICE = "Modified by BlackDiamondHub"
+
+    def setUp(self):
+        import hashlib
+        self.sha = lambda b: hashlib.sha256(b).hexdigest()
+        with open(os.path.join(os.path.dirname(__file__), "testdata", "fps_upstream.json"), encoding="utf-8") as f:
+            self.manifest = json.load(f)
+        with open(os.path.join(self.FPS, "FORK.md"), encoding="utf-8") as f:
+            self.fork = f.read()
+
+    def read(self, rel):
+        with open(os.path.join(self.FPS, *rel.split("/")), "rb") as f:
+            return f.read().replace(b"\r\n", b"\n")
+
+    def test_every_file_is_accounted_for(self):
+        shipped = set()
+        for root, _dirs, files in os.walk(self.FPS):
+            for name in files:
+                shipped.add(os.path.relpath(os.path.join(root, name), self.FPS).replace(os.sep, "/"))
+        known = set(self.manifest["files"]) | set(self.manifest["ours"])
+        self.assertEqual(shipped - known, set(), "file in fps/ missing from testdata/fps_upstream.json")
+        self.assertEqual(known - shipped, set(), "manifest lists a file that isn't shipped")
+        self.assertIn(self.manifest["commit"][:7], self.fork)
+
+    def test_unchanged_files_match_upstream_and_modified_ones_say_so(self):
+        for rel, info in self.manifest["files"].items():
+            with self.subTest(rel):
+                same = self.sha(self.read(rel)) == info["sha256"]
+                if info["status"] == "unchanged":
+                    self.assertTrue(same, f"{rel} changed: mark it modified (header notice, FORK.md, manifest)")
+                else:
+                    self.assertFalse(same, f"{rel} is back to upstream: mark it unchanged")
+                    head = self.read(rel)[:400].decode("utf-8")
+                    self.assertIn(self.NOTICE, head, f"{rel} needs a modified-file notice in its header")
+
+    def test_fork_md_lists_each_file_in_the_right_section(self):
+        unchanged, modified = self.fork.split("## Upstream files, modified")
+        unchanged = unchanged.split("## Upstream files, unchanged")[1]
+        modified = modified.split("## Ours")[0]
+        for rel, info in self.manifest["files"].items():
+            if rel.startswith("defaults/") or rel in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+                continue
+            name = rel.split("/")[-1]
+            listed = lambda text: re.search(r"[`/]" + re.escape(name) + r"`", text) is not None  # noqa: E731
+            with self.subTest(rel):
+                if info["status"] == "unchanged":
+                    self.assertTrue(listed(unchanged))
+                    self.assertFalse(listed(modified))
+                else:
+                    self.assertTrue(listed(modified))
+                    self.assertFalse(listed(unchanged))
+        for rel in self.manifest["ours"]:
+            if rel != "FORK.md":
+                self.assertIn(rel.split("/")[-1], self.fork.split("## Ours")[1])
+
+
+@tag("selenium")
+class EditorBrowserTests(StaticLiveServerTestCase):
+    """Bug classes in the editor's own JS, checked in a real browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+        from tests.selenium_helpers import get_chrome_options
+        cls.browser = webdriver.Chrome(options=get_chrome_options())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        o = override_settings(DATA_DIR=self.tmp)
+        o.enable()
+        self.addCleanup(o.disable)
+        user = get_user_model().objects.create_user("plan_admin", password="x", is_staff=True)
+        self.client.force_login(user)
+        sid = self.client.cookies[django_settings.SESSION_COOKIE_NAME].value
+        self.browser.get(self.live_server_url + "/static/device_control/plan/fps/css/bdh-editor.css")
+        self.browser.add_cookie({"name": django_settings.SESSION_COOKIE_NAME, "value": sid, "path": "/"})
+
+    def open_editor(self, width, height):
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        self.browser.get(self.live_server_url + reverse("device_control_plan_editor"))
+        WebDriverWait(self.browser, 15).until(
+            lambda b: b.execute_script("return !!(window.BDHSnap && document.querySelector('.statusbar'))"))
+
+    def test_adapter_round_trips(self):
+        """Durable ids through the real adapter in the browser: a no-op save
+        is identical, two pins keep one device, a moved corner keeps its
+        walls' ids and kinds, a split wall keeps its kind, a renamed room
+        keeps its id, and the floor-off defaults follow the lead's ruling."""
+        self.open_editor(1440, 900)
+        with open(ADAPTER_TEST_JS, encoding="utf-8") as f:
+            src = f.read()
+        fails = self.browser.execute_script(
+            src + "\nreturn adapterTests(window.BDHAdapter, arguments[0]);", Doc().build())
+        self.assertEqual(fails, [])
+
+    def test_furniture_hugs_inner_wall_face(self):
+        """A square-on piece dropped near a wall lands on the wall's inner face,
+        not on its centreline (it used to end up half inside the wall)."""
+        self.open_editor(1920, 1080)
+        r = self.browser.execute_script("""
+            const wall = (a, b, n) => ({a, b, normal: n, band: [-0.25, 0.25], hub: false});
+            const walls = [wall([0, 0], [0, 12], [1, 0]), wall([0, 0], [16, 0], [0, 1]),
+                           wall([16, 0], [16, 12], [-1, 0])];
+            const sofa = {props: {w: 7, h: 3, rot: 0}};
+            const rot = {props: {w: 7, h: 3, rot: 90}};
+            const H = window.BDHSnap.hug;
+            return {
+              left: H(sofa, 0.1, 4, walls, 22),
+              top: H(sofa, 5, 0.4, walls, 22),
+              right: H(sofa, 16 - 7 - 0.2, 4, walls, 22),
+              far: H(sofa, 5, 5, walls, 22),
+              rotated: H(rot, -1.6, 4, walls, 22),
+              angled: H({props: {w: 7, h: 3, rot: 45}}, 0.1, 4, walls, 22),
+            };""")
+        self.assertAlmostEqual(r["left"]["x"], 0.25)
+        self.assertAlmostEqual(r["top"]["y"], 0.25)
+        self.assertAlmostEqual(r["right"]["x"], 16 - 0.25 - 7)
+        self.assertFalse(r["far"]["hit"])
+        # Turned 90 degrees, the 3 ft side faces the wall: its left edge is at cx - 1.5.
+        self.assertAlmostEqual(r["rotated"]["x"] + 3.5 - 1.5, 0.25)
+        self.assertFalse(r["angled"]["hit"])
+        canvas = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps", "js", "canvas.js")
+        with open(canvas, encoding="utf-8") as f:
+            self.assertIn("BDHSnap.hug(", f.read(), "canvas.js no longer calls BDHSnap.hug while dragging furniture")
+
+    def test_status_readouts_never_resize_the_canvas(self):
+        """The coordinate and room readouts change on every pointer move. A long
+        value must not wrap the status bar, or the canvas re-fits and jumps
+        under the pointer (seen at 1440 px)."""
+        for width, height in ((1180, 820), (1440, 900), (1920, 1080)):
+            with self.subTest(width=width):
+                self.open_editor(width, height)
+                r = self.browser.execute_script("""
+                    const bar = document.querySelector('.statusbar');
+                    const svg = document.getElementById('canvas');
+                    const size = () => [bar.offsetHeight, svg.getBoundingClientRect().height];
+                    document.getElementById('coordReadout').textContent = '\\u2014';
+                    document.getElementById('roomReadout').textContent = '';
+                    const before = size();
+                    document.getElementById('coordReadout').textContent = "x 123' 11\\" , y 123' 11\\"";
+                    document.getElementById('roomReadout').textContent =
+                      'Great room and kitchen, 24\\' 6" \\u00d7 31\\' 0", 760 sq ft, 4 walls';
+                    return {before, after: size()};""")
+                self.assertEqual(r["before"], r["after"])
+
+    def test_deleting_the_last_placement_keeps_more_controls(self):
+        """A device marked More controls stays in More controls when its last
+        pin or its window is deleted with the keyboard (the generic delete
+        used to drop it). A device not in More controls still goes."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = Doc()
+        doc = b.build()
+        for key in ("light", "shade"):
+            device_by(doc, b.dev[key])["in_more_controls"] = True
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        WebDriverWait(self.browser, 15).until(
+            lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length)"))
+        r = self.browser.execute_script("""
+            const [light, shade, heater] = arguments;
+            const fl = () => Store.S.project.floors.find((f) => (f.items || []).length || (f.openings || []).length);
+            const del = () => window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Delete', bubbles: true}));
+            const pinOf = (dev) => fl().items.find((it) => it.props && it.props.bdh && it.props.bdh.device === dev);
+            for (const dev of [light, shade, heater]) {
+              Store.select('item', pinOf(dev).id); del();
+            }
+            const win = fl().openings.find((o) => o.bdh && o.bdh.shade && o.bdh.shade.device === shade);
+            Store.select('opening', win.id); del();
+            const loose = (Store.S.project.bdhLoose || []).map((l) => l.id);
+            const saved = BDHAdapter.fromFps(Store.S.project, API.state.doc);
+            const dev = (id) => saved.devices.find((x) => x.id === id) || null;
+            return {loose, light: dev(light), shade: dev(shade), heater: dev(heater),
+                    pins: saved.pins.filter((p) => [light, shade, heater].includes(p.device)).length,
+                    windows: saved.openings.filter((o) => o.device === shade).length};
+        """, b.dev["light"], b.dev["shade"], b.dev["heater"])
+        self.assertIn(b.dev["light"], r["loose"])
+        self.assertIn(b.dev["shade"], r["loose"])
+        self.assertEqual((r["pins"], r["windows"]), (0, 0))
+        self.assertTrue(r["light"]["in_more_controls"])
+        self.assertEqual(r["shade"]["kind"], "shade")
+        self.assertTrue(r["shade"]["in_more_controls"])
+        self.assertIsNone(r["heater"])
+
+    def test_home_floor_holds_when_pins_go_in_any_order_without_a_reload(self):
+        """Reviewer repro, in the real editor: place a light on the main
+        floor, pin it again upstairs, wait for autosave, delete the
+        home-floor pin, then the remote pin. It stays in More controls on
+        the main floor (it used to move to the upper floor's Floor off).
+        The other order too. Each delete autosaves; nothing reloads."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = Doc()
+        doc = b.build()
+        main, upper = doc["floors"][0]["id"], doc["floors"][1]["id"]
+        for order in (("main", "upper"), ("upper", "main")):
+            with self.subTest(order=order):
+                d = store.ensure_draft()
+                store.save_draft(copy.deepcopy(doc), d.revision)
+                self.open_editor(1440, 900)
+                WebDriverWait(self.browser, 15).until(
+                    lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length)"))
+                self.browser.set_script_timeout(30)
+                r = self.browser.execute_async_script("""
+                    const [main, upper, order, done] = arguments;
+                    const S = Store.S, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+                    const go = (fid) => { S.activeFloorId = fid; Store.emit('floor'); };
+                    const settled = async () => {
+                      for (let i = 0; i < 100; i++) {
+                        await sleep(100);
+                        const sent = BDHAdapter.fromFps(JSON.parse(JSON.stringify(S.project)), API.state.doc);
+                        if (JSON.stringify(sent) === JSON.stringify(API.state.doc)) return true;
+                      }
+                      return false;
+                    };
+                    const dev = () => BDHEditor.allDevices().find((x) => x.entity === 'light.fresh_lamp');
+                    const pinOn = (fid) => S.project.floors.find((f) => f.id === fid).items
+                      .find((it) => it.entity === 'light.fresh_lamp');
+                    const del = (fid) => { go(fid); Store.select('item', pinOn(fid).id);
+                      window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Delete', bubbles: true})); };
+                    (async () => {
+                      try {
+                        go(main);
+                        BDHShell._test.startPlacing({entity_id: 'light.fresh_lamp', name: 'Fresh lamp'}, 'light');
+                        Canvas.placeType(S.armed.typeKey, {x: 6, y: 6});
+                        BDHShell.stopPlacing();
+                        go(upper);
+                        BDHShell.addPin(dev());
+                        Canvas.placeType(S.armed.typeKey, {x: 6, y: 6});
+                        BDHShell.stopPlacing();
+                        BDHEditor.setDevice(dev().id, {in_more_controls: true, in_floor_off: true}, 'test');
+                        const s1 = await settled();
+                        del(order[0] === 'main' ? main : upper);
+                        const s2 = await settled();
+                        del(order[1] === 'main' ? main : upper);
+                        const s3 = await settled();
+                        done({saved: [s1, s2, s3], revision: API.state.revision,
+                              loose: (S.project.bdhLoose || []).filter((l) => l.entity_id === 'light.fresh_lamp'),
+                              pins: S.project.floors.reduce((n, f) => n + f.items.filter((it) => it.entity === 'light.fresh_lamp').length, 0)});
+                      } catch (e) { done({error: String(e && e.stack || e)}); }
+                    })();
+                """, main, upper, list(order))
+                self.assertNotIn("error", r, r.get("error"))
+                self.assertEqual(r["saved"], [True, True, True], r)
+                self.assertEqual(r["pins"], 0)
+                self.assertEqual([x["floor"] for x in r["loose"]], [main], r["loose"])
+                saved = store.draft().doc
+                lamp = [x for x in saved["devices"] if x["entity_id"] == "light.fresh_lamp"]
+                self.assertEqual(len(lamp), 1, lamp)
+                self.assertEqual(lamp[0]["floor"], main)
+                self.assertTrue(lamp[0]["in_more_controls"])
+                self.assertIn("light.fresh_lamp", store.floor_off_targets(saved, main))
+                self.assertNotIn("light.fresh_lamp", store.floor_off_targets(saved, upper))
+    def test_attention_lists_what_guests_lose_and_every_api_call_succeeds(self):
+        """The Attention list asks the server what guests lose (the check
+        needs the saved revision; a call without it was silently refused and
+        the list stayed empty). Any editor API call the browser makes in
+        this flow must succeed: a 4xx/5xx from /plan/api/ fails the test."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        p = Doc()
+        pub = p.build()
+        drop = {p.dev["unlinked"], p.dev["nopin"]}
+        pub["devices"] = [d for d in pub["devices"] if d["id"] not in drop]
+        pub["pins"] = [x for x in pub["pins"] if x["device"] not in drop]
+        d = store.ensure_draft()
+        store.publish(store.save_draft(pub, d.revision).revision)
+        draft = copy.deepcopy(pub)
+        gone = p.dev["more"]
+        draft["devices"] = [x for x in draft["devices"] if x["id"] != gone]
+        draft["pins"] = [x for x in draft["pins"] if x["device"] != gone]
+        store.save_draft(draft, store.draft().revision)
+        ha = FakeHA({e: on() for e in PublishCheckApiTests.LIVE})
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha):
+            self.browser.get_log("browser")  # drop earlier tests' entries
+            self.open_editor(1440, 900)
+            WebDriverWait(self.browser, 15).until(
+                lambda br: br.execute_script("return API.state.revision != null && !!(Store.S.project && Store.S.project.floors.length)"))
+            self.browser.execute_script("BDHShell.openAttention()")
+            try:
+                WebDriverWait(self.browser, 10).until(
+                    lambda br: "guests can\u2019t reach (1)" in br.find_element("tag name", "body").text.lower())
+            except Exception:
+                self.fail("Attention list: revision=%r log=%r text=%r" % (
+                    self.browser.execute_script("return API.state.revision"),
+                    [e["message"][:200] for e in self.browser.get_log("browser")],
+                    self.browser.find_element("tag name", "body").text[-800:]))
+            failed = [e["message"] for e in self.browser.get_log("browser")
+                      if "/plan/api/" in e["message"] and "status of" in e["message"]]
+            self.assertEqual(failed, [])
+
+
+@tag("selenium")
+class GuestPhoneBrowserTests(StaticLiveServerTestCase):
+    """The guest plan on a 390 px phone, in a real browser."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+        from tests.selenium_helpers import get_chrome_options
+        cls.browser = webdriver.Chrome(options=get_chrome_options())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        o = override_settings(DATA_DIR=self.tmp)
+        o.enable()
+        self.addCleanup(o.disable)
+        p = Doc()
+        doc = p.build()
+        self.garden = U()
+        doc["floors"].append({"id": self.garden, "name": "Garden", "order": 3, "kind": "outside"})
+        lamp = U()
+        doc["devices"].append({"id": lamp, "entity_id": "light.garden_path", "label": "Garden path",
+                               "icon": None, "kind": "light", "floor": self.garden, "counts_as": "outside",
+                               "in_floor_off": False, "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": lamp, "floor": self.garden, "x": 60, "y": 40})
+        dimmer = U()
+        doc["devices"].append({"id": dimmer, "entity_id": "light.garden_string", "label": "String lights",
+                               "icon": None, "kind": "light", "floor": self.garden, "counts_as": "outside",
+                               "in_floor_off": False, "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": dimmer, "floor": self.garden, "x": 300, "y": 200})
+        d = store.ensure_draft()
+        store.publish(store.save_draft(doc, d.revision).revision)
+        self.doc = doc
+        ha = FakeHA({"light.garden_path": {"state": "off", "attributes": {}},
+                     "light.garden_string": on(**DIMMABLE, brightness=200),
+                     "light.garden_a": on(), "light.garden_b": {"state": "off", "attributes": {}},
+                     "light.garden_c": on(),
+                     CATALOG_LIGHT: on(**DIMMABLE, brightness=128)})
+        self.ha = ha
+        patcher = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        call = patch("device_control.plan_views.call_service", return_value=(True, None))
+        self.call = call.start()
+        self.addCleanup(call.stop)
+
+    def test_a_pin_outside_every_room_is_tappable_on_the_phone_overview(self):
+        """A garden light on an Outside floor with no rooms has no room to
+        zoom into: its dot takes a tap directly (48 px hit area) and opens
+        its sheet. Dots inside rooms stay inert; the room is the target."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn').length > 0"))
+        inside = b.execute_script(
+            "return [...document.querySelectorAll('.dcp-layer .dcp-btn')].map(e => e.className)")
+        self.assertTrue(inside and all("dot" in c and "loose" not in c for c in inside), inside)
+        # Found and clicked in one script: the segment re-renders on each poll.
+        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-btn.dot.loose').length == 2"))
+        r = b.execute_script("""
+            const out = [];
+            document.querySelectorAll('.dcp-btn.dot.loose').forEach(btn => {
+              const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+              const hit = (dx, dy) => {
+                const e = document.elementFromPoint(cx + dx, cy + dy);
+                return !!e && (e === btn || btn.contains(e));
+              };
+              out.push({label: btn.getAttribute('aria-label') || btn.title || '',
+                        hidden: btn.getAttribute('aria-hidden'), tab: btn.tabIndex,
+                        drawn: r.width, edge: hit(23, 0) && hit(-23, 0) && hit(0, 23) && hit(0, -23),
+                        outside: hit(30, 30)});
+            });
+            return out;""")
+        for x in r:
+            self.assertIsNone(x["hidden"], x)
+            self.assertGreaterEqual(x["tab"], 0, x)
+            self.assertLess(x["drawn"], 48, x)
+            self.assertTrue(x["edge"], "the hit area is under 48 px: %s" % x)
+            self.assertFalse(x["outside"], x)
+        # Tap the off garden light: its sheet opens (on/off, no slider) and
+        # nothing is switched by the tap itself.
+        lamp = b.execute_script(
+            "return [...document.querySelectorAll('.dcp-btn.dot.loose')]"
+            ".find(e => (e.getAttribute('aria-label') || '').includes('Garden path'))")
+        self.assertIsNotNone(lamp)
+        lamp.click()
+        panel = wait.until(lambda x: x.find_element(By.CSS_SELECTOR, ".dcp-panel"))
+        self.assertIn("Garden path", panel.text)
+        self.assertIn("Turn on", panel.text)
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-slider"))
+        rect = b.execute_script("return document.querySelector('.dcp-panel').getBoundingClientRect().toJSON()")
+        self.assertGreater(rect["bottom"], 844 - 40)  # a sheet along the bottom
+        self.call.assert_not_called()
+        b.find_element(By.XPATH, "//button[contains(@class,'dcp-panel-btn') and text()='Turn on']").click()
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.garden_path"))
+        # The dimmable light opens its dimmer sheet.
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        dim = b.execute_script(
+            "return [...document.querySelectorAll('.dcp-btn.dot.loose')]"
+            ".find(e => !(e.getAttribute('aria-label') || '').includes('Garden path'))")
+        dim.click()
+        wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-slider"))
+
+    OUTSIDE_JS = """
+        const s = [...document.querySelectorAll('.dcp-seg-btn')].find(e => e.textContent.trim() === 'Outside');
+        if (!s) return false; s.click(); return true;"""
+    # A real tap at a point: the element there gets a click with coordinates
+    # (SVG elements have no .click(), and the room tap reads clientX/Y).
+    CLICK_AT_JS = """
+        const e = document.elementFromPoint(arguments[0], arguments[1]);
+        e.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window,
+                                                 clientX: arguments[0], clientY: arguments[1]}));"""
+
+    # Every tappable pin on screen: its hit box (the element, or the loose
+    # dot's ::before) is at least 48x48 px, and the pin at its own centre and
+    # at eight points 23 px out is the pin itself (nothing else covers it).
+    HIT_JS = """
+        const out = [];
+        document.querySelectorAll('.dcp-layer .dcp-btn').forEach(btn => {
+          if (!btn.getClientRects().length || getComputedStyle(btn).pointerEvents === 'none') return;
+          const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+          const pre = getComputedStyle(btn, '::before');
+          const w = Math.max(r.width, pre.content !== 'none' ? parseFloat(pre.width) || 0 : 0);
+          const h = Math.max(r.height, pre.content !== 'none' ? parseFloat(pre.height) || 0 : 0);
+          const at = (x, y) => { const e = document.elementFromPoint(x, y); return !!e && (e === btn || btn.contains(e)); };
+          // Eight points on a 46 px circle: a round 48 px pin and a square
+          // 48 px box both have to own all of them.
+          const miss = [];
+          for (let k = 0; k < 8; k++) {
+            const x = cx + 23 * Math.cos(k * Math.PI / 4), y = cy + 23 * Math.sin(k * Math.PI / 4);
+            if (!at(x, y)) { const e = document.elementFromPoint(x, y);
+              miss.push(k + ':' + (e ? e.tagName + '.' + (e.getAttribute('class') || '') : 'none')); }
+          }
+          out.push({label: btn.getAttribute('aria-label') || '', cx: cx, cy: cy, w: w, h: h,
+                    cluster: btn.classList.contains('dcp-cluster'), dead: btn.classList.contains('dead'),
+                    centre: at(cx, cy), corners: !miss.length, miss: miss});
+        });
+        return out;"""
+
+    def assert_hit_boxes(self, hits, gap=8):
+        self.assertTrue(hits, "no tappable pins")
+        for x in hits:
+            self.assertGreaterEqual(x["w"], 48, x)
+            self.assertGreaterEqual(x["h"], 48, x)
+            self.assertTrue(x["centre"], "another hit area covers this pin: %s" % x)
+            self.assertTrue(x["corners"], "the 48x48 hit box is covered or cut off: %s" % x)
+        for a in hits:
+            for b2 in hits:
+                if a is not b2:
+                    covered = abs(a["cx"] - b2["cx"]) < b2["w"] / 2 and abs(a["cy"] - b2["cy"]) < b2["h"] / 2
+                    self.assertFalse(covered, "%s's hit area covers %s's centre" % (b2["label"], a["label"]))
+        for i, a in enumerate(hits):
+            for b2 in hits[i + 1:]:
+                apart = max(abs(a["cx"] - b2["cx"]) - (a["w"] + b2["w"]) / 2,
+                            abs(a["cy"] - b2["cy"]) - (a["h"] + b2["h"]) / 2)
+                self.assertGreaterEqual(apart, gap - 0.5, "hit areas closer than %d px: %s / %s" % (gap, a, b2))
+
+    STATES_READY_JS = ("const r = document.getElementById('dc-plan');"
+                       " return !!r && r.dataset.states === 'ready';")
+
+    def _open_guest(self, b, timeout=15):
+        """Load the guest page and wait until the first HA state response has
+        been applied. Every test that measures or taps pins goes through
+        here: before the states arrive a pin is "checking" (a tap opens its
+        sheet and switches nothing), and a fixture device that isn't in
+        FakeHA turns "not responding" when they land, so measuring or
+        tapping earlier races that response."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b.get(self.live_server_url + reverse("device_control"))
+        WebDriverWait(b, timeout).until(lambda x: x.execute_script(self.STATES_READY_JS))
+
+    def _phone(self):
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        return b
+
+    def test_close_and_coincident_loose_pins_keep_their_own_hit_areas(self):
+        """Loose phone dots are laid out like full pins: 8 px between 48 px
+        hit areas, and two pins at the same spot are pulled apart, so a tap
+        on any dot opens that dot's sheet, never a neighbour's."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        for ent, label, x, y in (("light.garden_a", "Lantern A", 60, 40),     # same spot as Garden path
+                                 ("light.garden_b", "Lantern B", 60, 40),     # and again
+                                 ("light.garden_c", "Lantern C", 63, 42)):    # 3 plan units away
+            dev = U()
+            doc["devices"].append({"id": dev, "entity_id": ent, "label": label, "icon": None, "kind": "light",
+                                   "floor": self.garden, "counts_as": "outside", "in_floor_off": False,
+                                   "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": dev, "floor": self.garden, "x": x, "y": y})
+        d = store.ensure_draft()
+        store.publish(store.save_draft(doc, d.revision).revision)
+        b = self._phone()
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-btn.dot.loose').length == 5"))
+        hits = b.execute_script(self.HIT_JS)
+        self.assertEqual(len(hits), 5, hits)
+        self.assert_hit_boxes(hits)
+        # Every dot inside the stage, and a tap on each opens its own sheet.
+        stage = b.execute_script("return document.querySelector('.dcp-stage').getBoundingClientRect().toJSON()")
+        for x in hits:
+            self.assertGreaterEqual(x["cx"] - 24, stage["left"] - 0.5, x)
+            self.assertLessEqual(x["cx"] + 24, stage["right"] + 0.5, x)
+            self.assertGreaterEqual(x["cy"] - 24, stage["top"] - 0.5, x)
+            self.assertLessEqual(x["cy"] + 24, stage["bottom"] + 0.5, x)
+        for x in hits:
+            name = x["label"].split(":")[0]
+            b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+            # Read in one script: the sheet re-renders when states refresh.
+            self.assertEqual(wait.until(lambda br: br.execute_script(self.PANEL_NAME_JS)), name)
+            b.execute_script("document.querySelector('.dcp-stage').click()")
+            wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+        self.call.assert_not_called()
+
+    def test_zoomed_room_pins_have_48px_hit_areas(self):
+        """Phone, room zoomed: every pin is a full button, 48x48 or larger."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self._phone()
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn.dot').length > 0"))
+        # Tap the room under a dot (dots inside rooms take no taps).
+        r = b.execute_script("return document.querySelector('.dcp-layer .dcp-btn.dot').getBoundingClientRect().toJSON()")
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-layer .dcp-btn:not(.dot)"))
+        self.assert_hit_boxes(b.execute_script(self.HIT_JS))
+
+    def _add_lights(self, doc, floor, spots, prefix):
+        """Lights at the given plan spots, alternately on and off in FakeHA.
+        Returns their labels."""
+        labels = []
+        for k, (x, y) in enumerate(spots):
+            dev, ent, label = U(), "light.%s_%d" % (prefix.lower(), k), "%s %d" % (prefix, k)
+            doc["devices"].append({"id": dev, "entity_id": ent, "label": label, "icon": None, "kind": "light",
+                                   "floor": floor, "counts_as": "inside", "in_floor_off": False,
+                                   "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": dev, "floor": floor, "x": x, "y": y})
+            self.ha.states[ent] = on() if k % 2 else {"state": "off", "attributes": {}}
+            labels.append(label)
+        return labels
+
+    PANEL_NAME_JS = "const n = document.querySelector('.dcp-panel .dcp-panel-name'); return n && n.textContent.trim();"
+
+    def _reach_everything(self, b, wait, entities):
+        """Tap every visible pin. A device pin opens that device's sheet; a
+        cluster pin opens its picker, and each row there opens that row's
+        device. Returns the device names reached; checks no cluster tap or
+        picker row switched anything. entities maps entity_id to label."""
+        from selenium.webdriver.common.by import By
+        reached = []
+        close = "document.querySelector('.dcp-stage').click()"
+        for x in b.execute_script(self.HIT_JS):
+            if not x["cluster"]:
+                if x["dead"]:
+                    continue    # not in FakeHA: a tap only says so (fixture devices)
+                # A device pin does what the legend says (an off light turns
+                # on): the tap reaches this pin's device, by its sheet or by
+                # the switch it sends. Only cluster taps must switch nothing.
+                self.call.reset_mock()
+                b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+                try:
+                    wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-panel") or self.call.called)
+                except Exception:
+                    raise AssertionError((x, b.execute_script(
+                        "const e = document.elementFromPoint(arguments[0], arguments[1]);"
+                        "return [e && String(e.className && e.className.baseVal || e.className),"
+                        " e && e.closest('.dcp-btn') && e.closest('.dcp-btn').getAttribute('aria-label'),"
+                        " document.body.innerText.slice(-400)]", x["cx"], x["cy"])))
+                name = x["label"].split(":")[0]
+                if self.call.called:
+                    self.assertEqual(self.call.call_count, 1)
+                    self.assertEqual(entities[self.call.call_args.args[2]], name, x)
+                else:
+                    self.assertEqual(b.execute_script(self.PANEL_NAME_JS), name)
+                reached.append(name)
+                if b.find_elements(By.CSS_SELECTOR, ".dcp-panel"):
+                    b.execute_script(close)
+                    wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+                self.call.reset_mock()
+                continue
+            b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+            wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row"))
+            rows = b.execute_script("""
+                return [...document.querySelectorAll('.dcp-picker .dcp-pick-row')].map(r => {
+                  const q = r.getBoundingClientRect();
+                  return {id: r.dataset.pick, h: q.height, w: q.width,
+                          name: r.querySelector('.dcp-sheet-name').textContent,
+                          state: r.querySelector('.dcp-sheet-state').textContent,
+                          icon: !!r.querySelector('.dcp-pick-ic svg')};
+                });""")
+            self.assertEqual(len(rows), int(x["label"].split(" ")[0]), (x, rows))
+            for row in rows:
+                self.assertGreaterEqual(row["h"], 48, row)
+                self.assertTrue(row["icon"], row)
+                self.assertRegex(row["state"], r"^(On|Off|Not responding right now)\b", row)
+            rows = [r for r in rows if r["state"] != "Not responding right now"]
+            b.execute_script("document.querySelector('.dcp-picker .dcp-sheet-close').click()")
+            wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-picker"))
+            self.call.assert_not_called()
+            for row in rows:
+                b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+                wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row"))
+                b.execute_script("document.querySelector('.dcp-picker [data-pick=\"' + arguments[0] + '\"]').click()", row["id"])
+                reached.append(wait.until(lambda br: br.execute_script(self.PANEL_NAME_JS)))
+                self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-picker"))
+                b.execute_script(close)
+                wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+                self.call.assert_not_called()
+        return reached
+
+    def test_dense_pins_spread_in_two_dimensions_or_cluster_with_a_picker(self):
+        """Reviewer: ten pins at one spot ended up 23 px apart (the old
+        layout pushed along one axis). At 390 px, on the overview (dots
+        outside every room) and in a zoomed room: 2, 5 and 10 pins at one
+        spot plus a ring of near pins. Every device is reachable by its own
+        pin or through a cluster's picker, no visible pin's hit area covers
+        another pin's centre, every hit area is 48x48 or more, and no
+        cluster tap or picker row switches anything (a device pin does what
+        the legend says, and its tap reaches that device)."""
+        import math
+        from selenium.webdriver.support.ui import WebDriverWait
+        ring = lambda cx, cy, r: [(round(cx + r * math.cos(k * math.pi / 3)), round(cy + r * math.sin(k * math.pi / 3)))
+                                  for k in range(6)]
+        for n in (2, 5, 10):
+            for where in ("overview", "zoomed"):
+                with self.subTest(n=n, where=where):
+                    self.call.reset_mock()
+                    doc = copy.deepcopy(self.doc)
+                    if where == "overview":
+                        floor = self.garden
+                        names = self._add_lights(doc, floor, [(180, 120)] * n, "Dense")
+                        names += self._add_lights(doc, floor, ring(110, 170, 5), "Ring")
+                        names += ["Garden path", "String lights"]
+                    else:
+                        floor = doc["floors"][0]["id"]
+                        names = self._add_lights(doc, floor, [(70, 40)] * n, "Dense")
+                        names += self._add_lights(doc, floor, ring(40, 85, 5), "Ring")
+                    d = store.ensure_draft()
+                    store.publish(store.save_draft(doc, d.revision).revision)
+                    b = self._phone()
+                    self._open_guest(b)
+                    wait = WebDriverWait(b, 15)
+                    if where == "overview":
+                        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+                        wait.until(lambda x: x.execute_script(
+                            "return [...document.querySelectorAll('.dcp-layer .dcp-btn.loose')]"
+                            ".filter(e => e.getClientRects().length).length > 0 && "
+                            "!!document.querySelector('.dcp-btn[aria-label^=\"Dense 0\"]')"))
+                    else:
+                        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn.dot').length > 0"))
+                        # Tap Living under a dense dot (dots inside rooms pass the tap to the room).
+                        pt = b.execute_script("""
+                            const r = document.querySelector('.dcp-btn.dot[aria-label^="Dense 0"]').getBoundingClientRect();
+                            return [r.left + r.width / 2, r.top + r.height / 2];""")
+                        b.execute_script(self.CLICK_AT_JS, pt[0], pt[1])
+                        wait.until(lambda x: x.execute_script("return !!document.querySelector('.dcp-layer .dcp-btn:not(.dot)')"))
+                    hits = b.execute_script(self.HIT_JS)
+                    self.assert_hit_boxes(hits)
+                    if n == 10:
+                        self.assertTrue(any(h["cluster"] for h in hits), "10 at one spot fit no 3x3 grid: a cluster")
+                    if n == 2 and where == "overview":
+                        # Two at one spot spread in open space (the zoomed room is
+                        # already crowded by the fixture's own pins).
+                        self.assertFalse(any(h["cluster"] and "Dense" in h["label"] for h in hits), hits)
+                    if n == 10 and where == "zoomed" and os.environ.get("DC_SHOTS"):
+                        b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "phone-390-cluster-zoomed.png"))
+                    reached = self._reach_everything(b, wait, {d["entity_id"]: d["label"] for d in doc["devices"] if d["entity_id"]})
+                    self.assertEqual(len(reached), len(set(reached)), reached)
+                    self.assertTrue(set(names) <= set(reached), sorted(set(names) - set(reached)))
+                    if n == 10 and where == "overview":
+                        self._open_picker_shot(b, wait)
+
+    def _open_picker_shot(self, b, wait):
+        """Leave a 390 px shot of the cluster picker for bdh-ux when asked to."""
+        out = os.environ.get("DC_SHOTS")
+        if not out:
+            return
+        from selenium.webdriver.common.by import By
+        os.makedirs(out, exist_ok=True)
+        b.save_screenshot(os.path.join(out, "phone-390-cluster-overview.png"))
+        n = b.execute_script("""
+            const cs = [...document.querySelectorAll('.dcp-cluster')].filter(c => c.getClientRects().length);
+            cs.sort((p, q) => q._devices.length - p._devices.length);
+            cs[0].click();
+            return cs[0]._devices.length;""")
+        wait.until(lambda br: len(br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row")) == n)
+        b.save_screenshot(os.path.join(out, "phone-390-cluster-picker.png"))
+        b.execute_script("document.querySelector('.dcp-picker .dcp-pick-row').click()")
+        wait.until(lambda br: br.find_element(By.CSS_SELECTOR, ".dcp-panel"))
+        b.save_screenshot(os.path.join(out, "phone-390-cluster-picked.png"))
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        self.call.assert_not_called()
+
+    def _republish(self, doc):
+        d = store.ensure_draft()
+        return store.publish(store.save_draft(doc, d.revision).revision)
+
+    def _open_biggest_cluster(self, b, wait):
+        from selenium.webdriver.common.by import By
+        n = b.execute_script("""
+            const cs = [...document.querySelectorAll('.dcp-cluster')].filter(c => c.getClientRects().length);
+            cs.sort((p, q) => q._devices.length - p._devices.length);
+            cs[0].click();
+            return cs[0]._devices.length;""")
+        wait.until(lambda br: len(br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row")) == n)
+
+    LABELS_JS = """return [...document.querySelectorAll('.dcp-layer .dcp-btn')]
+        .filter(e => e.getClientRects().length).map(e => e.getAttribute('aria-label') || '').join('|');"""
+
+    def test_a_new_plan_closes_open_pickers_and_sheets_and_stale_commands_get_409(self):
+        """Reviewer: a picker or sheet left open across a plan change could
+        control a device ID now bound to another entity, under its old
+        label. A new plan closes every open picker and sheet, and a command
+        always carries the revision its device was drawn from, so a stale
+        one gets a 409 and nothing reaches Home Assistant."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        self._add_lights(doc, self.garden, [(180, 120)] * 10, "Dense")
+        target = next(d for d in doc["devices"] if d["label"] == "Dense 0")   # off, not dimmable
+        self.ha.states["light.rebound"] = {"state": "off", "attributes": {}}
+        rebound = copy.deepcopy(doc)
+        dev = next(d for d in rebound["devices"] if d["id"] == target["id"])
+        dev["entity_id"], dev["label"] = "light.rebound", "Rebound lamp"
+        pick = "document.querySelector('.dcp-picker [data-pick=\"' + arguments[0] + '\"]').click()"
+        turn_on = """const b = [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]
+                       .find(x => x.textContent.trim() === 'Turn on');
+                     if (b) b.click(); return !!b;"""
+        rebound_shown = lambda x: "Rebound lamp" in x.execute_script(self.LABELS_JS)
+        for when in ("picker open", "sheet open"):
+            with self.subTest(when=when):
+                self._republish(doc)
+                self.call.reset_mock()
+                b = self._phone()
+                self._open_guest(b)
+                wait = WebDriverWait(b, 20)
+                wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+                wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-cluster"))
+                self._open_biggest_cluster(b, wait)
+                if when == "picker open":
+                    # The plan changes while the picker is open; the poll sees it.
+                    self._republish(rebound)
+                    wait.until(rebound_shown)
+                    stale = b.find_elements(By.CSS_SELECTOR, ".dcp-picker")
+                    if stale:   # the old code left it open: act through it
+                        b.execute_script(pick, target["id"])
+                        if b.find_elements(By.CSS_SELECTOR, ".dcp-panel"):
+                            b.execute_script(turn_on)
+                        time.sleep(1)
+                    self.call.assert_not_called()
+                    self.assertFalse(stale, "the picker outlived its plan")
+                else:
+                    # The device's sheet is open from the picker; the plan
+                    # changes and the guest acts before the poll sees it.
+                    b.execute_script(pick, target["id"])
+                    wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+                    self._republish(rebound)
+                    acted = b.execute_script(turn_on)
+                    # Either the 409 (stale revision) reloads the plan, or the
+                    # poll got there first and closed the sheet.
+                    wait.until(rebound_shown)
+                    self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-panel"), acted)
+                time.sleep(1)
+                self.call.assert_not_called()
+                self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-picker, .dcp-sheet-back"))
+
+    def _square_room(self, doc, floor, name, x0, y0, side):
+        pts = [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)]
+        vs = [{"id": U(), "floor": floor, "x": x, "y": y} for x, y in pts]
+        es = [{"id": U(), "floor": floor, "v1": vs[k]["id"], "v2": vs[(k + 1) % 4]["id"], "kind": "wall"}
+              for k in range(4)]
+        doc["vertices"] += vs
+        doc["edges"] += es
+        doc["rooms"].append({"id": U(), "floor": floor, "name": name, "outdoor": False,
+                             "loop": [{"edge": e["id"], "reversed": False} for e in es]})
+
+    def test_zooming_into_a_room_shows_none_of_another_rooms_pins(self):
+        """Reviewer: room zoom pulled pins from other rooms into view (they
+        were clamped to the stage edge or counted in a cluster). Two
+        well-separated rooms: zoomed into either, only its own pins show,
+        and no cluster counts the other room's devices."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        floor = U()
+        for f in doc["floors"]:
+            f["order"] += 1
+        doc["floors"].insert(0, {"id": floor, "name": "Annex", "order": 0, "kind": "indoor"})
+        self._square_room(doc, floor, "Den", 0, 0, 100)
+        self._square_room(doc, floor, "Studio", 400, 0, 100)
+        den = self._add_lights(doc, floor, [(30, 30), (70, 30), (50, 70), (50, 50), (50, 50)], "Den")
+        studio = self._add_lights(doc, floor, [(430, 30), (470, 30), (450, 70), (450, 50), (450, 50)], "Studio")
+        self._republish(doc)
+        for mine, other in ((den, studio), (studio, den)):
+            with self.subTest(room=mine[0].split()[0]):
+                b = self._phone()
+                self._open_guest(b)
+                wait = WebDriverWait(b, 15)
+                # On the Annex floor (its tab, if it isn't the one shown).
+                wait.until(lambda x: x.execute_script(
+                    "const sel = '.dcp-btn.dot[aria-label^=\"' + arguments[0] + '\"]';"
+                    "if (document.querySelector(sel)) return true;"
+                    "const t = [...document.querySelectorAll('#dc-plan button')].find(e => e.textContent.trim() === 'Annex');"
+                    "if (t) t.click(); return false;", mine[0]))
+                r = b.execute_script(
+                    "return document.querySelector('.dcp-btn.dot[aria-label^=\"' + arguments[0] + '\"]').getBoundingClientRect().toJSON()",
+                    mine[0])
+                b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+                wait.until(lambda x: x.execute_script("return !!document.querySelector('.dcp-layer .dcp-btn:not(.dot)')"))
+                hits = b.execute_script(self.HIT_JS)
+                self.assert_hit_boxes(hits)
+                shown = " | ".join(h["label"] for h in hits)
+                for name in other:
+                    self.assertNotIn(name, shown)
+                # Each of this room's devices is shown, alone or in a count.
+                for name in mine:
+                    self.assertIn(name, shown)
+                if os.environ.get("DC_SHOTS") and mine is den:
+                    b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "phone-390-zoom-den-only.png"))
+
+    def test_a_tap_before_the_first_states_switches_nothing(self):
+        """Reviewer: a tap before the first state response treated "unknown"
+        as off and sent Turn on. Until a device's state is known its pin is
+        neutral ("checking"), a tap opens its sheet with no on/off action
+        and sends nothing, and the floor summary doesn't claim the lights
+        are off. When the states arrive the open sheet fills in and taps
+        behave as the legend says again."""
+        import threading
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = copy.deepcopy(self.doc)
+        floor = doc["floors"][0]["id"]
+        lamp = U()
+        doc["devices"].append({"id": lamp, "entity_id": "light.reading", "label": "Reading lamp", "icon": None,
+                               "kind": "light", "floor": floor, "counts_as": "inside", "in_floor_off": True,
+                               "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": lamp, "floor": floor, "x": 100, "y": 100})
+        self.ha.states["light.reading"] = {"state": "off", "attributes": {}}
+        self._republish(doc)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def held(*a, **k):
+            gate.wait(30)
+            return self.ha(*a, **k)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=held)
+        p.start()
+        self.addCleanup(p.stop)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))   # not _open_guest: the states are held
+        wait = WebDriverWait(b, 15)
+        dot = '.dcp-btn.dot[aria-label^="Reading lamp"]'
+        full = '.dcp-layer .dcp-btn:not(.dot)[aria-label^="Reading lamp"]'
+        rect = "return document.querySelector(arguments[0]).getBoundingClientRect().toJSON()"
+        wait.until(lambda x: x.execute_script("return !!document.querySelector(arguments[0])", dot))
+        self.assertEqual(b.execute_script("return document.getElementById('dc-plan').dataset.states"), "loading")
+        cls = b.execute_script("return document.querySelector(arguments[0]).className", dot).split()
+        self.assertIn("pending", cls)
+        self.assertNotIn("on", cls)
+        head = b.execute_script("return document.querySelector('.dcp-sum-head').textContent")
+        self.assertIn("Checking lights", head)
+        self.assertNotIn("All lights off", head)
+        self.assertFalse(b.execute_script("return document.querySelector('.dcp-floor-off').disabled"))
+        # Zoom into the room and tap the lamp: its sheet, no command.
+        r = b.execute_script(rect, dot)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        wait.until(lambda x: x.execute_script("return !!document.querySelector(arguments[0])", full))
+        self.assertIn("pending", b.execute_script("return document.querySelector(arguments[0]).className", full).split())
+        r = b.execute_script(rect, full)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Reading lamp")
+        panel = b.execute_script("return document.querySelector('.dcp-panel').textContent")
+        self.assertIn("Checking", panel)
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-panel .dcp-panel-btn, .dcp-panel .dcp-slider"))
+        time.sleep(1)
+        self.call.assert_not_called()
+        # The states arrive: the open sheet offers the action, and a tap on
+        # the (off) lamp turns it on as the legend says.
+        gate.set()
+        wait.until(lambda x: x.execute_script(self.STATES_READY_JS))
+        wait.until(lambda x: x.execute_script(
+            "return [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')].some(e => e.textContent.trim() === 'Turn on')"))
+        self.call.assert_not_called()
+        self.assertNotIn("pending", b.execute_script("return document.querySelector(arguments[0]).className", full).split())
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        wait.until(lambda x: not x.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+        r = b.execute_script(rect, full)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.reading"))
+
+
+    def _lamp_doc(self, entity, label, state):
+        """The fixture plus one plain light in Living, clear of the others."""
+        doc = copy.deepcopy(self.doc)
+        floor = doc["floors"][0]["id"]
+        lamp = U()
+        doc["devices"].append({"id": lamp, "entity_id": entity, "label": label, "icon": None,
+                               "kind": "light", "floor": floor, "counts_as": "inside", "in_floor_off": True,
+                               "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": lamp, "floor": floor, "x": 100, "y": 100})
+        self.ha.states[entity] = {"state": state, "attributes": {}}
+        return doc, lamp
+
+    RECT_JS = "return document.querySelector(arguments[0]).getBoundingClientRect().toJSON()"
+    EXISTS_JS = "return !!document.querySelector(arguments[0])"
+    CLASSES_JS = "return document.querySelector(arguments[0]).className.split(' ')"
+    PANEL_BUTTONS = ".dcp-panel .dcp-panel-btn, .dcp-panel .dcp-slider"
+
+    def _tap_pin(self, b, wait, label):
+        """Zoom into the room under the light's dot (if not zoomed yet) and
+        tap its pin. Returns the pin's selector."""
+        dot = '.dcp-btn.dot[aria-label^="%s"]' % label
+        full = '.dcp-layer .dcp-btn:not(.dot)[aria-label^="%s"]' % label
+        if not b.execute_script(self.EXISTS_JS, full):
+            wait.until(lambda x: x.execute_script(self.EXISTS_JS, dot))
+            r = b.execute_script(self.RECT_JS, dot)
+            b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+            wait.until(lambda x: x.execute_script(self.EXISTS_JS, full))
+        r = b.execute_script(self.RECT_JS, full)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        return full
+
+    def _close_panel(self, b, wait):
+        from selenium.webdriver.common.by import By
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        wait.until(lambda x: not x.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+
+    def test_a_failed_first_states_read_leaves_devices_unactionable(self):
+        """Reviewer: a failed first states request turned "Checking…" into
+        Off with a Turn on button. With no known state a failed read leaves
+        the device unactionable: the open sheet says "Not responding right
+        now" with no on/off action, the pin stays neutral, nothing is sent,
+        and the normal poll retries."""
+        import threading
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        from .ha_client import HAError
+        doc, _ = self._lamp_doc("light.reading", "Reading lamp", "off")
+        self._republish(doc)
+        gate, mode = threading.Event(), {"fail": True}
+        self.addCleanup(gate.set)
+
+        def held(*a, **k):
+            gate.wait(30)
+            if mode["fail"]:
+                raise HAError("down")
+            return self.ha(*a, **k)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=held)
+        p.start()
+        self.addCleanup(p.stop)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))   # not _open_guest: the states are held
+        wait = WebDriverWait(b, 15)
+        pin = self._tap_pin(b, wait, "Reading lamp")
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Reading lamp")
+        self.assertIn("Checking", b.execute_script("return document.querySelector('.dcp-panel').textContent"))
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        # The read fails (HA isn't answering: the states route says 502).
+        gate.set()
+        wait.until(lambda x: x.execute_script("return document.getElementById('dc-plan').dataset.states === 'down'"))
+        wait.until(lambda x: "Not responding" in x.execute_script(
+            "return (document.querySelector('.dcp-panel') || {}).textContent || ''"))
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        self.assertIn("pending", b.execute_script(self.CLASSES_JS, pin))
+        self.assertNotIn("on", b.execute_script(self.CLASSES_JS, pin))
+        head = b.execute_script("return document.querySelector('.dcp-sum-head').textContent")
+        self.assertNotIn("All lights off", head)
+        # A tap on the pin now says so and sends nothing.
+        self._close_panel(b, wait)
+        self._tap_pin(b, wait, "Reading lamp")
+        time.sleep(1)
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        self.call.assert_not_called()
+        # HA answers again: the normal poll picks it up and taps work.
+        mode["fail"] = False
+        WebDriverWait(b, 20).until(lambda x: x.execute_script(self.STATES_READY_JS))
+        self.assertNotIn("pending", b.execute_script(self.CLASSES_JS, pin))
+        self.call.assert_not_called()
+        if b.find_elements(By.CSS_SELECTOR, ".dcp-panel"):
+            self._close_panel(b, wait)
+        self._tap_pin(b, wait, "Reading lamp")
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.reading"))
+
+    def test_a_late_states_response_for_an_old_plan_is_dropped(self):
+        """Reviewer: a late states response for revision N filled revision
+        N+1's cache and marked it ready. Hold N's read, publish N+1 with the
+        same device ID bound to another entity, let the page load N+1, then
+        release N's response: the device stays unknown, the page isn't
+        ready and a tap sends nothing. When N+1's states arrive, taps work
+        on the new entity."""
+        import threading
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc, lamp = self._lamp_doc("light.reading", "Reading lamp", "on")   # on, not dimmable: a tap would switch it off
+        old_rev = self._republish(doc).revision
+        rebound = copy.deepcopy(doc)
+        dev = next(d for d in rebound["devices"] if d["id"] == lamp)
+        dev["entity_id"], dev["label"] = "light.rebound", "Rebound lamp"
+        self.ha.states["light.rebound"] = {"state": "off", "attributes": {}}
+        gate_old, gate_new, old_answered = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(gate_old.set)
+        self.addCleanup(gate_new.set)
+
+        def held(ids, *a, **k):
+            ids = list(ids)
+            if "light.reading" in ids:
+                gate_old.wait(30)
+                try:
+                    return self.ha(ids, *a, **k)
+                finally:
+                    old_answered.set()
+            if "light.rebound" in ids:
+                gate_new.wait(30)
+            return self.ha(ids, *a, **k)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=held)
+        p.start()
+        self.addCleanup(p.stop)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))   # not _open_guest: the states are held
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script(self.EXISTS_JS, '.dcp-btn.dot[aria-label^="Reading lamp"]'))
+        # N+1 is published; a second states request (for N) gets the 409 and
+        # the page loads N+1 while N's first read is still out.
+        new_rev = self._republish(rebound).revision
+        self.assertGreater(new_rev, old_rev)
+        b.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+        wait.until(lambda x: x.execute_script(self.EXISTS_JS, '.dcp-btn[aria-label^="Rebound lamp"]'))
+        # N's response lands now.
+        gate_old.set()
+        self.assertTrue(old_answered.wait(10))
+        time.sleep(1.5)
+        root = b.execute_script("const r = document.getElementById('dc-plan'); return [r.dataset.states, r.dataset.statesRev || null]")
+        self.assertEqual(root, ["loading", None])
+        pin = self._tap_pin(b, wait, "Rebound lamp")
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Rebound lamp")
+        self.assertIn("pending", b.execute_script(self.CLASSES_JS, pin))
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        time.sleep(1)
+        self.call.assert_not_called()
+        # N+1's states arrive: the sheet offers the new entity's action.
+        gate_new.set()
+        wait.until(lambda x: x.execute_script(self.STATES_READY_JS))
+        self.assertEqual(b.execute_script("return document.getElementById('dc-plan').dataset.statesRev"), str(new_rev))
+        wait.until(lambda x: x.execute_script(
+            "return [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')].some(e => e.textContent.trim() === 'Turn on')"))
+        self.call.assert_not_called()
+        self._close_panel(b, wait)
+        self._tap_pin(b, wait, "Rebound lamp")
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.rebound"))
+
+class GuestBrowserTestLoadsTests(TestCase):
+    """Every guest browser test loads the page through _open_guest (which
+    waits for the first states), except the one that holds them back."""
+
+    def test_guest_page_loads_go_through_the_helper(self):
+        src = open(__file__, encoding="utf-8").read()
+        body = src.split("class GuestPhoneBrowserTests", 1)[1].split("class GuestBrowserTestLoadsTests", 1)[0]
+        raw = [ln.strip() for ln in body.splitlines() if 'reverse("device_control")' in ln and ".get(" in ln]
+        helper = [ln for ln in raw if "states are held" not in ln]
+        self.assertEqual(len(helper), 1, raw)   # _open_guest itself; the rest hold the states on purpose
+        self.assertGreaterEqual(len(raw), 2, raw)

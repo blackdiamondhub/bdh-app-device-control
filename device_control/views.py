@@ -10,6 +10,7 @@ Provides:
 import json
 import logging
 
+from bdh_sdk import is_admin
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_POST
@@ -24,6 +25,8 @@ from .ha_client import (
     get_all_states,
     get_entity_states,
 )
+from .plan import reach as plan_reach
+from .plan import store as plan_store
 from .scenes import activate_scene, get_scenes
 
 logger = logging.getLogger(__name__)
@@ -54,9 +57,49 @@ SERVICE_MAP = {
 }
 
 
+def _catalog_ids_for_guests():
+    """The catalog entities these pre-plan routes may touch: everything in
+    the catalog except what a published floor plan binds (the plan route
+    owns those; see plan.store.old_route_ids)."""
+    return plan_store.old_route_ids(get_all_entity_ids())
+
+
+
+def plan_tabs(tabs, doc):
+    """The tabs to show with ``doc`` (the plan guests see) on the Lights
+    tab. See :func:`plan.reach.tabs_for`: a card whose entity the plan
+    binds is hidden on every tab, and a tab left empty goes away."""
+    return plan_reach.tabs_for(tabs, doc)
+
+
 def device_control_view(request):
-    """Render the device control page shell with tab definitions."""
-    return render(request, "device_control/device_control.html", {"tabs": TABS})
+    """Render the device control page shell with tab definitions. With a
+    published floor plan the Lights tab shows the plan (plan-view.js, never
+    the editor) and the page opens on it. An admin's ``?plan_preview=1``
+    shows the draft the same way, published or not, with the tabs guests
+    would get if it were published."""
+    preview = request.GET.get("plan_preview") == "1" and is_admin(request)
+    # One read of the published plan: the tabs, the plan and the shell's
+    # fingerprint all come from this snapshot, so a publish landing
+    # mid-request can't pair one plan's tabs with another's fingerprint.
+    pub = plan_store.published()
+    shown = plan_store.ensure_draft().doc if preview else (pub.doc if pub else None)
+    tabs = plan_tabs(TABS, shown)
+    show_plan = shown is not None
+    return render(request, "device_control/device_control.html", {
+        "tabs": tabs,
+        "initial_tab": "lights" if show_plan else tabs[0]["key"],
+        "plan_published": pub is not None,
+        "plan_preview": preview,
+        "show_plan": show_plan,
+        "tabs_sig": "" if preview else _tabs_sig(pub),
+    })
+
+
+def _tabs_sig(pub):
+    """The guest tab shell's fingerprint for the published-plan snapshot
+    ``pub`` (or None; see plan.reach.tabs_signature)."""
+    return plan_reach.tabs_signature(TABS, pub.doc if pub else None)
 
 
 def device_control_scenes(request):
@@ -93,12 +136,16 @@ def device_control_states(request):
 
     Returns JSON: { entity_id: { state, friendly_name, current_position? } }
     """
-    all_ids = get_all_entity_ids()
+    # The entity list and the X-DC-Tabs fingerprint from one snapshot.
+    pub = plan_store.published()
+    all_ids = plan_store.old_route_ids(get_all_entity_ids(), pub)
     try:
         raw_states = get_entity_states(all_ids)
     except HA_ERRORS as exc:
         logger.warning("States fetch failed: %s", exc)
-        return JsonResponse({"error": str(exc)}, status=502)
+        response = JsonResponse({"error": str(exc)}, status=502)
+        response["X-DC-Tabs"] = _tabs_sig(pub)
+        return response
 
     result = {}
     for eid, data in raw_states.items():
@@ -120,7 +167,9 @@ def device_control_states(request):
             entry["supported_color_modes"] = color_modes
         result[eid] = entry
 
-    return JsonResponse(result)
+    response = JsonResponse(result)
+    response["X-DC-Tabs"] = _tabs_sig(pub)
+    return response
 
 
 @require_POST
@@ -138,21 +187,22 @@ def device_control_action(request):
     except (json.JSONDecodeError, ValueError):
         return JsonResponse({"error": "Invalid JSON"}, status=400)
 
-    entity_id = body.get("entity_id", "")
-    action = body.get("action", "")
-    device_type = body.get("type", "")
+    entity_id = body.get("entity_id", "") if isinstance(body, dict) else ""
+    action = body.get("action", "") if isinstance(body, dict) else ""
 
-    # Validate entity is in our config
-    allowed = get_all_entity_ids()
-    if entity_id not in allowed:
+    # Validate entity is in our config (and not owned by a published floor plan)
+    allowed = _catalog_ids_for_guests()
+    if not isinstance(entity_id, str) or entity_id not in allowed:
         return JsonResponse({"error": "Entity not allowed"}, status=403)
 
-    # Look up the service call
+    # The service domain comes from the authorised entity, never from the
+    # request's "type" (a light id with type "switch" mustn't reach switch.*).
+    device_type = entity_id.split(".", 1)[0]
     type_map = SERVICE_MAP.get(device_type)
     if not type_map:
         return JsonResponse({"error": f"Unknown device type: {device_type}"}, status=400)
 
-    service_info = type_map.get(action)
+    service_info = type_map.get(action) if isinstance(action, str) else None
     if not service_info:
         return JsonResponse({"error": f"Unknown action: {action}"}, status=400)
 
@@ -160,14 +210,17 @@ def device_control_action(request):
 
     # Pass brightness for light dimming
     extra_data = None
-    if device_type == "light" and action == "on":
-        brightness = body.get("brightness")
-        if brightness is not None:
-            extra_data = {"brightness": int(brightness)}
-    elif device_type == "cover" and action == "set_position":
-        position = body.get("position")
-        if position is not None:
-            extra_data = {"position": int(position)}
+    try:
+        if device_type == "light" and action == "on":
+            brightness = body.get("brightness")
+            if brightness is not None:
+                extra_data = {"brightness": max(0, min(255, int(brightness)))}
+        elif device_type == "cover" and action == "set_position":
+            position = body.get("position")
+            if position is not None:
+                extra_data = {"position": max(0, min(100, int(position)))}
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "Invalid value"}, status=400)
 
     try:
         success, error = call_service(domain, service, entity_id, extra_data=extra_data)

@@ -1,0 +1,155 @@
+{
+ "commit": "13b95a8e4402754b1bf46444d3e2e6bd097e8cfd",
+ "files": {
+  "LICENSE": {
+   "sha256": "5a44c323a3354a8757b6654f458ccd388887aa946d2c288e83964c6b438223d8",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/LICENSE"
+  },
+  "NOTICE": {
+   "sha256": "8c026e3a4fac8eb810b2a8ff745986c4fc0572a1b60673cd61fe5afae0770f8a",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/NOTICE"
+  },
+  "THIRD_PARTY_NOTICES.md": {
+   "sha256": "c69ebceadcad189cf0112523ffa44e1782afc0357ddf1c5bbdff24dcdc6effc3",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/THIRD_PARTY_NOTICES.md"
+  },
+  "css/app.css": {
+   "sha256": "3830de0b3442dced35e157478767199620243a223f3d55f8333c71e9c53fe77c",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/public/css/app.css"
+  },
+  "defaults/boundaries.json": {
+   "sha256": "1bc047aa45a823f57a18d2dde134f146dbebfc5345a176c7ab7e03d64339bedb",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/defaults/boundaries.json"
+  },
+  "defaults/controls.json": {
+   "sha256": "6cd66eaca252a1d4a01ee2ba6f0d7463e8c71ea1c17c7f0eb28b262385322c7f",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/defaults/controls.json"
+  },
+  "defaults/flooring.json": {
+   "sha256": "fe29a40c9eefdcf6344ce9a72b1c9599cec8dd478d726abb403b6448c6dc3313",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/defaults/flooring.json"
+  },
+  "defaults/library.json": {
+   "sha256": "0a8fd821f9db6bf637bf78110b3014c139a35f2e0acfcce9a679161b596521ec",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/defaults/library.json"
+  },
+  "defaults/themes.json": {
+   "sha256": "2656adf10a01d6fba90ad8969f9bf3581b7e872121967834f957e2d2646ce18f",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/defaults/themes.json"
+  },
+  "js/annotations.js": {
+   "sha256": "56a14ae96407193be0c74ed948df9ff7306c9ad2694cc19e2cc24060e3667d8e",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/annotations.js"
+  },
+  "js/canvas.js": {
+   "sha256": "5b0592804d7b9a243e61dfe232baaff2e82e40e26f777cc4d2d466ef1684abe6",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/public/js/canvas.js"
+  },
+  "js/controls.js": {
+   "sha256": "de51fedca7c5ab9dfb3d9516307e40653f6eb2eb185fa39fbb01018dc8b0d1b6",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/controls.js"
+  },
+  "js/flooring.js": {
+   "sha256": "797df0872b4902cc3e4bd20e88970f45288645b2f958be82d961076571759f8e",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/flooring.js"
+  },
+  "js/input-actions.js": {
+   "sha256": "27d511bc186a53fd8e5359a04aff0c23b3d961f9e844e4e8e356f82790c34e41",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/input-actions.js"
+  },
+  "js/light-canvas.js": {
+   "sha256": "3d6927eee6d5376f03e334cf2165f01dc708e4bc48b7508e04afcfc67eccaab8",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/light-canvas.js"
+  },
+  "js/lighting.js": {
+   "sha256": "03f344f1e7521fbf7c3bae4e94c25a8b8dbe018c66d1136c73d3a51c7608d99c",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/lighting.js"
+  },
+  "js/main.js": {
+   "sha256": "c3dfbf3a60532faaba7bedbb619de2af4035c47b1a0260a690e5271bd46cbac7",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/public/js/main.js"
+  },
+  "js/notes-ui.js": {
+   "sha256": "8a314efac9f12e68b96f62a6ad3e08ac21f02505ea273f87dab8410f0eb5ead2",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/public/js/notes-ui.js"
+  },
+  "js/panels-extra.js": {
+   "sha256": "7592605bd98dcf1f8961c1282b0283ce771a46260fe67a09e3bb3ca3167cc6cb",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/public/js/panels-extra.js"
+  },
+  "js/panels.js": {
+   "sha256": "a3192537a4512ea0aaa2c2e20d0ea29a45897e1cc0c828f33dd3c7551d64971c",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/public/js/panels.js"
+  },
+  "js/plan-scene.js": {
+   "sha256": "67656b04c69b003e43de9f377e04293984b7d34ffe9f8833e61c48c2c5231b60",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/lib/plan-scene.js"
+  },
+  "js/project-merge.js": {
+   "sha256": "d1bb3926773fa4fa11e9a941fa14a4ab75a18577d135db7e849e8894c345c9c6",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/project-merge.js"
+  },
+  "js/quality.js": {
+   "sha256": "8512a803f224faeb3bf33cdc6bfcf10a67774e5f7fe7e1bedd7bae38db367da6",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/quality.js"
+  },
+  "js/room-identity.js": {
+   "sha256": "133c0fb3d5f1fe4d1e736af75cb2c5be3dd6e7cd1717a765f04611218e39abee",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/room-identity.js"
+  },
+  "js/shapes.js": {
+   "sha256": "97054ee76e09647da7528f42d05cf19b4a07b53d44ffd52aaf95ba5383c0b3bc",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/shapes.js"
+  },
+  "js/store.js": {
+   "sha256": "047eec6b4a8902e664819db6c1c97d85e45d96a454ca2f2c18e584770c145eb1",
+   "status": "modified",
+   "upstream": "floorplan_studio/app/public/js/store.js"
+  },
+  "js/sun.js": {
+   "sha256": "0d91364fdf2cdc97403ed3a7a5ab976074dce7fad272c29275ed19f3e689dc7b",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/sun.js"
+  },
+  "js/ui-navigation.js": {
+   "sha256": "4575237dac71777ae83a8152405e07ac0cb4ff80b85fd7c8e0f8ac2909c8c7a1",
+   "status": "unchanged",
+   "upstream": "floorplan_studio/app/lib/ui-navigation.js"
+  }
+ },
+ "note": "sha256 of each upstream file at the pinned commit (LF line endings). Checked by test_plan.ForkInventoryTests.",
+ "ours": [
+  "FORK.md",
+  "css/bdh-editor.css",
+  "js/api.js",
+  "js/bdh-adapter.js",
+  "js/bdh-editor.js",
+  "js/bdh-shell.js"
+ ],
+ "repo": "https://github.com/karthikbabuks/floorplan-studio"
+}

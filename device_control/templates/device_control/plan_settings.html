@@ -1,0 +1,68 @@
+{% extends 'hub_settings/_layout.html' %}
+{% load static %}
+
+{% block title %}Floor plan · Settings{% endblock %}
+
+{% block extra_head %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'device_control/plan/plan-settings.css' %}">
+{% endblock %}
+
+{% block section %}
+<a class="fps-back" href="#" data-bdh-nav="hub_settings_app" data-bdh-args='["device_control"]'>‹ Controls settings</a>
+
+<div id="fp-settings" data-tz="{{ tz }}"
+     data-status-url="{% url 'device_control_plan_status' %}"
+     data-editor-url="{% url 'device_control_plan_editor' %}"
+     data-restore-url="{% url 'device_control_plan_restore' %}"
+     data-discard-url="{% url 'device_control_plan_discard' %}"
+     data-remove-url="{% url 'device_control_plan_remove' %}"
+     data-export-url="{% url 'device_control_plan_export' %}"
+     data-import-url="{% url 'device_control_plan_import' %}">
+  {% csrf_token %}
+  <div class="hst-note bad" id="fp-msg" role="alert" hidden></div>
+
+  <div class="hst-card fp-card">
+    <h3>Floor plan</h3>
+    <div class="fp-body">
+    <div class="fp-st" id="fp-st-pub"><span class="fp-dot"></span><b id="fp-status">Loading…</b><small id="fp-status-meta"></small></div>
+    <div class="fp-st" id="fp-st-draft" hidden><span class="fp-dot lit"></span><b>Draft with changes</b><small id="fp-draft-meta"></small></div>
+    <div class="fp-row fp-wide">
+      <a class="fp-btn pri" id="fp-open" href="{% url 'device_control_plan_editor' %}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/></svg>Open editor</a>
+      <button type="button" class="fp-btn dng" id="fp-discard" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>Discard draft</button>
+    </div>
+    <div class="fp-phone fp-big">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/></svg>
+      <span>Edit on a computer or tablet<small>The floor plan editor needs a bigger screen.</small></span>
+    </div>
+    <p class="fp-note">Guests see the published plan on the Lights tab. Only you see the draft.</p>
+
+    <div class="fp-hr"></div>
+    <div class="fp-sech">History</div>
+    <div id="fp-history"></div>
+    <p class="fp-note fp-wide" id="fp-history-note">Restore copies that version into your draft. Guests keep the current plan until you publish.</p>
+
+    <div class="fp-wide">
+      <div class="fp-hr"></div>
+      <div class="fp-sech">Backup</div>
+      <div class="fp-row">
+        <a class="fp-btn" id="fp-download" href="{% url 'device_control_plan_export' %}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Download plan</a>
+        <button type="button" class="fp-btn" id="fp-import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V9M7 14l5-5 5 5M5 4h14"/></svg>Import plan…</button>
+        <input type="file" id="fp-import-file" accept=".zip,application/zip" hidden>
+      </div>
+      <p class="fp-note">Download is a zip of the plan and its tracing photos. Import replaces the draft; publish it when it looks right.</p>
+
+      <div class="fp-hr"></div>
+      <div class="fp-row">
+        <button type="button" class="fp-btn dng" id="fp-remove"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>Remove floor plan</button>
+        <span class="fp-note">Guests go back to the list of lights. The draft and history are kept.</span>
+      </div>
+    </div>
+    </div>
+  </div>
+</div>
+
+{{ status|json_script:"fp-initial-status" }}
+{{ history|json_script:"fp-initial-history" }}
+<script src="{% static 'device_control/plan/plan-settings.js' %}"></script>
+{% endblock %}
