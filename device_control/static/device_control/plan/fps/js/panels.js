@@ -1,6 +1,7 @@
 /* Modified by BlackDiamondHub (see ../FORK.md): confirmations use the BDH
- * dialog, the theme picker is optional, pickEntity is exported, and the
- * inspector hands single selections to BDHEditor.inspector. */
+ * dialog, the theme picker is optional, pickEntity is exported, the
+ * inspector hands single selections to BDHEditor.inspector, and a room's
+ * size and position fields go through Canvas.setRoomRect. */
 /* Chrome: floor tabs, the library palette, the property inspector and the
  * modals (entity picker, library editor, theme editor, import, export).
  *
@@ -822,13 +823,19 @@ window.Panels = (function () {
 
     if (room.shape === 'rect') {
       const r = room.rect;
+      /* BDH: through Canvas.setRoomRect, so typed numbers move the room's
+       * doors, windows and contents with it like a drag does. */
+      const put = (i, v, what) => Store.mutate(() => {
+        const next = room.rect.slice(); next[i] = v;
+        if (window.Canvas && Canvas.setRoomRect) Canvas.setRoomRect(floor, room, next); else room.rect = next;
+      }, what);
       box.appendChild(h('div', { class: 'field row' },
-        h('div', {}, h('label', {}, 'x'), numInput(r[0], (v) => Store.mutate(() => { room.rect[0] = v ?? 0; }, 'room x'))),
-        h('div', {}, h('label', {}, 'y'), numInput(r[1], (v) => Store.mutate(() => { room.rect[1] = v ?? 0; }, 'room y'))),
+        h('div', {}, h('label', {}, 'x'), numInput(r[0], (v) => put(0, v ?? 0, 'room x'))),
+        h('div', {}, h('label', {}, 'y'), numInput(r[1], (v) => put(1, v ?? 0, 'room y'))),
       ));
       box.appendChild(h('div', { class: 'field row' },
-        h('div', {}, h('label', {}, 'width'), numInput(r[2], (v) => Store.mutate(() => { room.rect[2] = v || 0.5; }, 'room w'))),
-        h('div', {}, h('label', {}, 'height'), numInput(r[3], (v) => Store.mutate(() => { room.rect[3] = v || 0.5; }, 'room h'))),
+        h('div', {}, h('label', {}, 'width'), numInput(r[2], (v) => put(2, v || 0.5, 'room w'))),
+        h('div', {}, h('label', {}, 'height'), numInput(r[3], (v) => put(3, v || 0.5, 'room h'))),
       ));
     } else {
       box.appendChild(h('p', { class: 'hint' }, `Hand-drawn outline, ${room.points.length} points. Drag the handles on the plan to reshape.`));

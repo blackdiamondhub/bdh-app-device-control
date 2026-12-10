@@ -551,7 +551,10 @@ window.BDHAdapter = (function () {
         const pts = fpsPoints(ro.r);
         const edges = fpsEdges(pts);
         const fe = (op.edge !== undefined && op.edge !== null) ? edges.find((e) => e.index === op.edge) : edges.find((e) => e.wall === op.wall);
-        if (!fe) continue;
+        // BDH: an opening that can't be placed is refused, never dropped:
+        // saving would lose a window (and the shade bound to it) silently.
+        const roomName = ro.r.name || 'a room';
+        if (!fe) throw new Problem(`A door or window in "${roomName}" is on a wall the room no longer has. Undo the last change, or delete the door or window and add it again.`);
         const w = Number(op.w) || 2.5;
         const c = fpsPointOn(fe, (Number(op.at) || 0) + w / 2);
         const cIn = [c[0] * IN, c[1] * IN];
@@ -562,7 +565,7 @@ window.BDHAdapter = (function () {
           const t = ((cIn[0] - s.from.x) * dx + (cIn[1] - s.from.y) * dy) / ll;
           if (t >= -1e-6 && t <= 1 + 1e-6) { hit = s; break; }
         }
-        if (!hit) continue;
+        if (!hit) throw new Problem(`A door or window in "${roomName}" is no longer on its wall. Undo the last change, or move the door or window back onto the wall.`);
         const e = hit.e, v1 = vById.get(e.v1), v2 = vById.get(e.v2);
         const L = Math.hypot(v2.x - v1.x, v2.y - v1.y);
         const ux = (v2.x - v1.x) / L, uy = (v2.y - v1.y) / L;

@@ -28,22 +28,32 @@ and that this list and the manifest agree.
 
 - `js/main.js`: no live-update stream (`api/project/stream`), sun, lighting,
   logic, dashboard, import/export, help, theme or benchmark controls. Saves
-  go to the BDH draft; a stale save (409) is reported, not merged.
+  go to the BDH draft; a stale save (409) is reported, not merged. Autosave
+  waits while a drag is in progress and runs when it commits or is dropped.
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
-  hook) and `pickEntity` exported for the BDH link button.
+  hook) and `pickEntity` exported for the BDH link button. A rectangle
+  room's x, y, width and height fields go through `Canvas.setRoomRect`, so
+  they follow the same rules as dragging.
 - `js/canvas.js`: after the upstream align snap, dragged furniture calls
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
   Moving a room, item or group follows the pointer on both axes (grid snap
   per axis; Shift constrains to one axis); the upstream axis latch is kept
   for corner drags only, and its diagonal latch now lets go. A room that
   moves (drag, group drag, arrow keys, align) carries its doors and windows
-  with it; upstream left them behind on straight walls. When the board grows
+  with it, and the pins and furniture whose centre is inside it; upstream
+  left them behind. A corner drag keeps each door and window where it is in
+  the house, slides one that no longer fits onto its wall, and stops before
+  a wall gets shorter than a door or window on it. Pointer positions are
+  read against the painted frame only (upstream mixed in the next frame's
+  projection while a paint was pending). `busy()` and `holdSave` hold
+  autosave while a drag is in progress. When the board grows
   left or up to take in something moved past the origin, the scroll moves
   with it so the drawing stays put under the pointer. Fit frames
   the floor's content, or a 40 by 30 ft patch at the origin on an empty
   floor, at no more than 2x, in the part of the pane the tablet's floating
-  palette and inspector leave uncovered, and every floor switch fits.
+  palette and inspector leave uncovered (however narrow), and every floor
+  switch fits.
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
 - `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
@@ -63,11 +73,13 @@ and that this list and the manifest agree.
 - `js/bdh-adapter.js`: converts between the BDH plan document and the
   Floorplan Studio project, and trims the library to the device types and
   the doors and windows a BDH plan can hold (`filterLibrary`,
-  `filterBoundaries`).
+  `filterBoundaries`). A door or window it can't place on a wall is
+  refused with a message, never dropped.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check, device fields,
   icon picker.
 - `js/bdh-shell.js`: the editor frame (floor tabs, left rail, Floors window,
-  trace photo, wall-screen marker, Snap menu, status bar, item toolbar).
+  trace photo, wall-screen marker, Snap menu, status bar, item toolbar). Its
+  handle drags hold autosave until they finish.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer.

@@ -2798,13 +2798,14 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     @staticmethod
     def drag_doc():
         """One floor: a 20 x 15 ft room with a window and a door, a 10 x 10 ft
-        room beside it, a light pin, a sofa and the wall-screen marker."""
+        room beside it, a light pin and a sofa inside the big room, a second
+        pin and a stool outside both rooms, and the wall-screen marker."""
         fl = U()
         pts = {"a": (0, 0), "b": (240, 0), "c": (240, 180), "d": (0, 180),
                "e": (360, 0), "f": (480, 0), "g": (480, 120), "h": (360, 120)}
         v = {k: U() for k in pts}
         e = {k: U() for k in ("ab", "bc", "cd", "da", "ef", "fg", "gh", "he")}
-        ra, rb, lamp = U(), U(), U()
+        ra, rb, lamp, porch = U(), U(), U(), U()
         return {
             "schema_version": 1,
             "floors": [{"id": fl, "name": "Main floor", "order": 1, "kind": "indoor", "wall_screen": {"x": 420, "y": 60}}],
@@ -2823,11 +2824,18 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                  "hinge": "end", "swing": "right", "opens_into": ra, "device": None},
             ],
             "furniture": [{"id": U(), "floor": fl, "kind": "sofa", "x": 100, "y": 100, "w": 60, "h": 30,
+                           "rotation": 0, "mirror": False},
+                          # Outside every room: a room move leaves it alone.
+                          {"id": U(), "floor": fl, "kind": "sofa", "x": 300, "y": 160, "w": 24, "h": 24,
                            "rotation": 0, "mirror": False}],
             "devices": [{"id": lamp, "entity_id": "light.drag_lamp", "label": "Lamp", "icon": "ceiling",
                          "kind": "light", "floor": fl, "counts_as": "inside", "in_floor_off": True,
+                         "hidden": False, "in_more_controls": False},
+                        {"id": porch, "entity_id": "light.drag_porch", "label": "Porch", "icon": "ceiling",
+                         "kind": "light", "floor": fl, "counts_as": "inside", "in_floor_off": True,
                          "hidden": False, "in_more_controls": False}],
-            "pins": [{"id": U(), "device": lamp, "floor": fl, "x": 60, "y": 60}],
+            "pins": [{"id": U(), "device": lamp, "floor": fl, "x": 60, "y": 60},
+                     {"id": U(), "device": porch, "floor": fl, "x": 300, "y": 240}],
         }
 
     GRAB_JS = """
@@ -2845,7 +2853,8 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             if (hits(s, (el) => el.dataset && el.dataset.room === String(r.id))) { at = s; break search; }
           }
         } else if (kind === 'pin' || kind === 'furniture') {
-          const it = f.items.find((x) => kind === 'pin' ? x.entity === 'light.drag_lamp' : x.kind === 'furniture');
+          const it = kind === 'pin' ? f.items.find((x) => x.entity === 'light.drag_lamp')
+            : f.items.filter((x) => x.kind === 'furniture').sort((p, q) => q.props.w - p.props.w)[0];
           pos = [it.at.slice()];
           const c = kind === 'pin' ? it.at : [it.at[0] + it.props.w / 2, it.at[1] + it.props.h / 2];
           const s = Canvas.screenOf(c[0], c[1]);
@@ -2865,7 +2874,12 @@ class EditorBrowserTests(StaticLiveServerTestCase):
           clipped = pos.filter((p) => { const s = Canvas.screenOf(p[0], p[1]);
             return s.x < b.left - .5 || s.x > b.right + .5 || s.y < b.top - .5 || s.y > b.bottom + .5; });
         }
-        return {pos, at, px, doc, clipped, scr: pos ? Canvas.screenOf(pos[0][0], pos[0][1]) : null};
+        let wsbox = null;
+        if (kind === 'wall screen') {
+          const el = document.querySelector('.xh.ws');
+          if (el) { const r = el.getBoundingClientRect(); wsbox = [r.left, r.top, r.width, r.height]; }
+        }
+        return {pos, at, px, doc, clipped, wsbox, scr: pos ? Canvas.screenOf(pos[0][0], pos[0][1]) : null};
     """
 
     def _mouse(self, kind, x, y, buttons=1):
@@ -2960,6 +2974,372 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                     g2 = self.browser.execute_script(self.GRAB_JS, kind)
                     self.assertEqual(g0["pos"], g2["pos"])
                     self.assertEqual(g0["doc"], g2["doc"])
+
+    # ---- Review round on 8accdc5: contents, corners, paints, saves, narrow Fit ----
+
+    CONTENTS_JS = """
+        const f = Store.floor();
+        const great = f.rooms.find((r) => r.name === 'Great room'), den = f.rooms.find((r) => r.name === 'Den');
+        const pin = (e) => f.items.find((x) => x.entity === e);
+        const furn = f.items.filter((x) => x.kind === 'furniture').sort((p, q) => q.props.w - p.props.w);
+        return {room: PlanScene.roomPoints(great)[0], den: PlanScene.roomPoints(den)[0],
+                lamp: pin('light.drag_lamp').at.slice(), porch: pin('light.drag_porch').at.slice(),
+                sofa: furn[0].at.slice(), stool: furn[1].at.slice(),
+                ids: {great: great.id, den: den.id, porch: pin('light.drag_porch').id}};
+    """
+
+    def _contents(self):
+        return self.browser.execute_script(self.CONTENTS_JS)
+
+    def _assert_carried(self, c0, c1, riders, still, label):
+        """Everything in `riders` moved by the Great room's own delta; everything in `still` stayed put."""
+        dx, dy = c1["room"][0] - c0["room"][0], c1["room"][1] - c0["room"][1]
+        msg = "%s: %r -> %r" % (label, c0, c1)
+        self.assertGreater(abs(dx) + abs(dy), 0.4, "the room didn't move: " + msg)
+        for k in riders:
+            self.assertAlmostEqual(c1[k][0] - c0[k][0], dx, 3, "%s didn't ride with the room: %s" % (k, msg))
+            self.assertAlmostEqual(c1[k][1] - c0[k][1], dy, 3, "%s didn't ride with the room: %s" % (k, msg))
+        for k in still:
+            self.assertAlmostEqual(c1[k][0], c0[k][0], 3, "%s moved: %s" % (k, msg))
+            self.assertAlmostEqual(c1[k][1], c0[k][1], 3, "%s moved: %s" % (k, msg))
+        return dx, dy
+
+    def test_a_room_carries_the_pins_and_furniture_inside_it(self):
+        """bdh-ux: a moved room left its ceiling light and sofa behind. A pin
+        or a piece of furniture whose centre is inside the room keeps its
+        offset from the room through a mouse drag, the arrow keys and a
+        group drag, and undo puts all of it back; ones outside stay put
+        (unless they are part of the group)."""
+        d = store.ensure_draft()
+        store.save_draft(self.drag_doc(), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        inside, outside = ("lamp", "sofa"), ("porch", "stool", "den")
+        with self.subTest(path="mouse drag and undo"):
+            self.browser.execute_script("Store.select(null)")
+            time.sleep(0.2)
+            c0 = self._contents()
+            g0 = self.browser.execute_script(self.GRAB_JS, "room")
+            self._shot("b2-e-1440-room-drag-with-contents-before.png")
+            self._drag(g0["at"], [(5 * g0["px"], 0), (0, 3 * g0["px"])])
+            self.browser.execute_script("Store.select(null)")
+            time.sleep(0.3)
+            self._shot("b2-e-1440-room-drag-with-contents-after.png")
+            c1 = self._contents()
+            dx, dy = self._assert_carried(c0, c1, inside, outside, "mouse drag")
+            self.assertLessEqual(abs(dx - 5), 0.51)
+            self.assertLessEqual(abs(dy - 3), 0.51)
+            self.browser.execute_script("Store.undo()")
+            self.assertEqual(self._contents(), c0, "undo didn't put the room and its contents back")
+        with self.subTest(path="arrow keys and undo"):
+            c0 = self._contents()
+            self.browser.execute_script(
+                "Store.select('room', arguments[0]); Canvas.nudgePosition(2, 0); Canvas.nudgePosition(0, -1.5);",
+                c0["ids"]["great"])
+            c1 = self._contents()
+            dx, dy = self._assert_carried(c0, c1, inside, outside, "arrow keys")
+            self.assertAlmostEqual((dx, dy)[0], 2, 3)
+            self.assertAlmostEqual((dx, dy)[1], -1.5, 3)
+            self.browser.execute_script("Store.undo(); Store.undo(); Store.select(null)")
+            self.assertEqual(self._contents(), c0)
+        with self.subTest(path="group drag and one undo"):
+            c0 = self._contents()
+            ids = c0["ids"]
+            self.browser.execute_script(
+                "Store.setMulti([{kind: 'room', id: arguments[0]}, {kind: 'room', id: arguments[1]}, {kind: 'item', id: arguments[2]}])",
+                ids["great"], ids["den"], ids["porch"])
+            time.sleep(0.3)
+            g0 = self.browser.execute_script(self.GRAB_JS, "room")
+            self._drag(g0["at"], [(4 * g0["px"], 0)])
+            c1 = self._contents()
+            # The lamp and sofa ride with the Great room; the Den and the
+            # porch pin are members and move once, by the same delta; the
+            # stool is neither and stays.
+            self._assert_carried(c0, c1, inside + ("porch", "den"), ("stool",), "group drag")
+            self.browser.execute_script("Store.undo()")
+            self.assertEqual(self._contents(), c0, "one undo didn't put the whole group drag back")
+            self.browser.execute_script("Store.setMulti([])")
+
+    def _settled(self, timeout=10):
+        """Wait until nothing is waiting to be saved and no save is in flight."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        time.sleep(0.2)
+        WebDriverWait(self.browser, timeout).until(lambda br: br.execute_script(
+            "return BDHEditor.saveStateNow === 'clean' && !Store.S.dirty"))
+
+    WALL_JS = """
+        const f = Store.floor(), r = f.rooms.find((x) => x.name === 'Great room');
+        const pts = PlanScene.roomPoints(r), edges = PlanScene.roomEdges(r);
+        const ops = (f.openings || []).filter((o) => o.room === r.id).map((o) => {
+          const e = (o.edge !== undefined && o.edge !== null) ? edges.find((x) => x.index === o.edge) : edges.find((x) => x.wall === o.wall);
+          return {type: o.type, at: o.at, w: o.w, lo: e ? e.lo : null, hi: e ? e.hi : null,
+                  shade: o.bdh && o.bdh.shade ? o.bdh.shade.entity_id : null};
+        }).sort((a, b) => a.type < b.type ? -1 : 1);
+        let saved = null, err = null;
+        try {
+          const d = BDHAdapter.fromFps(JSON.parse(JSON.stringify(Store.S.project)), API.state.doc);
+          saved = {openings: d.openings.length, shaded: d.openings.filter((o) => o.device).map((o) => {
+            const dev = d.devices.find((x) => x.id === o.device); return dev ? dev.entity_id : null; })};
+        } catch (e) { err = String(e.message || e); }
+        const nw = pts.reduce((best, p, i) => (Math.hypot(p[0] - arguments[0][0], p[1] - arguments[0][1])
+          < Math.hypot(pts[best][0] - arguments[0][0], pts[best][1] - arguments[0][1]) ? i : best), 0);
+        return {pts, ops, saved, err, nw, corner: pts[nw]};
+    """
+
+    HANDLE_JS = """
+        const [i] = arguments;
+        const el = document.querySelector('[data-vertex="' + i + '"]');
+        if (!el) return null;
+        const r = el.getBoundingClientRect(), c = {x: r.left + r.width / 2, y: r.top + r.height / 2};
+        const hit = document.elementFromPoint(c.x, c.y);
+        const o = Canvas.screenOf(0, 0), px = Canvas.screenOf(1, 0).x - o.x;
+        return {at: c, px, ok: !!(hit && hit.dataset && hit.dataset.vertex === String(i))};
+    """
+
+    def _corner_drag(self, corner, legs):
+        w = self.browser.execute_script(self.WALL_JS, corner)
+        self.browser.execute_script(
+            "Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id)")
+        time.sleep(0.3)
+        h = self.browser.execute_script(self.HANDLE_JS, w["nw"])
+        self.assertTrue(h and h["ok"], "can't grab the corner handle: %r" % h)
+        self._drag(h["at"], [(dx * h["px"], dy * h["px"]) for dx, dy in legs])
+        return self.browser.execute_script(self.WALL_JS, corner)
+
+    def test_a_corner_resize_keeps_doors_windows_and_a_bound_shade(self):
+        """Reviewer: dragging a corner left the room's doors and windows at
+        their old numbers and the adapter then dropped one, with its shade,
+        silently. A door or window stays where it is in the house; one that
+        no longer fits on its wall slides onto it; a wall can't get shorter
+        than a door or window on it. A corner dragged sideways changes only
+        x. Save, reload and undo keep all of it."""
+        doc = self.drag_doc()
+        shade = U()
+        doc["devices"].append({"id": shade, "entity_id": "cover.drag_shade", "label": "Blind", "icon": None,
+                               "kind": "shade", "floor": doc["floors"][0]["id"], "counts_as": "inside",
+                               "in_floor_off": False, "hidden": False, "in_more_controls": False})
+        doc["openings"][0]["device"] = shade
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        w0 = self.browser.execute_script(self.WALL_JS, [0, 0])
+        self.assertEqual(w0["saved"], {"openings": 2, "shaded": ["cover.drag_shade"]}, w0)
+        door0, win0 = w0["ops"]  # sorted by type: door, window
+        with self.subTest(step="small resize keeps every opening where it is in the house"):
+            w1 = self._corner_drag([0, 0], [(2, 0)])
+            self.assertLessEqual(abs(w1["corner"][0] - 2), 0.51, w1)
+            self.assertAlmostEqual(w1["corner"][1], 0, 3, "a sideways corner drag moved y: %r" % w1)
+            self.assertIsNone(w1["err"], w1)
+            self.assertEqual(w1["saved"], w0["saved"], w1)
+            for a, b in zip(w0["ops"], w1["ops"]):
+                self.assertAlmostEqual(a["at"], b["at"], 3, "%s moved on its wall: %r" % (a["type"], w1))
+            self.browser.execute_script("Store.undo()")
+        with self.subTest(step="past the window: it slides onto the wall, shade and all"):
+            w2 = self._corner_drag([0, 0], [(10, 0)])
+            self.assertLessEqual(abs(w2["corner"][0] - 10), 0.51, w2)
+            self.assertAlmostEqual(w2["corner"][1], 0, 3, w2)
+            self.assertIsNone(w2["err"], w2)
+            self.assertEqual(w2["saved"], w0["saved"], "an opening or its shade was dropped: %r" % w2)
+            for o in w2["ops"]:
+                self.assertGreaterEqual(o["at"], o["lo"] - 1e-3, w2)
+                self.assertLessEqual(o["at"] + o["w"], o["hi"] + 1e-3, w2)
+            self.assertAlmostEqual(w2["ops"][1]["at"], w2["corner"][0], 3, "the window wasn't clamped to the wall start: %r" % w2)
+            self.assertEqual(w2["ops"][1]["shade"], "cover.drag_shade")
+        with self.subTest(step="undo, redo, save and reload"):
+            self.browser.execute_script("Store.undo()")
+            wu = self.browser.execute_script(self.WALL_JS, [0, 0])
+            self.assertEqual(wu["pts"], w0["pts"])
+            self.assertEqual([o["at"] for o in wu["ops"]], [o["at"] for o in w0["ops"]])
+            self.browser.execute_script("Store.redo()")
+            wr = self.browser.execute_script(self.WALL_JS, [0, 0])
+            self.assertEqual(wr["ops"], w2["ops"])
+            self._settled()
+            saved = store.draft().doc
+            self.assertEqual(len(saved["openings"]), 2, saved["openings"])
+            win = [o for o in saved["openings"] if o["kind"] == "window"][0]
+            self.assertEqual(win["device"], shade)
+            self.assertIn(shade, [x["id"] for x in saved["devices"] if x["entity_id"] == "cover.drag_shade"])
+            self.open_editor(1440, 900)
+            self._wait_project()
+            wl = self.browser.execute_script(self.WALL_JS, [0, 0])
+            self.assertEqual(wl["saved"], w0["saved"])
+            for a, b in zip(w2["ops"], wl["ops"]):
+                self.assertAlmostEqual(a["at"], b["at"], 3, "reload moved %s: %r vs %r" % (a["type"], w2, wl))
+        with self.subTest(step="a wall can't get shorter than its window"):
+            w3 = self._corner_drag([10, 0], [(9, 0)])
+            self.assertIsNone(w3["err"], w3)
+            self.assertEqual(w3["saved"], w0["saved"], w3)
+            win = w3["ops"][1]
+            self.assertGreaterEqual(win["hi"] - win["lo"], win["w"] - 1e-3, "the wall got shorter than the window: %r" % w3)
+            self.assertLessEqual(w3["corner"][0], 17.001, w3)
+            self.assertGreaterEqual(w3["corner"][0], 16.4, "the corner stopped too early: %r" % w3)
+        with self.subTest(step="the adapter refuses, never drops, an opening off its wall"):
+            r = self.browser.execute_script("""
+                const out = [];
+                for (const spoil of [(o) => { o.at = 400; }, (o) => { o.edge = 17; }]) {
+                  const p = JSON.parse(JSON.stringify(Store.S.project));
+                  const fl = p.floors.find((f) => (f.openings || []).length);
+                  spoil(fl.openings.find((o) => o.type === 'window'));
+                  try { const d = BDHAdapter.fromFps(p, API.state.doc); out.push('saved ' + d.openings.length); }
+                  catch (e) { out.push(String(e.message || e)); }
+                }
+                return out;
+            """)
+            self.assertIn("no longer on its wall", r[0], r)
+            self.assertIn("a wall the room no longer has", r[1], r)
+
+    def test_a_drag_across_the_origin_reads_one_frame_per_move(self):
+        """Reviewer: with a paint pending, the pointer was read against the
+        next frame's projection but the current SVG bounds, so a room
+        dragged across x = 0 jumped (-4 ft read as -8). Several pointer
+        moves before any paint, then more after one: after each, the room
+        is exactly where the pointer put it."""
+        d = store.ensure_draft()
+        store.save_draft(self.drag_doc(), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self.browser.execute_script("Store.select(null)")
+        time.sleep(0.2)
+        g = self.browser.execute_script(self.GRAB_JS, "room")
+        self.browser.set_script_timeout(20)
+        r = self.browser.execute_async_script("""
+            const [at, px, done] = arguments;
+            const room = () => PlanScene.roomPoints(Store.floor().rooms.find((x) => x.name === 'Great room'))[0];
+            const fire = (type, x, y) => {
+              const el = type === 'pointerdown' ? document.elementFromPoint(x, y) : document.getElementById('canvas');
+              el.dispatchEvent(new PointerEvent(type, {pointerId: 1, isPrimary: true, pointerType: 'mouse', bubbles: true,
+                clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1}));
+            };
+            const x0 = room()[0], out = [];
+            fire('pointerdown', at.x, at.y);
+            const step = (k) => { fire('pointermove', at.x - k * px, at.y); out.push([k, room()[0] - x0]); };
+            for (let k = 1; k <= 8; k++) step(k);          // no paint in between
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+              for (let k = 9; k <= 14; k++) step(k);       // after the board grew
+              fire('pointerup', at.x - 14 * px, at.y);
+              done(out);
+            }));
+        """, g["at"], g["px"])
+        for k, dx in r:
+            self.assertLessEqual(abs(dx + k), 0.51, "after %d ft left the room moved %r: %r" % (k, dx, r))
+
+    def test_autosave_waits_for_a_drag_to_finish(self):
+        """Reviewer: an autosave queued by an earlier edit fired mid-drag and
+        saved positions nobody had let go of. With a save queued, a room
+        drag held past the save delay sends nothing until it commits (or
+        is cancelled); then the save goes out with the committed
+        positions."""
+        for finish in ("pointerup", "pointercancel"):
+            with self.subTest(finish=finish):
+                d = store.ensure_draft()
+                store.save_draft(self.drag_doc(), d.revision)
+                self.open_editor(1440, 900)
+                self._wait_project()
+                self._settled()
+                self.browser.execute_script("Store.select(null)")
+                time.sleep(0.2)
+                g = self.browser.execute_script(self.GRAB_JS, "room")
+                self.browser.set_script_timeout(30)
+                r = self.browser.execute_async_script("""
+                    const [at, px, finish, done] = arguments;
+                    const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+                    const f = Store.floor(), great = () => f.rooms.find((x) => x.name === 'Great room');
+                    const sent = [], real = API.saveProject;
+                    API.saveProject = (p, ...rest) => {
+                      const fl = p.floors.find((x) => x.id === f.id), gr = fl.rooms.find((x) => x.name === 'Great room');
+                      const den = fl.rooms.find((x) => x.name === 'Den');
+                      sent.push({at: performance.now(), great: PlanScene.roomPoints(gr)[0], den: PlanScene.roomPoints(den)[0]});
+                      return real.call(API, p, ...rest);
+                    };
+                    const fire = (type, x, y) => {
+                      const el = type === 'pointerdown' ? document.elementFromPoint(x, y) : document.getElementById('canvas');
+                      el.dispatchEvent(new PointerEvent(type, {pointerId: 1, isPrimary: true, pointerType: 'mouse', bubbles: true,
+                        clientX: x, clientY: y, button: 0, buttons: finish === 'pointerup' && type === 'pointerup' ? 0 : 1}));
+                    };
+                    (async () => {
+                      try {
+                        const start = PlanScene.roomPoints(great())[0];
+                        // An edit queues a save (600 ms), then a drag starts at once.
+                        Store.select('room', f.rooms.find((x) => x.name === 'Den').id);
+                        Canvas.nudgePosition(1, 0);
+                        Store.select(null);
+                        const denAfter = PlanScene.roomPoints(f.rooms.find((x) => x.name === 'Den'))[0];
+                        fire('pointerdown', at.x, at.y);
+                        for (let k = 1; k <= 6; k++) { fire('pointermove', at.x + k * px / 2, at.y); await sleep(250); }
+                        const during = sent.length;
+                        fire(finish, at.x + 3 * px, at.y);
+                        const end = PlanScene.roomPoints(great())[0];
+                        for (let i = 0; i < 50 && sent.length === during; i++) await sleep(100);
+                        API.saveProject = real;
+                        done({during, sent, start, end, denAfter});
+                      } catch (e) { API.saveProject = real; done({error: String(e && e.stack || e)}); }
+                    })();
+                """, g["at"], g["px"], finish)
+                self.assertNotIn("error", r, r.get("error"))
+                self.assertEqual(r["during"], 0, "a save went out mid-drag: %r" % r)
+                self.assertTrue(r["sent"], "no save after the drag ended: %r" % r)
+                last = r["sent"][-1]
+                self.assertGreater(r["end"][0] - r["start"][0], 2, r)
+                self.assertEqual(last["great"], r["end"], "the save didn't carry the committed room: %r" % r)
+                self.assertEqual(last["den"], r["denAfter"], "the earlier edit was lost: %r" % r)
+                self._settled()
+
+    def test_the_wall_screen_marker_moves_with_an_off_centre_grab(self):
+        """Grabbed near its corner rather than its centre, the wall-screen
+        marker moves by exactly the pointer's travel, on one axis at a time."""
+        d = store.ensure_draft()
+        store.save_draft(self.drag_doc(), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        for name, legs in (("sideways", [(96, 0)]), ("up-down", [(0, 72)])):
+            with self.subTest(path=name):
+                self.browser.execute_script("Store.select(null)")
+                time.sleep(0.2)
+                g0 = self.browser.execute_script(self.GRAB_JS, "wall screen")
+                l, t, w, h = g0["wsbox"]
+                # Well off the centre, still inside the round 48 px handle.
+                at = {"x": l + w / 2 + 14, "y": t + h / 2 + 10}
+                self.assertTrue(self.browser.execute_script(
+                    "const el = document.elementFromPoint(arguments[0], arguments[1]); return !!(el && el.closest('.xh.ws'))",
+                    at["x"], at["y"]), "the off-centre point isn't on the marker: %r" % g0)
+                self._drag(at, legs)
+                g1 = self.browser.execute_script(self.GRAB_JS, "wall screen")
+                ddx = g1["pos"][0][0] - g0["pos"][0][0]
+                ddy = g1["pos"][0][1] - g0["pos"][0][1]
+                want = (sum(x for x, _ in legs) / g0["px"], sum(y for _, y in legs) / g0["px"])
+                msg = "%s: wanted %r, moved %r" % (name, want, (ddx, ddy))
+                self.assertLessEqual(abs(ddx - want[0]), 0.6, msg)
+                self.assertLessEqual(abs(ddy - want[1]), 0.6, msg)
+
+    def test_fit_at_820_uses_only_the_strip_the_panels_leave(self):
+        """Reviewer: at 820 px with the palette and the inspector both open
+        the strip between them is about 80 px, and Fit fell back to the
+        whole pane, behind both panels. Fit always uses the uncovered
+        area, however narrow; with nothing selected the inspector is
+        collapsed and the drawing gets the room back."""
+        d = store.ensure_draft()
+        store.save_draft(self.drag_doc(), d.revision)
+        self.open_editor(820, 1180)
+        self._wait_project()
+        shown = "return [...arguments[0]].map((s) => { const el = document.querySelector(s); return !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0; })"
+        self.browser.execute_script("Store.select(null)")
+        time.sleep(0.4)
+        self.assertEqual(self.browser.execute_script(shown, [".xinsp"]), [False], "inspector open with nothing selected")
+        self._assert_in_view(self.browser.execute_script(self.VIEW_JS, None), label="820, nothing selected")
+        self.browser.execute_script(
+            "[...document.querySelectorAll('#xrail button')].find((b) => /Furniture/.test(b.textContent)).click();"
+            "Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id);")
+        time.sleep(0.6)
+        self.assertEqual(self.browser.execute_script(shown, [".xpal", ".xinsp"]), [True, True])
+        v = self.browser.execute_script(self.VIEW_JS, None)
+        self._assert_in_view(v, label="820, both panels, refit on open")
+        self.browser.execute_script("Canvas.fit()")
+        time.sleep(0.3)
+        v = self.browser.execute_script(self.VIEW_JS, None)
+        self._assert_in_view(v, label="820, both panels, Fit")
+        self.assertLess(v["wrap"][2] - v["wrap"][0], 200, "expected the narrow strip: %r" % v)
+        self._shot("b2-f-820-fit-both-panels.png")
 
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):

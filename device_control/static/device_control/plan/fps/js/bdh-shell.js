@@ -751,6 +751,7 @@
       const before = snapshot ? snapshot() : JSON.parse(JSON.stringify(fl.bdh.background));
       const key = snapshot ? 'wall_screen' : 'background';
       try { el.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
+      Canvas.holdSave(true);
       apply(Canvas.feetAt(ev), true);
       let moved = false;
       const mv = (e2) => { moved = true; apply(Canvas.feetAt(e2), false); Canvas.paint(); const p = Canvas.screenOf(0, 0); void p; };
@@ -758,10 +759,11 @@
         el.removeEventListener('pointermove', mv);
         el.removeEventListener('pointerup', up);
         el.removeEventListener('pointercancel', up);
-        if (!moved) { placeHandles(); return; }
+        if (!moved) { Canvas.holdSave(false); placeHandles(); return; }
         const after = JSON.parse(JSON.stringify(fl.bdh[key]));
         fl.bdh[key] = before;
         Store.mutate(() => { fl.bdh[key] = after; }, what);
+        Canvas.holdSave(false);
       };
       el.addEventListener('pointermove', mv);
       el.addEventListener('pointerup', up);
