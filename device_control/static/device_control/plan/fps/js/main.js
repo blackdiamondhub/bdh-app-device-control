@@ -3,8 +3,8 @@
  * Modified by BlackDiamondHub (see ../FORK.md): the live-update stream, the
  * sun, lighting, logic, dashboard, import/export, help, theme and benchmark
  * controls are gone; saving goes to the BDH draft through api.js, a stale
- * save is reported instead of merged, and BDHEditor (bdh-editor.js) owns the
- * top bar. */
+ * save is reported instead of merged, BDHEditor (bdh-editor.js) owns the
+ * top bar, and autosave waits for a drag to finish. */
 (function () {
   'use strict';
 
@@ -14,6 +14,8 @@
   /* BDH: a control this build doesn't ship is simply not wired. */
   const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
   let saveTimer = null;
+  let saveHeld = false;
+  if (window.Canvas && Canvas.onRelease) Canvas.onRelease(() => { if (saveHeld) { saveHeld = false; save(); } });
 
   /* ---------- saving, and saying so ----------
    *
@@ -84,6 +86,9 @@
   async function save() {
     clearTimeout(saveTimer);
     if (saveState === 'stale') return;
+    /* BDH: not mid-drag (the project holds live, uncommitted positions);
+     * Canvas calls back when the drag commits or is dropped. */
+    if (window.Canvas && Canvas.busy && Canvas.busy()) { saveHeld = true; return; }
     /* A save already in flight must not be joined by a second one: the two
      * would race to write the same document and the loser's toast would fire
      * over a state that had already moved on. */

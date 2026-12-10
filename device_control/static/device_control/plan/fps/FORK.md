@@ -28,18 +28,45 @@ and that this list and the manifest agree.
 
 - `js/main.js`: no live-update stream (`api/project/stream`), sun, lighting,
   logic, dashboard, import/export, help, theme or benchmark controls. Saves
-  go to the BDH draft; a stale save (409) is reported, not merged.
+  go to the BDH draft; a stale save (409) is reported, not merged. Autosave
+  waits while a drag is in progress and runs when it commits or is dropped.
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
   hook) and `pickEntity` exported for the BDH link button.
 - `js/canvas.js`: after the upstream align snap, dragged furniture calls
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
+  Moving a room, item or group follows the pointer on both axes (grid snap
+  per axis; Shift constrains to one axis); the upstream axis latch is kept
+  for corner drags only, and its diagonal latch now lets go. A room that
+  moves (drag, group drag, arrow keys, align) carries its doors and windows
+  with it, and the pins and furniture whose centre is inside it; upstream
+  left them behind. A corner drag stays on its own side of the opposite corner,
+  keeps the doors and windows on each wall where they are in the house,
+  slides them onto the wall together (same order, same gaps) when they no
+  longer fit (on a wall that turns, the gaps are kept along the wall), and stops before a wall gets shorter than they need. Align
+  settles which room carries each pin and piece of furniture before
+  anything moves, so each moves once. Pointer positions are
+  read against the painted frame only (upstream mixed in the next frame's
+  projection while a paint was pending). `busy()` and `holdSave` hold
+  autosave while a drag is in progress; a drag that loses its pointer (lost
+  capture, a pointerup elsewhere, a mouse back with no button) is committed
+  as one undo step before autosave is let go; so is one whose floor is
+  switched or whose project is replaced mid-drag, on its own floor. When the board grows
+  left or up to take in something moved past the origin, the scroll moves
+  with it so the drawing stays put under the pointer. Fit frames
+  the floor's content, or a 40 by 30 ft patch at the origin on an empty
+  floor, at no more than 2x, in the part of the pane the tablet's floating
+  palette and inspector leave uncovered (however narrow, at whatever zoom
+  that takes), and every floor
+  switch fits.
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
 - `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
   editor, mirrored furniture, BDH device pins in place of FPS markers,
-  labels and pins a fixed size on screen, and an overlay layer for the
-  wall-screen marker.
+  labels and pins a fixed size on screen, an overlay layer for the
+  wall-screen marker, and a frame (`frameOf`) that grows to take in rooms,
+  items, the wall screen and the trace photo moved above or left of the
+  origin instead of clipping them.
 - `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
   device in More controls when its last pin or window is deleted
   (`BDHAdapter.keepMoreControls`).
@@ -51,11 +78,15 @@ and that this list and the manifest agree.
 - `js/bdh-adapter.js`: converts between the BDH plan document and the
   Floorplan Studio project, and trims the library to the device types and
   the doors and windows a BDH plan can hold (`filterLibrary`,
-  `filterBoundaries`).
-- `js/bdh-editor.js`: dark theme, top bar, Publish check, device fields,
-  icon picker.
+  `filterBoundaries`). A door or window it can't place on a wall is
+  refused with a message, never dropped.
+- `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
+  progress is finished first), device fields, icon picker.
 - `js/bdh-shell.js`: the editor frame (floor tabs, left rail, Floors window,
-  trace photo, wall-screen marker, Snap menu, status bar, item toolbar).
+  trace photo, wall-screen marker, Snap menu, status bar, item toolbar). Its
+  handle drags listen on the window, so a handle rebuilt mid-drag doesn't
+  strand them, and hold autosave until they commit. A floor switch, a new
+  project, Preview, Publish or the trace photo commits them first.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer.

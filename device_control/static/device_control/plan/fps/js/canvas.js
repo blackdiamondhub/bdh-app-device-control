@@ -1,5 +1,9 @@
 /* Modified by BlackDiamondHub (see ../FORK.md): dragged furniture sits flush
- * against a wall's inner face (BDHSnap.hug in bdh-editor.js). */
+ * against a wall's inner face (BDHSnap.hug in bdh-editor.js); moves follow
+ * the pointer freely and carry a room's doors, windows, pins and furniture;
+ * corner drags keep doors and windows on their walls; pointer reads use the
+ * painted frame; autosave holds during a drag; Fit frames content or an
+ * empty floor's origin in the uncovered pane. */
 /* The drawing surface.
  *
  * Paint is one-way: scene = PlanScene.build(...), then every primitive becomes
@@ -207,18 +211,14 @@ window.Canvas = (function () {
 
   function flushPaint() { if (paintFrame) paint(); }
 
-  /* The projection the NEXT paint will use. A drag reads it on every move,
-   * and with the paint still pending the last scene's can be a step behind:
-   * moving a room with a gate, or a note, near the edge of the site grows the
-   * page and shifts the origin. This answers what the paint would, without
-   * building the scene, so a drag measures exactly as it did when every move
-   * painted at once. */
+  /* BDH: the projection of the frame on screen now. Upstream answered with
+   * the NEXT paint's projection while a paint was pending, but the screen
+   * side of every conversion (the SVG's bounds) is still the painted frame's:
+   * when the frame grew mid-drag the two disagreed and a pointer at -4 ft
+   * read as -8. One painted frame for both; paint() shifts the scroll when
+   * the frame grows, so what is under the pointer stays put. */
   function projector() {
-    if (!paintFrame || !scene) return scene.projector;
-    const floor = Store.floor();
-    if (!floor) return scene.projector;
-    if (!nextFrame) nextFrame = PlanScene.planFrame(S.project, floor, Store.theme(), sceneOpts()).projector;
-    return nextFrame;
+    return scene.projector;
   }
 
   function sceneOpts() {
@@ -262,6 +262,7 @@ window.Canvas = (function () {
    * the same matching the dashboard card uses — instead of every element in
    * the plan being thrown away and made again on every drag step. */
   let painted = null;
+  let paintedFloor = null;
 
   function paint() {
     if (paintFrame) { cancelAnimationFrame(paintFrame); paintFrame = 0; }
@@ -276,7 +277,11 @@ window.Canvas = (function () {
     }
     const theme = Store.theme();
 
+    /* BDH: the frame grows left and up when something is moved past the
+     * board's origin. Keep the drawing where it was on screen when it does. */
+    const was = scene && scene.projector && painted ? { x: scene.projector.X(0), y: scene.projector.Y(0), floor: paintedFloor } : null;
     scene = PlanScene.build(S.project, floor, S.library, theme, sceneOpts());
+    paintedFloor = floor.id;
     ensureStack();
     const sliced = PlanScene.slicePlan(scene.order, !!scene.light);
     const svgSlices = sliced.filter((x) => x.kind === 'svg');
@@ -287,6 +292,11 @@ window.Canvas = (function () {
     for (const s of [svg, ...Object.values(lower)]) s.setAttribute('viewBox', `0 0 ${scene.width} ${scene.height}`);
     svg.setAttribute('width', scene.width * S.view.zoom);
     svg.setAttribute('height', scene.height * S.view.zoom);
+    if (was && was.floor === floor.id) {
+      const dx = (scene.projector.X(0) - was.x) * S.view.zoom, dy = (scene.projector.Y(0) - was.y) * S.view.zoom;
+      if (dx) wrap.scrollLeft += dx;
+      if (dy) wrap.scrollTop += dy;
+    }
     stack.style.background = theme.sheet || '#fff';
 
     /* Every rendered layer is inert; all hit-testing happens in #fps-hits
@@ -957,6 +967,8 @@ window.Canvas = (function () {
     }
     const floor = Store.floor();
     if (S.multi.length > 1) {
+      const roomIds = new Set(S.multi.filter((m) => m.kind !== 'item').map((m) => m.id));
+      const riders = openingsOf(floor, roomIds, new Set(S.multi.filter((m) => m.kind === 'item').map((m) => m.id)));
       Store.mutate(() => {
         for (const m of S.multi) {
           if (m.kind === 'item') {
@@ -969,6 +981,7 @@ window.Canvas = (function () {
             else if (room.rect) room.rect = [round4(room.rect[0] + dx), round4(room.rect[1] + dy), room.rect[2], room.rect[3]];
           }
         }
+        carryOpenings(riders, dx, dy);
       }, 'move selection');
       return;
     }
@@ -981,6 +994,7 @@ window.Canvas = (function () {
       const room = Store.selected();
       if (!room) return;
       Store.mutate(() => {
+        carryOpenings(openingsOf(floor, new Set([room.id])), dx, dy);
         if (room.shape === 'poly' && room.points) room.points = room.points.map((p) => [round4(p[0] + dx), round4(p[1] + dy)]);
         else if (room.rect) room.rect = [round4(room.rect[0] + dx), round4(room.rect[1] + dy), room.rect[2], room.rect[3]];
       }, 'move room');
@@ -1134,8 +1148,22 @@ window.Canvas = (function () {
    * every call, so a mid-drag hint has nowhere else to live. */
   let lockGuide = null;
 
-  function applyLock(d, dx, dy, ev, anchor) {
+  function applyLock(d, dx, dy, ev, anchor, move) {
     if (ev && ev.altKey) { d.lock = null; lockGuide = null; return { dx, dy, axis: null }; }
+    /* BDH: a MOVE follows the pointer on both axes. The latch below was made
+     * for stretching a corner; on a move it latched onto whichever direction
+     * the first few pixels went, and a drag that began on a slant stayed on
+     * the 45-degree line for good (the diagonal latch had no way out), so a
+     * room could only be moved diagonally. A move is constrained only while
+     * Shift is held, to whichever axis it has travelled further on. */
+    if (move) {
+      const lock = ev && ev.shiftKey ? (Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y') : null;
+      d.lock = lock;
+      lockGuide = lock && anchor ? { axis: lock, at: anchor, dx, dy } : null;
+      if (lock === 'x') return { dx, dy: 0, axis: 'x' };
+      if (lock === 'y') return { dx: 0, dy, axis: 'y' };
+      return { dx, dy, axis: null };
+    }
     /* `dx`/`dy` arrive in FEET — every drag in this file works in plan
      * coordinates — while the threshold is a distance on SCREEN, because what
      * counts as "a deliberate sideways move" is a property of the hand, not of
@@ -1160,6 +1188,8 @@ window.Canvas = (function () {
       if (!d.lock && wants) d.lock = wants;
       else if (d.lock === 'x' && ay >= release) d.lock = ay > ax * 2.5 ? 'y' : null;
       else if (d.lock === 'y' && ax >= release) d.lock = ax > ay * 2.5 ? 'x' : null;
+      /* BDH: and off the diagonal the same way (it used to hold for good). */
+      else if (d.lock === 'd' && Math.abs(ax - ay) >= release) d.lock = ax > ay * 2.5 ? 'x' : ay > ax * 2.5 ? 'y' : null;
     }
     lockGuide = d.lock && anchor ? { axis: d.lock, at: anchor, dx, dy } : null;
     if (d.lock === 'x') return { dx, dy: 0, axis: 'x' };
@@ -1345,7 +1375,8 @@ window.Canvas = (function () {
      * saw, which is what happens when a repaint detaches the node mid-drag and
      * pointer capture was refused. Left uncleared, the next press counts as a
      * second finger and the canvas answers a tap with a pinch. */
-    if (ev.isPrimary && pointers.size) { pointers.clear(); gesture = null; drag = null; }
+    if (ev.isPrimary && pointers.size) { pointers.clear(); settle(); }
+    if (!drag) dragFloor = Store.floor();
     pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, type: ev.pointerType });
     setPointerKind(ev.pointerType);
 
@@ -1362,7 +1393,7 @@ window.Canvas = (function () {
       holdTimer = setTimeout(() => {
         holdTimer = null;
         if (pointers.size !== 1 || drag?.moved) return;
-        contextHeld = true; drag = null; ghost(null); svg.classList.remove('panning');
+        settle(); contextHeld = true;
         contextAt(ev);
       }, 500);
     }
@@ -1524,7 +1555,9 @@ window.Canvas = (function () {
     }
     if (target.dataset && target.dataset.vertex !== undefined) {
       const room = Store.selected();
-      drag = { mode: 'vertex', index: +target.dataset.vertex, room: room.id, before: Store.clone(room) };
+      drag = { mode: 'vertex', index: +target.dataset.vertex, room: room.id, before: Store.clone(room),
+        walls: wallOpenings(Store.floor(), room), lastOk: PlanScene.roomPoints(room)[+target.dataset.vertex].slice() };
+      drag.ops = drag.walls;
       try { svg.setPointerCapture(ev.pointerId); } catch {}
       return;
     }
@@ -1584,7 +1617,7 @@ window.Canvas = (function () {
         return;
       }
       Store.select('room', room.id);
-      drag = { mode: 'room', id: room.id, grabFt: raw, before: Store.clone(room) };
+      drag = { mode: 'room', id: room.id, grabFt: raw, before: Store.clone(room), ops: openingsOf(Store.floor(), new Set([room.id])) };
       try { svg.setPointerCapture(ev.pointerId); } catch {}
       return;
     }
@@ -1606,11 +1639,18 @@ window.Canvas = (function () {
       return obj ? { kind, id, before: Store.clone(obj) } : null;
     }).filter(Boolean);
     if (!members.length) return;
-    drag = { mode: 'group', grabFt: raw, members };
+    drag = { mode: 'group', grabFt: raw, members,
+      ops: openingsOf(floor, new Set(members.filter((m) => m.kind === 'room').map((m) => m.id)),
+        new Set(members.filter((m) => m.kind === 'item').map((m) => m.id))) };
     try { svg.setPointerCapture(ev.pointerId); } catch {}
   }
 
   function move(ev) {
+    /* BDH: a mouse that comes back with no button down was let go somewhere
+     * this canvas never heard about. */
+    if (drag && ev.pointerType === 'mouse' && ev.buttons === 0 && pointers.has(ev.pointerId)) {
+      pointers.delete(ev.pointerId); settle(); return;
+    }
     if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > SLOP_PX()) cancelHold();
     if (contextHeld) return;
     if (drag?.mode === 'annotation' && pointers.size === 1) {
@@ -1711,7 +1751,7 @@ window.Canvas = (function () {
 
     if (drag.mode === 'item') {
       const raw0 = { dx: ft.x - Store.snap(drag.grabFt.x), dy: ft.y - Store.snap(drag.grabFt.y) };
-      const lk = applyLock(drag, raw0.dx, raw0.dy, ev, drag.origin);
+      const lk = applyLock(drag, raw0.dx, raw0.dy, ev, drag.origin, true);
       const dx = lk.dx, dy = lk.dy;
       const item = (Store.floor().items || []).find((i) => i.id === drag.id);
       let nx = drag.origin[0] + dx, ny = drag.origin[1] + dy;
@@ -1731,6 +1771,10 @@ window.Canvas = (function () {
         const hugged = BDHSnap.hug(item, nx, ny, walls, P.S(1));
         nx = hugged.x; ny = hugged.y;
       }
+      /* BDH: an axis the pointer has not moved along stays where it was, so
+       * the alignment and wall snaps can't drag a sideways move up or down. */
+      if (dx === 0) nx = drag.origin[0];
+      if (dy === 0) ny = drag.origin[1];
       item.at = [round4(nx), round4(ny)];
       drag.moved = true;
       requestPaint();
@@ -1822,12 +1866,13 @@ window.Canvas = (function () {
     }
 
     if (drag.mode === 'room') {
-      const lkR = applyLock(drag, ft.x - Store.snap(drag.grabFt.x), ft.y - Store.snap(drag.grabFt.y), ev, [drag.grabFt.x, drag.grabFt.y]);
+      const lkR = applyLock(drag, ft.x - Store.snap(drag.grabFt.x), ft.y - Store.snap(drag.grabFt.y), ev, [drag.grabFt.x, drag.grabFt.y], true);
       const dx = lkR.dx, dy = lkR.dy;
       const room = (Store.floor().rooms || []).find((r) => r.id === drag.id);
       const b = drag.before;
       if (b.shape === 'poly' && b.points) room.points = b.points.map((p) => [round4(p[0] + dx), round4(p[1] + dy)]);
       else room.rect = [round4(b.rect[0] + dx), round4(b.rect[1] + dy), b.rect[2], b.rect[3]];
+      carryOpenings(drag.ops, dx, dy);
       drag.moved = true;
       requestPaint();
       return;
@@ -1849,6 +1894,40 @@ window.Canvas = (function () {
         ? snapVertex(pts[drag.index][0], pts[drag.index][1], Store.floor().rooms, drag.room, P) : null;
       if (snapped) pts[drag.index] = [round4(snapped.x), round4(snapped.y)];
       alignGuides = snapped;
+      /* BDH: a rect's corner stays on its own side of the anchor corner
+       * (the opposite one), at least MIN_SIDE away. Upstream let it pass
+       * through and flip the room, and a fast move past the anchor then
+       * skipped the stop below: the walls got long again on the far side. */
+      if (room.shape !== 'poly') {
+        const anc = PlanScene.roomPoints(drag.before)[(drag.index + 2) % 4];
+        const own = [Math.sign(start[0] - anc[0]) || 1, Math.sign(start[1] - anc[1]) || 1];
+        const p = pts[drag.index];
+        for (const k of [0, 1]) {
+          if ((p[k] - anc[k]) * own[k] < MIN_SIDE) p[k] = round4(anc[k] + own[k] * MIN_SIDE);
+        }
+      }
+      /* BDH: a door or window stays where it is in the house. If the wall it
+       * is on would get shorter than it, the corner stops there. */
+      const shapeAt = (pt) => {
+        const p2 = pts.map((p) => p.slice());
+        p2[drag.index] = [round4(pt[0]), round4(pt[1])];
+        if (room.shape === 'poly') return { shape: 'poly', points: p2 };
+        const opp = p2[(drag.index + 2) % 4];
+        const x = Math.min(p2[drag.index][0], opp[0]), y = Math.min(p2[drag.index][1], opp[1]);
+        return { shape: 'rect', rect: [round4(x), round4(y), round4(Math.abs(p2[drag.index][0] - opp[0])), round4(Math.abs(p2[drag.index][1] - opp[1]))] };
+      };
+      const fits = (pt) => !!placeOpenings(Object.assign({}, room, shapeAt(pt)), drag.walls, true);
+      let want = pts[drag.index];
+      if (drag.walls.length && !fits(want)) {
+        const q = drag.lastOk;
+        const bisect = (at) => { let lo = 0, hi = 1; for (let k = 0; k < 24; k++) { const m = (lo + hi) / 2; if (fits(at(m))) lo = m; else hi = m; } return at(lo); };
+        if (fits([q[0], want[1]])) want = bisect((m) => [q[0] + (want[0] - q[0]) * m, want[1]]);
+        else if (fits([want[0], q[1]])) want = bisect((m) => [want[0], q[1] + (want[1] - q[1]) * m]);
+        else want = bisect((m) => [q[0] + (want[0] - q[0]) * m, q[1] + (want[1] - q[1]) * m]);
+        alignGuides = null;
+      }
+      drag.lastOk = want.slice();
+      pts[drag.index] = [round4(want[0]), round4(want[1])];
       const ftx = pts[drag.index][0], fty = pts[drag.index][1];
       if (room.shape === 'poly') {
         room.points = pts;
@@ -1861,6 +1940,7 @@ window.Canvas = (function () {
         const x = Math.min(ftx, opp[0]), y = Math.min(fty, opp[1]);
         room.rect = [round4(x), round4(y), round4(Math.abs(ftx - opp[0])), round4(Math.abs(fty - opp[1]))];
       }
+      placeOpenings(room, drag.walls, false);
       drag.moved = true;
       const guides = guidesCfg();
       if (guides.enabled) {
@@ -1873,7 +1953,7 @@ window.Canvas = (function () {
     }
 
     if (drag.mode === 'group') {
-      const lkG = applyLock(drag, ft.x - Store.snap(drag.grabFt.x), ft.y - Store.snap(drag.grabFt.y), ev, [drag.grabFt.x, drag.grabFt.y]);
+      const lkG = applyLock(drag, ft.x - Store.snap(drag.grabFt.x), ft.y - Store.snap(drag.grabFt.y), ev, [drag.grabFt.x, drag.grabFt.y], true);
       const dx = lkG.dx, dy = lkG.dy;
       const floor = Store.floor();
       /* Alignment for a group snaps the GROUP's own bounding-box centre, not
@@ -1903,6 +1983,8 @@ window.Canvas = (function () {
         ady = dy + (snapped.y - gcy);
         alignGuides = (snapped.guideX !== null || snapped.guideY !== null) ? snapped : null;
       } else alignGuides = null;
+      if (dx === 0) adx = 0;
+      if (dy === 0) ady = 0;
       for (const m of drag.members) {
         if (m.kind === 'item') {
           const item = (floor.items || []).find((i) => i.id === m.id);
@@ -1913,6 +1995,7 @@ window.Canvas = (function () {
           else room.rect = [round4(m.before.rect[0] + adx), round4(m.before.rect[1] + ady), m.before.rect[2], m.before.rect[3]];
         }
       }
+      carryOpenings(drag.ops, adx, ady);
       drag.moved = true;
       requestPaint();
       return;
@@ -1929,6 +2012,76 @@ window.Canvas = (function () {
   }
 
   function end(ev) {
+    try { endDrag(ev); } finally { released(); }
+  }
+
+  /* BDH: autosave waits while something is being dragged: the project is
+   * edited live during a drag, and a save that fired then (a timer left over
+   * from an earlier edit) wrote positions nobody had let go of. main.js asks
+   * `busy()` and is called back when the drag commits or is dropped. The
+   * shell's own handle drags (the wall screen, the trace photo) hold it too. */
+  let saveHolds = 0;
+  const releaseHooks = [];
+  function busy() {
+    return saveHolds > 0 || !!gesture || !!(drag && !['pan', 'marquee', 'rect'].includes(drag.mode));
+  }
+  function released() {
+    if (busy()) return;
+    for (const f of releaseHooks.slice()) { try { f(); } catch (e) { /* a hook must not break the canvas */ } }
+  }
+  function holdSave(on) {
+    saveHolds = Math.max(0, saveHolds + (on ? 1 : -1));
+    released();
+  }
+  /* BDH: the one way a drag that lost its pointer ends: a pointerup that went
+   * somewhere this element never saw (the stale-pointer check in begin),
+   * lost pointer capture, a mouse that comes back with no button down, or a
+   * long press opening the menu. A drag that moved something is committed
+   * as one undo step, exactly as a pointerup would; one that hadn't is
+   * dropped. Only then is autosave let go, so a save never carries a move
+   * that has no undo entry. */
+  function settle() {
+    cancelHold();
+    if (gesture) { gesture = null; svg.classList.remove('panning'); }
+    const d = drag;
+    if (d && d.moved && !['pan', 'marquee', 'rect'].includes(d.mode)) {
+      endDrag({ pointerId: -1, type: 'pointerup', settle: true });
+    } else if (d) {
+      drag = null;
+      if (d.mode === 'marquee' || d.mode === 'rect') ghost(null);
+      svg.classList.remove('panning');
+      alignGuides = null; lockGuide = null; dimLabel = null;
+      if (d.moved) { paint(); drawSelection(); }
+    }
+    released();
+  }
+  /* BDH: the floor a drag began on. Switching floors (a second finger on a
+   * floor tab), a project that arrives from elsewhere or an undo all swap
+   * what the drag is editing or how the pointer maps to feet, and the next
+   * pointer move would land on the wrong floor in the wrong place. The drag
+   * is settled first, on its own floor, where it was last drawn; one whose
+   * floor is gone with the old project is dropped. Events after that find
+   * no drag and do nothing. */
+  let dragFloor = null;
+  function onStoreChange(reason) {
+    if (!drag || !['floor', 'remote', 'project'].includes(reason)) return;
+    const alive = !!dragFloor && !!S.project && (S.project.floors || []).includes(dragFloor);
+    if (!alive) {
+      const d = drag; drag = null;
+      if (d.mode === 'marquee' || d.mode === 'rect') ghost(null);
+      svg.classList.remove('panning');
+      alignGuides = null; lockGuide = null; dimLabel = null;
+      released();
+      return;
+    }
+    if (reason === 'project') return;
+    const now = S.activeFloorId;
+    S.activeFloorId = dragFloor.id;
+    try { settle(); } finally { S.activeFloorId = now; }
+    if (now !== dragFloor.id) Store.emit('floor');
+  }
+
+  function endDrag(ev) {
     cancelHold();
     pointers.delete(ev.pointerId);
     if (contextHeld) { contextHeld = false; return; }
@@ -1967,10 +2120,10 @@ window.Canvas = (function () {
 
     if (d.mode === 'pan') {
       /* The touch press that turned out not to be a pan. See tapSelect. */
-      if (d.tap && !d.moved) { tapSelect(d.tap); tapAgain(); }
+      if (d.tap && !d.moved && !ev.settle) { tapSelect(d.tap); tapAgain(); }
       return;
     }
-    if (touching() && !d.past) tapAgain();
+    if (touching() && !d.past && !ev.settle) tapAgain();
 
     if ((d.mode === 'label' || d.mode === 'label-resize') && d.moved) {
       const room = Store.floor().rooms.find(r => r.id === d.id);
@@ -2045,8 +2198,13 @@ window.Canvas = (function () {
       } else {
         const room = floor.rooms.find((r) => r.id === (d.id || d.room));
         const after = Store.clone(room);
+        const opsAfter = (d.ops || []).map(riderAt);
         Object.assign(room, d.before);
-        Store.mutate(() => Object.assign(room, after), d.mode === 'vertex' ? 'reshape room' : 'move room');
+        for (const o of d.ops || []) setRider(o, o.at);
+        Store.mutate(() => {
+          Object.assign(room, after);
+          (d.ops || []).forEach((o, i) => setRider(o, opsAfter[i]));
+        }, d.mode === 'vertex' ? 'reshape room' : 'move room');
       }
       return;
     }
@@ -2064,7 +2222,10 @@ window.Canvas = (function () {
         const obj = m.kind === 'item' ? floor.items.find((i) => i.id === m.id) : floor.rooms.find((r) => r.id === m.id);
         Object.assign(obj, m.before);
       }
+      const opsAfter = (d.ops || []).map(riderAt);
+      for (const o of d.ops || []) setRider(o, o.at);
       Store.mutate(() => {
+        (d.ops || []).forEach((o, i) => setRider(o, opsAfter[i]));
         for (const a of afters) {
           const obj = a.kind === 'item' ? floor.items.find((i) => i.id === a.id) : floor.rooms.find((r) => r.id === a.id);
           Object.assign(obj, a.after);
@@ -2232,13 +2393,162 @@ window.Canvas = (function () {
     return { x0: bx, y0: by, x1: bx + bw, y1: by + bh };
   }
 
-  function translateMember(m, floor, dx, dy) {
+  /* BDH: a door or window on a straight wall keeps `at` in plan feet along
+   * that wall's axis (FPS's convention), so a room that moves must carry its
+   * openings with it. Upstream left them where they were: they slid along
+   * the wall or fell off its end, and the adapter then dropped them, shade
+   * and all. An angled wall measures from its own start corner and needs
+   * nothing. Snapshot before the move, then apply each delta to the
+   * snapshot. */
+  function openingsOf(floor, roomIds, skipItems) {
+    const out = [];
+    for (const op of floor.openings || []) {
+      if (!roomIds.has(op.room) || typeof op.at !== 'number') continue;
+      const room = (floor.rooms || []).find((r) => r.id === op.room);
+      if (!room) continue;
+      const edges = PlanScene.roomEdges(room);
+      const e = (op.edge !== undefined && op.edge !== null) ? edges.find((x) => x.index === op.edge)
+        : edges.find((x) => x.wall === op.wall && !x.diagonal);
+      if (!e || e.diagonal) continue;
+      out.push({ op, axis: e.horizontal ? 0 : 1, at: op.at });
+    }
+    /* BDH: and its contents. A pin or a piece of furniture whose centre is
+     * inside a moving room rides with it, keeping its offset; anything
+     * outside stays put. Items that are themselves part of a group move are
+     * moved by the group, not twice. */
+    const rooms = (floor.rooms || []).filter((r) => roomIds.has(r.id));
+    for (const it of floor.items || []) {
+      if (!Array.isArray(it.at) || (skipItems && skipItems.has(it.id))) continue;
+      const p = it.props || {};
+      const c = it.kind === 'furniture' ? [it.at[0] + (Number(p.w) || 3) / 2, it.at[1] + (Number(p.h) || 3) / 2] : it.at;
+      if (rooms.some((r) => PlanScene.pointInRoom(r, c[0], c[1]))) out.push({ item: it, at: it.at.slice() });
+    }
+    return out;
+  }
+  function carryOpenings(list, dx, dy) {
+    for (const o of list || []) {
+      if (o.item) o.item.at = [round4(o.at[0] + dx), round4(o.at[1] + dy)];
+      else o.op.at = round4(o.at + (o.axis ? dy : dx));
+    }
+  }
+  /* For drag end: read, put back and re-apply what carryOpenings moved. */
+  const riderAt = (o) => (o.item ? o.item.at.slice() : o.op.at);
+  const setRider = (o, v) => { if (o.item) o.item.at = Array.isArray(v) ? v.slice() : v; else o.op.at = v; };
+
+  /* BDH: a corner drag reshapes the walls under a room's doors and windows.
+   * Each keeps its place in the house, measured along its wall; one that no
+   * longer fits on its wall is slid back onto it. `placeOpenings` answers
+   * null when a wall has got shorter than an opening on it, and the corner
+   * drag stops short of that. Upstream left them where the numbers said and
+   * the adapter dropped the ones that fell off. */
+  function edgeFor(edges, op) {
+    return (op.edge !== undefined && op.edge !== null) ? edges.find((x) => x.index === op.edge)
+      : edges.find((x) => x.wall === op.wall && !x.diagonal);
+  }
+  function wallOpenings(floor, room) {
+    const out = [], edges = PlanScene.roomEdges(room);
+    for (const op of floor.openings || []) {
+      if (op.room !== room.id || typeof op.at !== 'number') continue;
+      const e = edgeFor(edges, op);
+      if (!e) continue;
+      const w = Number(op.w) || 2.5, mid = op.at + w / 2;
+      let c;
+      if (e.diagonal) {
+        const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
+        c = [e.a[0] + (e.b[0] - e.a[0]) * mid / len, e.a[1] + (e.b[1] - e.a[1]) * mid / len];
+      } else c = e.horizontal ? [mid, e.fixed] : [e.fixed, mid];
+      out.push({ op, at: op.at, w, c, d: alongDir(e) });
+    }
+    return out;
+  }
+  /* The direction a wall's `at` grows in: a straight wall's runs along its
+   * axis, a diagonal one's from its first end. */
+  function alongDir(e) {
+    if (e.diagonal) {
+      const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
+      return [dx / len, dy / len];
+    }
+    return e.horizontal ? [1, 0] : [0, 1];
+  }
+  /* The openings on one wall are placed together, as a block: each keeps
+   * its place in the house, and if the block no longer fits between the
+   * wall's ends it slides as a whole, keeping their order and the gaps
+   * between them. Placed one by one they slid onto the same spot and
+   * stacked. A wall shorter than its block answers null: the corner drag
+   * stops there. */
+  function placeOpenings(room, list, dry) {
+    if (!list || !list.length) return true;
+    const edges = PlanScene.roomEdges(room), walls = new Map();
+    for (const o of list) {
+      const e = edgeFor(edges, o.op);
+      if (!e) return null;
+      if (!walls.has(e.index)) walls.set(e.index, { e, list: [] });
+      walls.get(e.index).list.push(o);
+    }
+    /* One reference point per wall is projected onto the wall as it is now;
+     * every other opening keeps its distance from it, measured along the
+     * wall as it was. Projected one by one onto a wall that had turned, the
+     * gaps shrank with the angle's cosine and the openings ran into each
+     * other. The wall's direction can only flip if it turns past a right
+     * angle, and then the block keeps its order in the house. */
+    for (const w of walls.values()) {
+      const e = w.e, dn = alongDir(e);
+      let lo, hi, tOf;
+      if (e.diagonal) {
+        lo = 0; hi = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
+        tOf = (c) => (c[0] - e.a[0]) * dn[0] + (c[1] - e.a[1]) * dn[1];
+      } else {
+        lo = e.lo; hi = e.hi;
+        tOf = (c) => (e.horizontal ? c[0] : c[1]);
+      }
+      const ref = w.list[0];
+      const sign = (ref.d[0] * dn[0] + ref.d[1] * dn[1]) < 0 ? -1 : 1;
+      const tRef = tOf(ref.c);
+      w.lo = lo; w.hi = hi;
+      w.ops = w.list.map((o) => {
+        const s = (o.c[0] - ref.c[0]) * ref.d[0] + (o.c[1] - ref.c[1]) * ref.d[1];
+        return { o, t: tRef + sign * s - o.w / 2 };
+      });
+    }
+    const next = new Map();
+    for (const w of walls.values()) {
+      const first = Math.min(...w.ops.map((x) => x.t));
+      const last = Math.max(...w.ops.map((x) => x.t + x.o.w));
+      if (w.hi - w.lo < last - first - 1e-6) return null;
+      const shift = first < w.lo ? w.lo - first : last > w.hi ? w.hi - last : 0;
+      for (const x of w.ops) next.set(x.o, round4(x.t + shift));
+    }
+    if (!dry) for (const o of list) o.op.at = next.get(o);
+    return true;
+  }
+  /* BDH: rider ownership is settled before anything moves. Align moves its
+   * rooms one at a time, and a pin carried into a room that had not moved
+   * yet was carried a second time by it. Each rider belongs to the first
+   * moving room it is in, and moves once, with that room. */
+  function ridersByRoom(floor, roomIds, skipItems) {
+    const out = new Map();
+    const rooms = (floor.rooms || []).filter((r) => roomIds.has(r.id));
+    for (const o of openingsOf(floor, roomIds, skipItems)) {
+      let owner = o.op ? o.op.room : null;
+      if (o.item) {
+        const p = o.item.props || {};
+        const c = o.item.kind === 'furniture' ? [o.at[0] + (Number(p.w) || 3) / 2, o.at[1] + (Number(p.h) || 3) / 2] : o.at;
+        const r = rooms.find((x) => PlanScene.pointInRoom(x, c[0], c[1]));
+        owner = r && r.id;
+      }
+      if (!out.has(owner)) out.set(owner, []);
+      out.get(owner).push(o);
+    }
+    return out;
+  }
+  function translateMember(m, floor, dx, dy, riders) {
     if (m.kind === 'item') {
       const item = floor.items.find((i) => i.id === m.id);
       if (item) item.at = [round4(item.at[0] + dx), round4(item.at[1] + dy)];
     } else {
       const room = floor.rooms.find((r) => r.id === m.id);
       if (!room) return;
+      carryOpenings(riders || openingsOf(floor, new Set([room.id]), new Set((S.multi || []).filter((x) => x.kind === 'item').map((x) => x.id))), dx, dy);
       if (room.shape === 'poly' && room.points) room.points = room.points.map((p) => [round4(p[0] + dx), round4(p[1] + dy)]);
       else if (room.rect) room.rect = [round4(room.rect[0] + dx), round4(room.rect[1] + dy), room.rect[2], room.rect[3]];
     }
@@ -2263,12 +2573,14 @@ window.Canvas = (function () {
     else if (mode === 'bottom') ref = Math.max(...bounds.map((x) => x.b.y1));
     else if (mode === 'centerY') ref = bounds.reduce((s, x) => s + (x.b.y0 + x.b.y1) / 2, 0) / bounds.length;
     else return;
+    const owned = ridersByRoom(floor, new Set(bounds.filter((x) => x.m.kind === 'room').map((x) => x.m.id)),
+      new Set(bounds.filter((x) => x.m.kind === 'item').map((x) => x.m.id)));
     Store.mutate(() => {
       for (const { m, b } of bounds) {
         const cur = axisX
           ? (mode === 'left' ? b.x0 : mode === 'right' ? b.x1 : (b.x0 + b.x1) / 2)
           : (mode === 'top' ? b.y0 : mode === 'bottom' ? b.y1 : (b.y0 + b.y1) / 2);
-        translateMember(m, floor, axisX ? ref - cur : 0, axisX ? 0 : ref - cur);
+        translateMember(m, floor, axisX ? ref - cur : 0, axisX ? 0 : ref - cur, m.kind === 'room' ? (owned.get(m.id) || []) : null);
       }
     }, 'align');
   }
@@ -2329,9 +2641,9 @@ window.Canvas = (function () {
    * drawing ACTUALLY landed after the resize, minus where it should be. That
    * survives the plan being centred when it is small, clamped when it is
    * large, and every rounding in between. */
-  function zoomTo(z, anchor, light) {
+  function zoomTo(z, anchor, light, fitting) {
     fitted = false;
-    const next = Math.max(0.2, Math.min(6, z));
+    const next = Math.max(fitting ? FIT_MIN : 0.2, Math.min(6, z));
     if (!scene) { S.view.zoom = next; return; }
     const box = anchor ? svg.getBoundingClientRect() : null;
     const fx = box && box.width ? (anchor.x - box.left) / box.width : 0;
@@ -2374,7 +2686,15 @@ window.Canvas = (function () {
    * the scrollbars whose arrival would shrink the pane and fit again. */
   let fitted = false, fitWatch = null, fitSettle = 0;
   /* BDH: Fit frames what is drawn, not the open-ended drawing area around
-   * it (the area always runs 30 ft past the last wall). */
+   * it (the area always runs 30 ft past the last wall). An empty floor
+   * frames a house-sized patch at the grid's origin, where the first room
+   * goes: the board has wide margins to scroll into (bdh-editor.css), and
+   * fitting the whole board without centring it left a new plan scrolled
+   * to its top-left margin with the grid off in the bottom right. */
+  const EMPTY_FT = [40, 30];
+  /* BDH: Fit goes as far out as the uncovered strip needs; a floor under it
+   * clipped a big plan behind the panels. The buttons keep their 20 %. */
+  const FIT_MAX = 2, FIT_MIN = 0.0005, MIN_SIDE = 0.5;
   function drawingBox() {
     const floor = Store.floor();
     if (!floor || !scene) return null;
@@ -2384,34 +2704,82 @@ window.Canvas = (function () {
         : (r.rect ? [[r.rect[0], r.rect[1]], [r.rect[0] + r.rect[2], r.rect[1] + r.rect[3]]] : []);
       for (const p of pts) { xs.push(p[0]); ys.push(p[1]); }
     }
-    for (const it of floor.items || []) if (it.at) { xs.push(it.at[0]); ys.push(it.at[1]); }
-    if (!xs.length) return null;
+    for (const it of floor.items || []) if (it.at) {
+      xs.push(it.at[0]); ys.push(it.at[1]);
+      const p = it.props || {};
+      if (it.kind === 'furniture' && p.w && p.h) { xs.push(it.at[0] + p.w); ys.push(it.at[1] + p.h); }
+    }
+    const fb = floor.bdh || {};
+    if (Array.isArray(fb.wall_screen)) { xs.push(fb.wall_screen[0]); ys.push(fb.wall_screen[1]); }
+    const bg = fb.background;
+    if (bg && bg.w && bg.h) { xs.push(bg.x, bg.x + bg.w); ys.push(bg.y, bg.y + bg.h); }
+    if (!xs.length) { xs.push(0, EMPTY_FT[0]); ys.push(0, EMPTY_FT[1]); }
     const P = scene.projector;
     return { x: P.X(Math.min(...xs)), y: P.Y(Math.min(...ys)), w: Math.max(P.S(4), P.X(Math.max(...xs)) - P.X(Math.min(...xs))),
       h: Math.max(P.S(4), P.Y(Math.max(...ys)) - P.Y(Math.min(...ys))) };
   }
+  /* BDH: the part of the pane nothing covers. On a tablet (1300 px and
+   * narrower) the palette and the inspector float over the canvas instead of
+   * taking their own column, so fitting to the whole pane put the drawing
+   * half under them. Fit never falls back to the covered pane: a strip only
+   * a few dozen pixels wide still gets the whole drawing, small. */
+  function visibleRect() {
+    const wr = wrap.getBoundingClientRect();
+    let left = wr.left, right = wr.right;
+    for (const el of document.querySelectorAll('.xpal, .xinsp')) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.position !== 'absolute') continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || r.bottom <= wr.top || r.top >= wr.bottom || r.right <= left || r.left >= right) continue;
+      if (r.left - wr.left <= wr.right - r.right) left = Math.max(left, r.right);
+      else right = Math.min(right, r.left);
+    }
+    if (right - left < 1) { left = wr.left; right = wr.left + 1; }
+    return { left, right, top: wr.top, bottom: wr.top + wrap.clientHeight, width: right - left, height: wrap.clientHeight };
+  }
   function fitZoom() {
     const cs = getComputedStyle(wrap);
-    const w = wrap.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 2;
+    const v = visibleRect();
+    const w = Math.min(v.width, wrap.clientWidth) - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 2;
     const h = wrap.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 2;
     const b = drawingBox();
-    if (b) { const m = 64; return Math.min((w - m) / (b.w + 60), (h - m) / (b.h + 60)); }
-    return Math.min(w / scene.width, h / scene.height);
+    /* BDH: a narrow strip between the drawers still gets the whole drawing,
+     * small: the margin shrinks with it rather than going negative. */
+    const m = Math.min(64, Math.max(0, w) / 4, Math.max(0, h) / 4);
+    if (b) return Math.max(FIT_MIN, Math.min(FIT_MAX, (w - m) / (b.w + 60), (h - m) / (b.h + 60)));
+    return Math.max(FIT_MIN, Math.min(w / scene.width, h / scene.height));
   }
   function centreDrawing() {
     const b = drawingBox();
     if (!b) return;
     const z = S.view.zoom;
-    const r = svg.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    const r = svg.getBoundingClientRect(), v = visibleRect();
     const cx = r.left + (b.x + b.w / 2) * z, cy = r.top + (b.y + b.h / 2) * z;
-    wrap.scrollLeft += cx - (wr.left + wr.width / 2);
-    wrap.scrollTop += cy - (wr.top + wr.height / 2);
+    wrap.scrollLeft += cx - (v.left + v.width / 2);
+    wrap.scrollTop += cy - (v.top + v.height / 2);
+  }
+  /* While the view is fitted, a palette or inspector sliding over the
+   * canvas changes the space the plan has, just as a docked one resizing
+   * the pane does (the ResizeObserver below), so fit again. */
+  let overlayWatch = null, overlaySig = '';
+  function watchOverlays() {
+    if (overlayWatch || !window.MutationObserver) return;
+    const sig = () => { const v = visibleRect(); return v.left + ',' + v.right; };
+    overlaySig = sig();
+    overlayWatch = new MutationObserver(() => {
+      const s = sig();
+      if (s === overlaySig) return;
+      overlaySig = s;
+      if (fitted && scene) { zoomTo(fitZoom(), null, true, true); centreDrawing(); fitted = true; paint(); }
+    });
+    overlayWatch.observe(document.body, { attributes: true, attributeFilter: ['class'] });
   }
   function fit() {
     if (!scene) return;
-    zoomTo(fitZoom());
+    zoomTo(fitZoom(), null, false, true);
     centreDrawing();
     fitted = true;
+    watchOverlays();
     if (!fitWatch && window.ResizeObserver) {
       /* While the pane is being dragged to a new size only the SVG's box
        * changes (the same cheap path a pinch takes), and the full repaint —
@@ -2420,7 +2788,7 @@ window.Canvas = (function () {
        * whole plan sixty times for one rotation. */
       fitWatch = new ResizeObserver(() => {
         if (!fitted || !scene) return;
-        zoomTo(fitZoom(), null, true);
+        zoomTo(fitZoom(), null, true, true);
         centreDrawing();
         fitted = true;
         clearTimeout(fitSettle);
@@ -2430,8 +2798,10 @@ window.Canvas = (function () {
     }
   }
   /* A different floor is a different drawing: if the plan was fitted, fit the
-   * new one too. A zoom somebody chose is left alone. */
-  function refit() { if (fitted) fit(); }
+   * new one too. A zoom somebody chose is left alone.
+   * BDH: always fit. A zoom and scroll chosen for one floor point at nothing
+   * useful on another, and an empty floor has to open on its grid. */
+  function refit() { fit(); }
 
   function toast(msg, isErr) { if (window.Panels) Panels.toast(msg, isErr); }
 
@@ -2464,8 +2834,15 @@ window.Canvas = (function () {
     svg.addEventListener('pointerleave', () => { const g = svg.querySelector('#fps-measure'); if (g) g.replaceChildren(); });
     svg.addEventListener('dblclick', current((ev) => { if (S.tool === 'poly') { ev.preventDefault(); finishPoly(); } }));
     svg.addEventListener('contextmenu', current((ev) => { ev.preventDefault(); cancelHold(); if (S.tool === 'poly') finishPoly(); else if (!contextHeld) contextAt(ev); }));
-    svg.addEventListener('lostpointercapture', cancelHold);
+    /* BDH: capture lost while the drag's own pointer is still down (the
+     * normal pointerup has already ended the drag by the time its implicit
+     * release arrives) ends the drag through settle(). */
+    svg.addEventListener('lostpointercapture', (ev) => {
+      cancelHold();
+      if (drag && pointers.size === 1 && pointers.has(ev.pointerId)) { pointers.delete(ev.pointerId); settle(); }
+    });
     window.addEventListener('blur', cancelHold);
+    Store.on(onStoreChange);
     svg.addEventListener('keydown', ev => { if (ev.target.dataset.annotation && ['Enter',' '].includes(ev.key)) { ev.preventDefault(); ev.stopPropagation(); NotesUI.edit(ev.target.dataset.annotation); } });
 
     /* Hold Space to pan — promised by the Pan tool's own tooltip since the
@@ -2562,5 +2939,7 @@ window.Canvas = (function () {
       return { x: r.left + P.X(x) * S.view.zoom, y: r.top + P.Y(y) * S.view.zoom };
     },
     placeType: (typeKey, ft) => { flushPaint(); return placeType(typeKey, ft); },
+    /* BDH: autosave holds while a drag is in progress (main.js). */
+    busy: () => busy(), holdSave, settle: () => settle(), onRelease: (f) => { releaseHooks.push(f); },
   };
 }());
