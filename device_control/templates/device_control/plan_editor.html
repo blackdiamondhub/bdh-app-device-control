@@ -21,6 +21,7 @@
      data-media-url="{% url 'device_control_plan_media_upload' %}"
      data-entities-url="{% url 'device_control_plan_entities' %}"
      data-close-url="{% url 'device_control_plan_settings' %}"
+     data-preview-url="{% url 'device_control' %}?plan_preview=1"
      data-library-url="{% static 'device_control/plan/fps/defaults/library.json' %}"
      data-themes-url="{% static 'device_control/plan/fps/defaults/themes.json' %}"
      data-flooring-url="{% static 'device_control/plan/fps/defaults/flooring.json' %}"
@@ -28,73 +29,66 @@
      data-controls-url="{% static 'device_control/plan/fps/defaults/controls.json' %}">{% csrf_token %}</div>
 {{ boot|json_script:"fpe-boot" }}
 
-<header class="topbar bdh-topbar">
-  <div class="brand">
-    <button id="btnRail" class="btn tiny drawer-btn" title="Tools and library" aria-label="Tools and library" aria-expanded="false">&#9776;</button>
-    <span class="bdh-crumb"><span class="hidet">Settings &rsaquo; Controls &rsaquo; </span><b>Floor plan</b></span>
+<header class="xnav" id="xnav">
+  <span class="xcrumb"><a class="hidet" href="{% url 'device_control_plan_settings' %}" id="bdhCrumb">Settings › Controls › </a><b>Floor plan</b></span>
+  <nav class="xfloors" id="xfloors" aria-label="Floors"></nav>
+  <span class="sp"></span>
+  <button class="ib" id="bdhUndo" type="button" aria-label="Undo" title="Undo"></button>
+  <button class="ib" id="bdhRedo" type="button" aria-label="Redo" title="Redo"></button>
+  <div class="xmode" role="group" aria-label="Edit or preview">
+    <button type="button" id="bdhModeEdit" aria-pressed="true"></button>
+    <button type="button" id="bdhModePreview" aria-pressed="false"></button>
   </div>
-  <nav class="floors" aria-label="Floors">
-    <select id="floorSelect" title="Switch floor" aria-label="Floor"></select>
-    <button id="btnAddFloor" class="btn tiny" title="Add a floor" aria-label="Add a floor">+</button>
-  </nav>
-  <span class="tb-spacer"></span>
-  <span id="bdhStatus" class="bdh-status" role="status" aria-live="polite"></span>
-  <button id="bdhDiscard" class="btn bdh-ghost" type="button" hidden>Discard draft</button>
-  <button id="btnQuickBar" class="btn tiny" title="Undo, redo, nudge and turn buttons" aria-label="Shortcut buttons" aria-expanded="false">&#8634;</button>
-  <button id="btnInspector" class="btn tiny drawer-btn" title="Properties" aria-label="Properties" aria-expanded="false">&#9636;</button>
-  <button id="btnSave" class="btn" hidden>Save</button>
-  <button id="bdhClose" class="btn bdh-ghost" type="button">Close</button>
-  <button id="bdhPublish" class="btn bdh-publish" type="button">Publish</button>
+  <span id="bdhStatus" class="saved" role="status" aria-live="polite"></span>
+  <button id="bdhClose" class="closeb" type="button">Close</button>
+  <button id="bdhCloseI" class="ib closei" type="button" aria-label="Close editor"></button>
+  <button id="bdhPublish" class="done" type="button">Publish</button>
 </header>
 
-<div class="quickbar" id="quickBar" role="toolbar" aria-label="Shortcut buttons" hidden></div>
-
 <main class="workspace">
-  <aside class="rail" aria-label="Tools and library">
-    <div class="tools" id="tools" role="toolbar" aria-label="Drawing tools">
-      <button class="tool" data-tool="select" title="Select and move  (V)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2.2 L4 14.2 L7.3 11.1 L9.4 15.5 L11.5 14.5 L9.4 10.3 L13.6 10.3 Z" fill="currentColor" stroke="currentColor" stroke-width="0.8" stroke-linejoin="round"/></svg></span>Select</button>
-      <button class="tool" data-tool="rect" title="Draw a rectangular room  (R)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2.7 14.3 V3.7 H15.3 V14.3"/><path d="M2.7 14.3 H6.9 M11.1 14.3 H15.3"/></g></svg></span>Room</button>
-      <button class="tool" data-tool="poly" title="Draw any shape: tap each corner  (P)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3.4 14.6 V7.2 H8.8 V3.4 H14.6 V14.6 Z"/></g><g fill="currentColor"><circle cx="3.4" cy="14.6" r="1.8"/><circle cx="8.8" cy="3.4" r="1.8"/><circle cx="14.6" cy="14.6" r="1.8"/></g></svg></span>Any shape</button>
-      <button class="tool" data-tool="aperture" title="Put a door or window on a wall  (A)"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round"><path d="M1.5 13.4 H6.1 M12.5 13.4 H16.5" stroke-width="2.6"/><path d="M6.1 13.4 V5.6" stroke-width="1.8"/><path d="M6.1 5.6 A7.8 7.8 0 0 1 13.9 13.4" stroke-width="1"/></g></svg></span>Doors &amp; windows</button>
-      <button class="tool" data-tool="pan" title="Move the view"><span><svg viewBox="0 0 18 18" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2.4 V15.6 M2.4 9 H15.6"/><path d="M6.9 4.5 L9 2.4 L11.1 4.5 M6.9 13.5 L9 15.6 L11.1 13.5 M4.5 6.9 L2.4 9 L4.5 11.1 M13.5 6.9 L15.6 9 L13.5 11.1"/></g></svg></span>Pan</button>
-    </div>
-    <div class="tool-opts" id="openingOpts" hidden>
-      <label class="inline">Place <select id="openingType" aria-label="Door or window to place"></select></label>
-      <p class="hint">Tap a wall to put it there.</p>
-    </div>
-    <div class="rail-section">
-      <div class="rail-head"><h2>Lights, devices and furniture</h2></div>
-      <input id="libSearch" class="search" type="search" placeholder="Search&hellip;" aria-label="Search lights, devices and furniture">
-      <div id="libraryList" class="library"></div>
-      <p class="hint" id="placeHint">Pick one, then tap the plan to place it.</p>
-    </div>
+  <nav class="xrail" id="xrail" aria-label="Editor sections"></nav>
+  <aside class="xpal" id="xpal" aria-label="Palette">
+    <div class="hd" id="xpalHd"></div>
+    <div class="bd" id="xpalBd"></div>
   </aside>
 
   <section class="canvas-wrap" id="canvasWrap">
     <div class="canvas-scroll" id="canvasScroll"><svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg></div>
-    <div class="statusbar">
-      <span id="coordReadout" class="mono">&mdash;</span>
-      <span id="roomReadout"></span>
-      <span class="spacer"></span>
-      <label class="inline" title="Corners and edges lock to the grid"><input type="checkbox" id="snapToggle" checked> Snap</label>
-      <label class="inline" title="Snap spacing">Grid
-        <select id="gridSize"><option value="0.25">3"</option><option value="0.5" selected>6"</option><option value="1">1'</option><option value="2">2'</option></select>
-      </label>
-      <label class="inline"><input type="checkbox" id="gridToggle" checked> Show grid</label>
-      <label class="inline" title="Sizes while you drag"><input type="checkbox" id="guidesToggle" checked> Sizes</label>
-      <select id="guidesUnits" hidden><option value="ft" selected>ft</option><option value="m">m</option></select>
-      <span class="zoombox">
-        <button id="zoomOut" class="btn tiny" aria-label="Zoom out" title="Zoom out">&minus;</button>
-        <span id="zoomLabel" class="mono">100%</span>
-        <button id="zoomIn" class="btn tiny" aria-label="Zoom in" title="Zoom in">+</button>
-        <button id="zoomFit" class="btn tiny" title="Fit the whole floor">Fit</button>
-      </span>
+    <div id="xov" class="xov"></div>
+    <div class="statusbar" id="xstatus">
+      <button type="button" class="chipb" id="bdhSnapChip" aria-haspopup="true" aria-expanded="false"></button>
+      <span class="xhint" id="bdhHint"></span>
+      <span class="sp"></span>
+      <span class="xlegend" id="bdhLegend"></span>
+      <button id="zoomOut" class="ib" type="button" aria-label="Zoom out" title="Zoom out"></button>
+      <span id="zoomLabel" class="xzoom">100%</span>
+      <button id="zoomIn" class="ib" type="button" aria-label="Zoom in" title="Zoom in"></button>
+      <button id="zoomFit" class="chipb" type="button" title="Fit the whole floor"></button>
     </div>
   </section>
 
-  <aside class="inspector" id="inspector" aria-label="Properties"></aside>
+  <aside class="xinsp" id="inspector" aria-label="Properties"></aside>
   <div class="scrim" id="scrim" hidden></div>
 </main>
+
+<!-- Floorplan Studio's own controls, kept for its wiring and never shown. -->
+<div hidden aria-hidden="true">
+  <button id="btnRail" type="button"></button><button id="btnInspector" type="button"></button>
+  <button id="btnQuickBar" type="button"></button><button id="btnSave" type="button"></button>
+  <div class="quickbar" id="quickBar" hidden></div>
+  <select id="floorSelect"></select><button id="btnAddFloor" type="button"></button>
+  <div class="tools" id="tools">
+    <button class="tool" data-tool="select" type="button"></button><button class="tool" data-tool="rect" type="button"></button>
+    <button class="tool" data-tool="poly" type="button"></button><button class="tool" data-tool="aperture" type="button"></button>
+    <button class="tool" data-tool="pan" type="button"></button>
+  </div>
+  <div id="openingOpts"><select id="openingType"></select></div>
+  <input id="libSearch" type="search"><div id="libraryList"></div>
+  <span id="coordReadout"></span><span id="roomReadout"></span><span id="placeHint"></span>
+  <input type="checkbox" id="snapToggle" checked><input type="checkbox" id="gridToggle" checked>
+  <select id="gridSize"><option value="0.25">3"</option><option value="0.5" selected>6"</option><option value="1">1'</option><option value="2">2'</option></select>
+  <input type="checkbox" id="guidesToggle" checked><select id="guidesUnits"><option value="ft" selected>ft</option><option value="m">m</option></select>
+</div>
 
 <dialog class="modal" id="modal" aria-labelledby="modalTitle" hidden>
   <div class="modal-card">
@@ -117,6 +111,7 @@
 <script src="{% static 'device_control/plan/fps/js/quality.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/bdh-adapter.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/bdh-editor.js' %}"></script>
+<script src="{% static 'device_control/plan/fps/js/bdh-shell.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/api.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/annotations.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/project-merge.js' %}"></script>

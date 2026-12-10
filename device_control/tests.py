@@ -212,10 +212,13 @@ class ViewTests(TestCase):
         )
         self.assertEqual(resp.status_code, 400)
 
-    def test_action_rejects_unknown_type(self):
+    def test_action_rejects_unknown_action(self):
+        # The request's "type" is ignored (the domain comes from the entity,
+        # see test_plan's test_service_domain_comes_from_the_entity_not_the_request);
+        # an action the entity's domain doesn't have is a clean 400.
         resp = self.client.post(
             reverse("device_control_action"),
-            data='{"entity_id": "switch.living_room_tv_socket_1", "action": "on", "type": "thermostat"}',
+            data='{"entity_id": "switch.living_room_tv_socket_1", "action": "set_temperature", "type": "thermostat"}',
             content_type="application/json",
         )
         self.assertEqual(resp.status_code, 400)

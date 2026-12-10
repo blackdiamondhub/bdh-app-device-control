@@ -34,7 +34,7 @@ window.API = (function () {
 
   /* The last document the server accepted, and its revision: the base of
    * the next save, and where fromFps finds what FPS has no place for. */
-  const state = { doc: null, revision: null, status: null };
+  const state = { doc: null, revision: null, status: null, haOk: null };
 
   async function json(path) {
     const res = await fetch(path, { credentials: 'same-origin' });
@@ -99,6 +99,8 @@ window.API = (function () {
     project: unavailable('project'),
     entities: async () => {
       const r = await req(url('entitiesUrl'));
+      /* BDH: whether HA answered decides if an unmatched link is "missing". */
+      state.haOk = r.ha_ok !== false;
       return { entities: r.entities || [], people: [], error: r.ha_ok === false ? "Home Assistant didn't answer" : null };
     },
     states: async () => ({ states: {} }),

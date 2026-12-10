@@ -52,6 +52,7 @@ STALE_GUEST = "Plan updated, try again"
 ACTION_DEADLINE = 8.0
 FLOOR_OFF_DEADLINE = 15.0
 ENTITY_DOMAINS = ("light", "cover", "fan")
+ENTITY_LIST_CAP = 500
 
 
 def _forbidden():
@@ -360,24 +361,37 @@ def _entity_row(s):
 @admin_only
 @require_GET
 def api_entities(request):
-    """Lights, shades and fans; switches only when searched for."""
+    """Lights, shades and fans; switches only when searched for, plus
+    every entity the draft already links (so a linked switch isn't shown
+    as missing). Rows for those carry ``bound: true``."""
     q = (request.GET.get("q") or "").strip().lower()[:80]
     try:
         states = get_all_states()
     except HA_ERRORS as exc:
         logger.warning("Entity list failed: %s", exc)
         return JsonResponse({"entities": [], "ha_ok": False})
+    d = store.draft() or store.published()
+    bound = store.bound_entities(d.doc) if d else set()
     out = []
     for s in states:
         eid = s.get("entity_id", "")
         domain = eid.split(".", 1)[0]
+        if eid in bound and not q:
+            row = _entity_row(s)
+            row["bound"] = True
+            out.append(row)
+            continue
         if domain in ENTITY_DOMAINS or (domain == "switch" and q):
             row = _entity_row(s)
             if q and q not in eid.lower() and q not in row["name"].lower():
                 continue
             out.append(row)
-    out.sort(key=lambda r: (r["domain"], r["name"].lower()))
-    return JsonResponse({"entities": out[:500], "ha_ok": True})
+    # The cap trims the browsable list only: a linked entity cut off by it
+    # would show as "missing in Home Assistant" in the editor.
+    linked = [r for r in out if r.get("bound")]
+    rest = sorted((r for r in out if not r.get("bound")), key=lambda r: (r["domain"], r["name"].lower()))
+    out = sorted(linked + rest[:ENTITY_LIST_CAP], key=lambda r: (r["domain"], r["name"].lower()))
+    return JsonResponse({"entities": out, "ha_ok": True})
 
 
 # --- guest API ---------------------------------------------------------------

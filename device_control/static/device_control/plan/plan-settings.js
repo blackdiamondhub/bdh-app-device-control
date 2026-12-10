@@ -15,6 +15,15 @@
         if (!iso) return '';
         var d = new Date(iso);
         try {
+            // "Today 4:12 PM", "Yesterday 9:30 PM", "Saturday 2:05 PM", then a date.
+            var o = { timeZone: tz };
+            var day = function (x) { return x.toLocaleDateString('en-CA', o); };
+            var time = d.toLocaleTimeString(undefined, { timeZone: tz, hour: 'numeric', minute: '2-digit' });
+            var now = new Date();
+            var age = (now - d) / 86400000;
+            if (day(d) === day(now)) return 'Today ' + time;
+            if (day(d) === day(new Date(now - 86400000))) return 'Yesterday ' + time;
+            if (age > 0 && age < 6) return d.toLocaleDateString(undefined, { timeZone: tz, weekday: 'long' }) + ' ' + time;
             return d.toLocaleString(undefined, {
                 timeZone: tz, month: 'short', day: 'numeric', year: 'numeric',
                 hour: 'numeric', minute: '2-digit'
@@ -54,54 +63,65 @@
         });
     }
 
+    function ago(iso) {
+        if (!iso) return '';
+        var s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+        if (s < 60) return 'just now';
+        if (s < 3600) { var m = Math.round(s / 60); return m + (m === 1 ? ' minute ago' : ' minutes ago'); }
+        return when(iso);
+    }
+
+    function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+
     function render() {
         var s = state.status;
-        var title = document.getElementById('fp-status');
-        var sub = document.getElementById('fp-substatus');
-        title.textContent = s.published ? 'Published ' + when(s.published_at) : 'No plan yet: guests see the list';
-        sub.textContent = s.unpublished_changes ? 'Draft has unpublished changes' : '';
+        var phone = window.matchMedia && window.matchMedia('(max-width: 600px)').matches;
+        var dot = document.querySelector('#fp-st-pub .fp-dot');
+        dot.className = 'fp-dot' + (s.published ? '' : ' none');
+        document.getElementById('fp-status').textContent = s.published ? 'Published' : 'Not published';
+        var meta = s.published
+            ? [when(s.published_at), s.published_by, s.published_summary].filter(Boolean).join(' · ')
+            : 'Guests see the list of lights';
+        document.getElementById('fp-status-meta').textContent = meta;
+        var dirty = !!s.unpublished_changes;
+        document.getElementById('fp-st-draft').hidden = !dirty;
+        document.getElementById('fp-draft-meta').textContent = dirty ? 'Saved ' + ago(s.draft_saved_at) + ' · not published' : '';
+        document.getElementById('fp-discard').hidden = !(dirty && s.published);
         document.getElementById('fp-remove').disabled = !s.published;
 
         var box = document.getElementById('fp-history');
         box.textContent = '';
+        document.getElementById('fp-history-note').hidden = !state.history.length;
         if (!state.history.length) {
-            var empty = document.createElement('div');
-            empty.className = 'hst-row';
-            var lb = document.createElement('div');
-            lb.className = 'lbl';
-            var sm0 = document.createElement('small');
-            sm0.textContent = 'Nothing published yet.';
-            lb.appendChild(sm0);
-            empty.appendChild(lb);
-            box.appendChild(empty);
+            box.appendChild(el('p', 'fp-note', 'Nothing published yet.'));
             return;
         }
-        state.history.forEach(function (h, i) {
-            var row = document.createElement('div');
-            row.className = 'hst-row';
-            var lbl = document.createElement('div');
-            lbl.className = 'lbl';
-            var b = document.createElement('b');
-            b.textContent = when(h.published_at) + (i === 0 && s.published ? ' · live' : '');
-            var sm = document.createElement('small');
-            sm.textContent = h.published_by ? 'Published by ' + h.published_by : 'Published';
-            lbl.appendChild(b);
-            lbl.appendChild(sm);
-            row.appendChild(lbl);
-            var ctl = document.createElement('div');
-            ctl.className = 'ctl fp-wide';
-            var btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'hst-btn ghost';
-            btn.textContent = 'Restore';
-            btn.setAttribute('data-revision', h.revision);
-            btn.addEventListener('click', function () { restore(h.revision); });
-            ctl.appendChild(btn);
-            row.appendChild(ctl);
+        var oldest = state.history[state.history.length - 1].revision;
+        state.history.forEach(function (h) {
+            var row = el('div', 'fp-h');
+            var tx = el('span', 'tx', when(h.published_at));
+            var first = h.revision === oldest && state.history.length < 20;
+            tx.appendChild(el('small', null, [h.published_by, first ? 'first plan' : 'published'].filter(Boolean).join(' · ')));
+            row.appendChild(tx);
+            if (s.published && h.revision === s.published_revision) {
+                row.appendChild(el('span', 'fp-tag', 'Guests see this'));
+            } else if (!phone) {
+                var btn = el('button', 'fp-btn');
+                btn.type = 'button';
+                btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.6"/><path d="M4 4v4.6h4.6"/><path d="M12 8v4.5l3 2"/></svg>';
+                btn.appendChild(document.createTextNode('Restore'));
+                btn.setAttribute('data-revision', h.revision);
+                btn.addEventListener('click', function () { restore(h.revision); });
+                row.appendChild(btn);
+            }
             box.appendChild(row);
         });
     }
-
     function refresh() {
         return api(root.getAttribute('data-status-url'), null, {method: 'GET'}).then(function (d) {
             state.status = d.status;
@@ -124,8 +144,18 @@
             .catch(function (e) { show(e.message); refresh(); });
     }
 
+    document.getElementById('fp-discard').addEventListener('click', function () {
+        ask('Discard the draft? It goes back to the plan guests see now.', 'Discard draft')
+            .then(function (ok) {
+                if (!ok) return;
+                show('');
+                return api(root.getAttribute('data-discard-url'), {base_revision: state.status.draft_revision}).then(refresh);
+            })
+            .catch(function (e) { show(e.message); refresh(); });
+    });
+
     document.getElementById('fp-remove').addEventListener('click', function () {
-        ask('Remove the floor plan? Guests go back to the list. You can publish the draft again later.', 'Remove plan')
+        ask('Remove the floor plan? Guests go back to the list of lights. The draft and history are kept, so you can publish again later.', 'Remove floor plan')
             .then(function (ok) {
                 if (!ok) return;
                 show('');

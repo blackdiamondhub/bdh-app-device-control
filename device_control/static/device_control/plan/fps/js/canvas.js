@@ -51,8 +51,19 @@ window.Canvas = (function () {
   /* Screen pixels. A finger covers about 9 mm and lands where it looked, not
    * where it was: the handle has to be bigger and the "did this move or was it
    * a tap" threshold has to be looser, or every tap smears whatever it hit. */
-  const HANDLE_PX = () => (touching() ? 15 : 10);
-  const KNOB_PX = () => (touching() ? 11 : 6);
+  /* BDH (touch targets): handles show at about 24 px under a finger and
+   * 16 px under a mouse, and every one is grabbed by a 48 px box. */
+  const HANDLE_PX = () => (touching() ? 24 : 16);
+  const KNOB_PX = () => (touching() ? 12 : 8);
+  const HIT_PX = 48;
+  /* The invisible 48 px target a handle is grabbed by; the visible handle
+   * is drawn after it with pointer-events off. */
+  function hitBox(g, x, y, style) {
+    const s = HIT_PX / (S.view.zoom || 1);
+    const r = el('rect', { x: x - s / 2, y: y - s / 2, width: s, height: s, fill: 'transparent', class: 'handle-hit', style });
+    g.appendChild(r);
+    return r;
+  }
   const SLOP_PX = () => (touching() ? 9 : 3);
 
   function setPointerKind(type) {
@@ -225,13 +236,23 @@ window.Canvas = (function () {
       compositing: 'flat',
       /* The light as data for the light canvas, where there is one. */
       light: canvasLight() ? 'data' : 'svg',
-      /* Neutral light to work by (main.js), unless an hour is being
-       * previewed on the time slider, which shows that hour's real light. */
-      lightMode: S.lightPref === 'neutral' && !S.when ? 'neutral' : undefined,
+      /* BDH: always neutral (no night, no time of day); see below. */
       lampStops: quality().stops,
       /* An hour other than now is being shown: sun.sun cannot say where the
        * sun is then, so the house's location answers (sun.js `scene`). */
       sunPreview: !!S.when,
+      /* BDH device pins (bdh-editor.js), sized for the screen. */
+      pinNodes: window.BDHEditor && BDHEditor.pinNodes
+        ? (item, P) => BDHEditor.pinNodes(item, P, S.view.zoom, Store.floor()) : undefined,
+      /* The trace photo under the drawing, editor only. */
+      backdropNodes: window.BDHEditor && BDHEditor.backdropNodes
+        ? (fl, P) => BDHEditor.backdropNodes(fl, P, S.view.zoom) : undefined,
+      labelScale: window.BDHEditor ? Math.max(0.6, Math.min(3, 1.3 / (S.view.zoom || 1))) : undefined,
+      pinRadius: window.BDHEditor && BDHEditor.pinRadius ? BDHEditor.pinRadius() / (S.view.zoom || 1) : undefined,
+      noDaylight: !!window.BDHEditor,
+      overlayNodes: window.BDHEditor && BDHEditor.overlayNodes
+        ? (fl, P) => BDHEditor.overlayNodes(fl, P, S.view.zoom) : undefined,
+      lightMode: 'neutral',
     };
   }
 
@@ -362,6 +383,13 @@ window.Canvas = (function () {
      * marker, so turning "the array" only ever turned the marker's icon. */
     for (const t of PlanScene.hitTargets(floor, S.library, P, S.states, null, { tapAreas: false })) {
       if (t.target !== 'item') continue;
+      /* BDH device pins: a 48 px circle on screen, whatever the zoom. */
+      const it = window.BDHEditor && BDHEditor.pinNodes ? (floor.items || []).find((x) => String(x.id) === String(t.id)) : null;
+      if (it && it.kind !== 'furniture') {
+        out.push({ tag: 'circle', attrs: { cx: P.X(it.at[0]), cy: P.Y(it.at[1]), r: 24 / S.view.zoom, fill: 'transparent',
+          class: 'hit item-hit', 'data-item': String(it.id) } });
+        continue;
+      }
       out.push({ tag: t.tag, attrs: Object.assign({ class: 'hit item-hit' + (t.outline ? ' hit-outline' : '') }, t.attrs,
         { 'data-item': String(t.id) }) });
     }
@@ -665,16 +693,20 @@ window.Canvas = (function () {
       const b = furnitureBox(item, type);
       const g = el('g', { 'pointer-events': 'all', class: 'size-handle' });
       const size = HANDLE_PX() / (S.view.zoom || 1);
+      /* BDH: edge handles only when the piece is big enough on screen that
+       * they don't pile into the corners (a kitchen island at 50% on a tablet). */
+      const roomy = (Math.min(b.w, b.h) * (S.view.zoom || 1)) >= HANDLE_PX() * 4;
       for (const [dx, dy] of [[-1,-1],[0,-1],[1,-1],[1,0],[1,1],[0,1],[-1,1],[-1,0]]) {
+        if (!roomy && dx && dy === 0 || !roomy && dy && dx === 0) continue;
         const [x, y] = turned(dx * b.w / 2, dy * b.h / 2, b.rot);
         const angle = ((Math.atan2(dy, dx) * 180 / Math.PI + b.rot) % 180 + 180) % 180;
         const cursor = ['ew', 'nwse', 'ns', 'nesw'][Math.round(angle / 45) % 4];
-        const handle = el('rect', { x: P.X(b.cx + x) - size / 2, y: P.Y(b.cy + y) - size / 2,
-          width: size, height: size, rx: 1, class: 'handle', style: `cursor:${cursor}-resize` });
+        const handle = hitBox(g, P.X(b.cx + x), P.Y(b.cy + y), `cursor:${cursor}-resize`);
+        g.appendChild(el('rect', { x: P.X(b.cx + x) - size / 2, y: P.Y(b.cy + y) - size / 2,
+          width: size, height: size, rx: size / 2, class: 'handle', 'pointer-events': 'none' }));
         handle.dataset.resize = item.id;
         handle.dataset.dx = dx; handle.dataset.dy = dy;
         handle.appendChild(el('title', {}, 'Drag to resize; Shift keeps proportions'));
-        g.appendChild(handle);
       }
       ov.appendChild(g);
       return;
@@ -711,15 +743,15 @@ window.Canvas = (function () {
       const rx = ext ? ext.rx : R, ry = ext ? ext.ry : R;
       const [ox, oy] = turned(dx * rx, dy * ry, (line || ext) ? rot : 0);
       const size = HANDLE_PX() / (S.view.zoom || 1);
-      const h = el('rect', {
-        x: cx + ox - size / 2, y: cy + oy - size / 2, width: size, height: size, rx: 1.5,
-        class: 'handle', style: `cursor:${dx ? 'ew-resize' : 'ns-resize'}`,
-      });
+      const h = hitBox(g, cx + ox, cy + oy, `cursor:${dx ? 'ew-resize' : 'ns-resize'}`);
+      g.appendChild(el('rect', {
+        x: cx + ox - size / 2, y: cy + oy - size / 2, width: size, height: size, rx: size / 4,
+        class: 'handle', 'pointer-events': 'none',
+      }));
       h.dataset.resize = item.id;
       /* Which of the two properties this handle drags. Read back on pointerdown
        * so the drag never has to guess from the direction it ended up moving. */
       if (ext) h.dataset.axis = dx ? 'x' : 'y';
-      g.appendChild(h);
     }
     ov.appendChild(g);
   }
@@ -863,9 +895,9 @@ window.Canvas = (function () {
     g.appendChild(el('line', { x1: cx, y1: cy, x2: hx, y2: hy, stroke: 'var(--accent)', 'stroke-width': 1.2, opacity: 0.6, 'pointer-events': 'none' }));
     /* Constant on SCREEN, like the square resize handles beside it: a radius in
      * scene units alone drew a 6px knob at Fit and a 36px one at 600%. */
-    const knob = el('circle', { cx: hx, cy: hy, r: KNOB_PX() / (S.view.zoom || 1), class: 'handle' });
+    const knob = hitBox(g, hx, hy, 'cursor:grab');
     knob.dataset.rotate = item.id;
-    g.appendChild(knob);
+    g.appendChild(el('circle', { cx: hx, cy: hy, r: KNOB_PX() / (S.view.zoom || 1), class: 'handle', 'pointer-events': 'none' }));
     ov.appendChild(g);
   }
 
@@ -2114,15 +2146,21 @@ window.Canvas = (function () {
      * example). A shallow copy would make editing one placed label mutate the
      * library default and every later label in the session. */
     const props = Store.clone(t.defaults || {});
-    Store.mutate(() => {
-      floor.items.push({
-        id, kind, type,
-        at: [round4(ft.x), round4(ft.y)],
-        room: room ? room.id : null,
-        entity: kind === 'furniture' ? undefined : null,
-        name: null, props,
-      });
-    }, 'place ' + type);
+    /* BDH: furniture lands centred on the tap, and a device placed from the
+     * Home Assistant list arrives already linked (bdh-editor.js). */
+    let at = [round4(ft.x), round4(ft.y)];
+    if (kind === 'furniture' && props.w && props.h) at = [round4(ft.x - props.w / 2), round4(ft.y - props.h / 2)];
+    const extra = kind !== 'furniture' && window.BDHEditor && BDHEditor.placing
+      ? BDHEditor.placing(typeKey, room, floor, ft) : null;
+    if (extra === false) return null;
+    const item = { id, kind, type, at, room: room ? room.id : null,
+      entity: kind === 'furniture' ? undefined : null, name: null, props };
+    if (extra) {
+      item.entity = extra.entity || null;
+      item.name = extra.name || null;
+      item.props = Object.assign(props, { bdh: extra.bdh });
+    }
+    Store.mutate(() => { floor.items.push(item); }, 'place ' + type);
     Store.select('item', id);
     return id;
   }
@@ -2157,6 +2195,11 @@ window.Canvas = (function () {
       const op = { id, type: typeKey, room: hit.room.id, wall: e.wall, at: round4(at), w };
       for (const k of ['h', 'sill', 'swing', 'hinge', 'leaves', 'leafRatio', 'slideTo', 'trackFt', 'depth', 'curtain']) {
         if (dp[k] !== undefined) op[k] = dp[k];
+      }
+      /* BDH: stairs are an opening with a BDH kind of their own. */
+      if (window.BDHEditor && BDHEditor.apertureBdh) {
+        const b = BDHEditor.apertureBdh(typeKey);
+        if (b) op.bdh = b;
       }
       floor.openings.push(op);
     }, 'place ' + (def.label || 'opening'));
@@ -2330,15 +2373,44 @@ window.Canvas = (function () {
    * fitted plan looked small — plus 2 px, so that rounding can never summon
    * the scrollbars whose arrival would shrink the pane and fit again. */
   let fitted = false, fitWatch = null, fitSettle = 0;
+  /* BDH: Fit frames what is drawn, not the open-ended drawing area around
+   * it (the area always runs 30 ft past the last wall). */
+  function drawingBox() {
+    const floor = Store.floor();
+    if (!floor || !scene) return null;
+    const xs = [], ys = [];
+    for (const r of floor.rooms || []) {
+      const pts = r.shape === 'poly' && Array.isArray(r.points) ? r.points
+        : (r.rect ? [[r.rect[0], r.rect[1]], [r.rect[0] + r.rect[2], r.rect[1] + r.rect[3]]] : []);
+      for (const p of pts) { xs.push(p[0]); ys.push(p[1]); }
+    }
+    for (const it of floor.items || []) if (it.at) { xs.push(it.at[0]); ys.push(it.at[1]); }
+    if (!xs.length) return null;
+    const P = scene.projector;
+    return { x: P.X(Math.min(...xs)), y: P.Y(Math.min(...ys)), w: Math.max(P.S(4), P.X(Math.max(...xs)) - P.X(Math.min(...xs))),
+      h: Math.max(P.S(4), P.Y(Math.max(...ys)) - P.Y(Math.min(...ys))) };
+  }
   function fitZoom() {
     const cs = getComputedStyle(wrap);
     const w = wrap.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 2;
     const h = wrap.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 2;
+    const b = drawingBox();
+    if (b) { const m = 64; return Math.min((w - m) / (b.w + 60), (h - m) / (b.h + 60)); }
     return Math.min(w / scene.width, h / scene.height);
+  }
+  function centreDrawing() {
+    const b = drawingBox();
+    if (!b) return;
+    const z = S.view.zoom;
+    const r = svg.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    const cx = r.left + (b.x + b.w / 2) * z, cy = r.top + (b.y + b.h / 2) * z;
+    wrap.scrollLeft += cx - (wr.left + wr.width / 2);
+    wrap.scrollTop += cy - (wr.top + wr.height / 2);
   }
   function fit() {
     if (!scene) return;
     zoomTo(fitZoom());
+    centreDrawing();
     fitted = true;
     if (!fitWatch && window.ResizeObserver) {
       /* While the pane is being dragged to a new size only the SVG's box
@@ -2349,6 +2421,7 @@ window.Canvas = (function () {
       fitWatch = new ResizeObserver(() => {
         if (!fitted || !scene) return;
         zoomTo(fitZoom(), null, true);
+        centreDrawing();
         fitted = true;
         clearTimeout(fitSettle);
         fitSettle = setTimeout(() => { if (fitted) paint(); }, 150);
@@ -2478,5 +2551,16 @@ window.Canvas = (function () {
     nudgeRotation: onScreen(nudgeRotation), nudgeSize: onScreen(nudgeSize), nudgePosition: onScreen(nudgePosition),
     duplicateSelected: onScreen(duplicateSelected), alignMulti: onScreen(alignMulti), nodeToEl,
     furnitureBox, resizedBox, frontAngle, knobAt, snapVertex,
+    /* BDH: the trace-photo drag in bdh-shell.js works in feet. */
+    feetAt: (ev) => feetAt(ev, false),
+    /* BDH: feet -> page pixels, for the item toolbars over the plan. */
+    screenOf: (x, y) => {
+      flushPaint();
+      const P = scene ? scene.projector : null;
+      if (!P || !svg) return null;
+      const r = svg.getBoundingClientRect();
+      return { x: r.left + P.X(x) * S.view.zoom, y: r.top + P.Y(y) * S.view.zoom };
+    },
+    placeType: (typeKey, ft) => { flushPaint(); return placeType(typeKey, ft); },
   };
 }());

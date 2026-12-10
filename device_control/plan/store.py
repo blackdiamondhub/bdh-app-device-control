@@ -169,15 +169,25 @@ def has_unpublished_changes():
     return not drafts.filter(doc=Subquery(pub)).exists()
 
 
+def floors_summary(doc):
+    """'3 floors and Outside', as the Settings card and Publish say it."""
+    floors = (doc or {}).get("floors", [])
+    indoor = sum(1 for f in floors if f.get("kind") != "outside")
+    text = f"{indoor} floor" + ("" if indoor == 1 else "s")
+    return text + (" and Outside" if len(floors) > indoor else "")
+
+
 def status():
-    pub = Plan.objects.filter(state=Plan.PUBLISHED).defer("doc").first()
+    pub = Plan.objects.filter(state=Plan.PUBLISHED).first()
     d = Plan.objects.filter(state=Plan.DRAFT).defer("doc").first()
     return {
         "published": bool(pub),
         "published_revision": pub.revision if pub else None,
         "published_at": pub.updated_at.isoformat() if pub else None,
         "published_by": pub.updated_by if pub else None,
+        "published_summary": floors_summary(pub.doc) if pub else "",
         "draft_revision": d.revision if d else None,
+        "draft_saved_at": d.updated_at.isoformat() if d else None,
         "unpublished_changes": has_unpublished_changes(),
     }
 

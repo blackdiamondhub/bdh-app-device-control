@@ -674,10 +674,10 @@ window.Panels = (function () {
       box.appendChild(h('p', { class: 'empty' }, 'No floors yet. Use + in the floor bar to add one.'));
       return;
     }
-    if (S.multi.length > 1) return renderMultiPanel(box);
-    /* BDH: our own panels for a floor, room, opening and item; the FPS ones
-     * edit far more than a BDH plan can hold. */
+    /* BDH: our own panels for a floor, room, opening, item and a group; the
+     * FPS ones edit far more than a BDH plan can hold. */
     if (window.BDHEditor && BDHEditor.inspector(box, floor)) return;
+    if (S.multi.length > 1) return renderMultiPanel(box);
     const sel = Store.selected();
     if (window.NotesUI) {
       if (S.selection?.kind === 'annotation' && sel) return NotesUI.renderInspector(box, sel);

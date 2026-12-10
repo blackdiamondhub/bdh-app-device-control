@@ -3246,6 +3246,8 @@
     const glowDefs = new Set(['fpsGlow']);
 
     layers.sheet.push({ tag: 'rect', attrs: { x: 0, y: 0, width, height, fill: theme.sheet } });
+    /* BDH: the floor's trace photo, under everything (bdh-shell.js). */
+    if (typeof opts.backdropNodes === 'function') layers.sheet.push(...(opts.backdropNodes(floor, P) || []));
 
     /* ---- reuse ----
      *
@@ -3681,7 +3683,8 @@
     };
     const baseFills = [];
     const sideLights = [];
-    if (neutral || (sunScene && sunScene.day > 0.02)) {
+    /* BDH: `noDaylight` keeps the editor's rooms their own dark fill. */
+    if (!opts.noDaylight && (neutral || (sunScene && sunScene.day > 0.02))) {
       for (const room of floor.rooms || []) {
         /* Neutral: the even wash a room gets from the sky by day, the same
          * in every room, and nothing else. */
@@ -4283,13 +4286,18 @@
           // Keep the original scheme frame below the material and all linework above.
           furnitureNodes.splice(1, 0, ...finishes);
         }
+        /* BDH: a mirrored item flips across its own vertical centre line,
+         * inside the rotation (so a mirrored, turned sofa turns as a whole). */
+        const mirror = item.props && item.props.bdh && item.props.bdh.mirror
+          ? `matrix(-1 0 0 1 ${2 * (c.X + c.W / 2)} 0)` : null;
         for (const n of furnitureNodes) {
           n.itemId = item.id;
           /* A furniture drawer may already rotate its own details (radial
            * leaves/fronds, for example). Preserve that local transform when
            * rotating the whole item; replacing it made a turned plant collapse
            * all of its leaves back onto one axis. */
-          if (p.rot) n.attrs.transform = [`rotate(${p.rot} ${c.X + c.W / 2} ${c.Y + c.H / 2})`, n.attrs.transform].filter(Boolean).join(' ');
+          const turn = p.rot ? `rotate(${p.rot} ${c.X + c.W / 2} ${c.Y + c.H / 2})` : null;
+          if (turn || mirror) n.attrs.transform = [turn, mirror, n.attrs.transform].filter(Boolean).join(' ');
           target.push(n);
         }
         if (record) {
@@ -4302,6 +4310,12 @@
           });
         }
       } else {
+        /* BDH: the editor draws its own device pins (the guest view's round
+         * and square buttons with the device's icon) instead of FPS markers. */
+        if (typeof opts.pinNodes === 'function') {
+          for (const n of opts.pinNodes(item, P) || []) { n.itemId = item.id; layers.markers.push(n); }
+          continue;
+        }
         const ctx = {
           room: roomAt(floor, item.at[0], item.at[1]), darkFloor, night: scrim > 0.08,
           nightness: lightCfg.scrim > 0 ? clamp(scrim / lightCfg.scrim, 0, 1) : 0,
@@ -4535,7 +4549,8 @@
           x: P.X(ix) + fw / 2, y: P.Y(iy) + fh / 2, w: fw, h: fh,
         });
       } else {
-        const r = markerRadius(item, t, P);
+        /* BDH: the editor's pins are a fixed size on screen (opts.pinRadius). */
+        const r = typeof opts.pinRadius === 'number' ? opts.pinRadius + 4 * (opts.labelScale || 1) : markerRadius(item, t, P);
         /* A marker sitting under a name is the thing that actually looks
          * broken — a fan especially — so it costs more than furniture does. */
         labelBlockers.push({ rect: false, weight: 6, x: P.X(ix), y: P.Y(iy), r });
@@ -4575,7 +4590,8 @@
        * metrics API that works in Node, the browser and an exported file
        * alike. 6.2px per character at 11px is close enough that the pill never
        * clips, and a little slack looks deliberate. */
-      const scale = Math.max(0.25, Math.min(4, num(room.chip_scale, 1)));
+      /* BDH: opts.labelScale keeps names a readable size on screen at any zoom. */
+      const scale = Math.max(0.25, Math.min(4, num(room.chip_scale, 1))) * (opts.labelScale || 1);
       const wName = name.length * 6.2 * scale;
       const wCount = count ? (count.length * 6.6 + 10) * scale : 0;
       const w = wName + wCount + 18 * scale;
@@ -4668,7 +4684,8 @@
       layers.labels.push({
         tag: 'text', text: name, roomId: room.id,
         attrs: Object.assign({
-          x: cx - (wCount ? wCount / 2 : 0), y: cy + 4 * scale, 'font-size': 11 * scale, 'font-weight': 600,
+          x: cx - (wCount ? wCount / 2 : 0), y: cy + 4 * scale, 'font-size': 11 * scale, 'font-weight': opts.labelScale ? 400 : 600,
+          'letter-spacing': opts.labelScale ? '0.06em' : undefined,
           'text-anchor': 'middle', fill: inkFill, 'pointer-events': 'none', transform: rot,
         }, chipCfg.style === 'pill' ? {} : {
           stroke: theme.roomLabelHalo, 'stroke-width': 3 * scale, 'paint-order': 'stroke', 'stroke-linejoin': 'round',
@@ -4685,6 +4702,9 @@
         });
       }
     }
+
+    /* BDH: editor overlays drawn above the names (the wall-screen marker). */
+    if (typeof opts.overlayNodes === 'function') layers.labels.push(...(opts.overlayNodes(floor, P) || []));
 
     /* ---- compass ----
      *

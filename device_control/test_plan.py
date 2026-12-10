@@ -21,6 +21,7 @@ from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import TestCase, override_settings, tag
 from django.urls import reverse
 
+from . import plan_views
 from .device_config import get_all_entity_ids
 from .models import Plan, PlanCounter, PlanMedia, PlanRevision
 from .plan import archive, imaging, schema, store
@@ -387,8 +388,25 @@ class AdminOnlyTests(PlanTestBase):
         admin_client(self)
         r = self.client.get(reverse("device_control_plan_settings"))
         self.assertEqual(r.status_code, 200)
-        self.assertContains(r, "No plan yet: guests see the list")
-        self.assertContains(r, "Edit on a computer or tablet.")
+        self.assertContains(r, "Open editor")
+        self.assertContains(r, "Edit on a computer or tablet")
+        self.assertContains(r, 'id="fp-discard"')
+        self.assertContains(r, "Remove floor plan")
+
+    def test_settings_status_summary(self):
+        """The card says when it was published, by whom and what (the v3
+        card), and when the draft was saved."""
+        doc = copy.deepcopy(self.doc)
+        d = store.ensure_draft()
+        d = store.save_draft(doc, d.revision)
+        store.publish(d.revision)
+        s = store.status()
+        self.assertTrue(s["published"])
+        self.assertEqual(s["published_summary"], store.floors_summary(doc))
+        self.assertTrue(s["draft_saved_at"])
+        self.assertEqual(store.floors_summary({"floors": [{"kind": "indoor"}]}), "1 floor")
+        self.assertEqual(store.floors_summary({"floors": [{"kind": "indoor"}, {"kind": "indoor"}, {"kind": "outside"}]}),
+                         "2 floors and Outside")
 
     def test_settings_page_is_registered(self):
         from .plugin import spec
@@ -398,6 +416,48 @@ class AdminOnlyTests(PlanTestBase):
         from bdh_sdk.ha_scope import SERVICES
         for svc in ("turn_on", "turn_off"):
             self.assertEqual(f"ha.call:fan.{svc}" in spec.permissions, ("fan", svc) in SERVICES)
+
+
+class EntityListTests(PlanTestBase):
+    """The editor's entity list includes every entity the draft links, so a
+    switch-bound device isn't drawn as missing just because switches are
+    only listed when searched for."""
+
+    STATES = [
+        {"entity_id": "light.kitchen", "state": "on", "attributes": {"friendly_name": "Kitchen"}},
+        {"entity_id": CATALOG_SWITCH, "state": "off", "attributes": {"friendly_name": "Fan switch"}},
+        {"entity_id": "switch.unrelated", "state": "off", "attributes": {"friendly_name": "Pump"}},
+    ]
+
+    def test_bound_switch_listed_unsearched(self):
+        admin_client(self)
+        d = store.ensure_draft()
+        store.save_draft(self.doc, d.revision)
+        with patch("device_control.plan_views.get_all_states", return_value=self.STATES):
+            rows = self.client.get(reverse("device_control_plan_entities")).json()["entities"]
+        ids = {r["entity_id"]: r for r in rows}
+        self.assertIn(CATALOG_SWITCH, ids)
+        self.assertTrue(ids[CATALOG_SWITCH]["bound"])
+        self.assertNotIn("switch.unrelated", ids)
+        self.assertIn("light.kitchen", ids)
+        with patch("device_control.plan_views.get_all_states", return_value=self.STATES):
+            rows = self.client.get(reverse("device_control_plan_entities") + "?q=pump").json()["entities"]
+        self.assertEqual([r["entity_id"] for r in rows], ["switch.unrelated"])
+
+    def test_bound_entity_survives_the_list_cap(self):
+        """A home with more lights than the cap: the linked switch sorts
+        after them all, and must still be listed (or the editor calls it
+        missing in Home Assistant)."""
+        admin_client(self)
+        d = store.ensure_draft()
+        store.save_draft(self.doc, d.revision)
+        many = [{"entity_id": f"light.l{i:04d}", "state": "off", "attributes": {"friendly_name": f"L{i:04d}"}}
+                for i in range(plan_views.ENTITY_LIST_CAP + 20)]
+        with patch("device_control.plan_views.get_all_states", return_value=many + self.STATES):
+            rows = self.client.get(reverse("device_control_plan_entities")).json()["entities"]
+        ids = {r["entity_id"] for r in rows}
+        self.assertIn(CATALOG_SWITCH, ids)
+        self.assertEqual(len(ids - {CATALOG_SWITCH}), plan_views.ENTITY_LIST_CAP)
 
 
 class DraftPublishTests(PlanTestBase):
@@ -569,6 +629,63 @@ class GuestSetTests(PlanTestBase):
         check = store.publish_check(draft, self.doc, catalog)
         self.assertEqual([x["entity_id"] for x in check["losing_access"]], ["cover.living_shade"])
         self.assertEqual(check["broken_links"], [])
+
+
+class PublishCheckApiTests(PlanTestBase):
+    """Each row of the Publish window comes from data that triggers it: OK
+    (nothing listed), missing (Fix), guests will lose (Review) and not
+    linked (information); HA down lists no false 'missing' rows."""
+
+    LIVE = (CATALOG_LIGHT, "light.hidden_lamp", "light.no_pin", "light.in_more", "cover.living_shade",
+            CATALOG_SWITCH, "light.upstairs", "switch.patio_deck_heaters")
+
+    def setUp(self):
+        super().setUp()
+        admin_client(self)
+        self.publish_doc()
+
+    def check(self, draft, live=LIVE, down=False):
+        store.save_draft(draft, store.ensure_draft().revision)
+        ha = FakeHA({e: on() for e in live}, down=down)
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha):
+            r = self.client.get(reverse("device_control_plan_publish_check"))
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def clean(self):
+        doc = self.p.build()
+        drop = {self.p.dev["unlinked"], self.p.dev["nopin"]}
+        doc["devices"] = [d for d in doc["devices"] if d["id"] not in drop]
+        doc["pins"] = [p for p in doc["pins"] if p["device"] not in drop]
+        return doc
+
+    def test_ok(self):
+        c = self.check(self.clean())
+        self.assertTrue(c["ha_ok"])
+        for row in ("broken_links", "not_linked", "not_placed", "losing_access"):
+            self.assertEqual(c[row], [], row)
+
+    def test_missing(self):
+        c = self.check(self.clean(), live=[e for e in self.LIVE if e != "light.in_more"])
+        self.assertEqual([x["entity_id"] for x in c["broken_links"]], ["light.in_more"])
+        self.assertEqual(c["losing_access"], [])
+
+    def test_guests_will_lose(self):
+        doc = self.clean()
+        device_by(doc, self.p.dev["more"])["in_more_controls"] = False
+        device_by(doc, self.p.dev["more"])["hidden"] = True
+        c = self.check(doc)
+        self.assertEqual([x["entity_id"] for x in c["losing_access"]], ["light.in_more"])
+
+    def test_not_linked(self):
+        c = self.check(self.p.build())
+        self.assertEqual([x["device_id"] for x in c["not_linked"]], [self.p.dev["unlinked"]])
+        self.assertEqual([x["device_id"] for x in c["not_placed"]], [self.p.dev["nopin"]])
+
+    def test_ha_down_is_not_missing(self):
+        c = self.check(self.clean(), down=True)
+        self.assertFalse(c["ha_ok"])
+        self.assertEqual(c["broken_links"], [])
 
 
 class FakeHA:
@@ -986,6 +1103,17 @@ class CsrfTests(PlanTestBase):
         r = self.client.post(reverse("device_control_plan_publish"), pub, content_type="application/json",
                              HTTP_X_CSRFTOKEN=token)
         self.assertEqual(r.status_code, 200, r.content)
+
+    def test_every_editor_write_refuses_without_the_token(self):
+        admin_client(self)
+        self.publish_doc()
+        for name, method in (("device_control_plan_draft", "put"), ("device_control_plan_publish", "post"),
+                             ("device_control_plan_restore", "post"), ("device_control_plan_discard", "post"),
+                             ("device_control_plan_remove", "post"), ("device_control_plan_media_upload", "post"),
+                             ("device_control_plan_import", "post")):
+            r = getattr(self.client, method)(reverse(name), "{}", content_type="application/json")
+            self.assertEqual(r.status_code, 403, name)
+        self.assertIsNotNone(store.published())
 
     def test_settings_writes_need_the_rendered_token(self):
         admin_client(self)

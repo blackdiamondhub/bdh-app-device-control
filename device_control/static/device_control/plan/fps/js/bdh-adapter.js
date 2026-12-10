@@ -315,7 +315,9 @@ window.BDHAdapter = (function () {
         extent: openExtent(xs, ys),
         grid: { size: 0.5, snap: true, reference: null }, sun: null, popup: null, boundaries,
         rooms, openings, items, bdh: { kind: f.kind || 'indoor',
-          wall_screen: f.wall_screen ? [ft(f.wall_screen.x), ft(f.wall_screen.y)] : null } };
+          wall_screen: f.wall_screen ? [ft(f.wall_screen.x), ft(f.wall_screen.y)] : null,
+          background: f.background ? Object.assign({}, f.background, { x: ft(f.background.x), y: ft(f.background.y),
+            w: ft(f.background.w), h: ft(f.background.h) }) : null } };
     });
     // Devices with no pin and no window: in More controls only (or hidden).
     const onOpening = new Set(doc.openings.map((o) => o.device).filter(Boolean));
@@ -378,7 +380,12 @@ window.BDHAdapter = (function () {
       const fid = idFor(pf.id, 'floor');
       const pfl = prevFloor.get(fid);
       const floor = { id: fid, name: (pf.name || 'Floor').slice(0, 80), order, kind: (pf.bdh && pf.bdh.kind) || (pfl && pfl.kind) || 'indoor' };
-      if (pfl && pfl.background) floor.background = pfl.background;
+      const bg = pf.bdh && 'background' in pf.bdh ? pf.bdh.background : (pfl ? pfl.background : null);
+      if (bg && pf.bdh && 'background' in pf.bdh) {
+        floor.background = { media_id: bg.media_id, x: inch(bg.x), y: inch(bg.y), w: Math.max(1, inch(bg.w)),
+          h: Math.max(1, inch(bg.h)), rotation: Math.round((Number(bg.rotation) || 0) * 10) / 10,
+          opacity: Math.max(0, Math.min(1, Number(bg.opacity) || 0)), locked: !!bg.locked, visible: bg.visible !== false };
+      } else if (bg) floor.background = bg;
       const ws = pf.bdh && pf.bdh.wall_screen;
       if (ws) floor.wall_screen = { x: inch(ws[0]), y: inch(ws[1]) };
       else if (pfl && pfl.wall_screen && !(pf.bdh && 'wall_screen' in pf.bdh)) floor.wall_screen = pfl.wall_screen;
@@ -719,6 +726,6 @@ window.BDHAdapter = (function () {
   }
 
   return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff,
-    sideBoundaries, sharedSides, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES,
+    sideBoundaries, sharedSides, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
     _test: { dropCollinear, fpsEdges, signedArea } };
 }());

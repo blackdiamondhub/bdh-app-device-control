@@ -77,7 +77,8 @@
   function scheduleSave() {
     clearTimeout(saveTimer);
     if (!autosaveOn() || saveState === 'stale') return;
-    saveTimer = setTimeout(save, 1500);
+    /* BDH: short, so the status settles to Draft saved about a second after an edit. */
+    saveTimer = setTimeout(save, 600);
   }
 
   async function save() {
@@ -218,12 +219,8 @@
    * because it is a fact about how somebody works, not about their house. */
   let quickBarOn = false;
   const QUICK_KEY = 'fps.quickbar';
-  try {
-    const saved = window.localStorage.getItem(QUICK_KEY);
-    quickBarOn = saved === null
-      ? !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
-      : saved === '1';
-  } catch (e) { /* an iframe with site data blocked; the button still works */ }
+  /* BDH: no shortcut bar (UX: unlabelled glyph buttons). Nudge and turn live
+   * in the selected thing's own labelled panel instead. */
 
   function showQuickBar(on) {
     quickBarOn = !!on;
@@ -594,5 +591,6 @@
   /* BDH: no live-update stream (api/project/stream); a stale save is
    * reported by the server's 409 instead. */
 
+  window.FPSMain = { runAction, setOverlay };
   boot();
 }());
