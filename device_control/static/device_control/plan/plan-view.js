@@ -719,15 +719,12 @@
         if (openPanel) fillPanel();
     }
 
-    // The Lights tab's badge: lights on, every floor and More controls. The
-    // same count as the summary (lights only, never fans, heaters or shades).
+    // With a plan the Lights tab shows no count (bdh-ux: one count only).
+    // The summary's "N lights on, <floor>" is the count; a whole-house badge
+    // next to it disagreed whenever another floor had a light on.
     function updateBadge() {
         var badge = document.getElementById('tabcount-lights');
-        if (!badge) return;
-        var n = plan.devices.filter(function (d) { return d.kind === 'light' && isOn(d.id) && !isDead(d.id); }).length;
-        badge.textContent = n;
-        badge.hidden = n === 0;
-        badge.setAttribute('aria-label', n + (n === 1 ? ' light on' : ' lights on'));
+        if (badge) badge.hidden = true;
     }
 
     // ── tap, panel and actions ─────────────────────────────────────────

@@ -1254,6 +1254,20 @@ class GuestPageTests(PlanTestBase):
         for editor in ("plan/editor.js", "plan/fps/", "floorplan-studio"):
             self.assertNotIn(editor, html)
 
+    def test_lights_tab_has_one_count_with_a_plan(self):
+        """The summary line is the only lights-on count with a plan. The tab
+        badge used to count every floor and disagreed with "N lights on,
+        <floor>" (seen live: badge 4, summary 3)."""
+        path = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "plan-view.js")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        body = src[src.index("function updateBadge()"):]
+        body = body[:body.index("\n    }\n")]
+        self.assertIn("badge.hidden = true", body)
+        self.assertNotIn("textContent", body)
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn("panel.classList.contains('dc-has-plan')", html)
+
     def test_guest_page_without_plan_has_no_plan_script(self):
         r = self.client.get(reverse("device_control"))
         self.assertNotIn("plan/plan-view.js", r.content.decode())
