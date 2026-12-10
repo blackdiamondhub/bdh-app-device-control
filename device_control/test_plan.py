@@ -3306,6 +3306,167 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.reading"))
 
 
+    def _lamp_doc(self, entity, label, state):
+        """The fixture plus one plain light in Living, clear of the others."""
+        doc = copy.deepcopy(self.doc)
+        floor = doc["floors"][0]["id"]
+        lamp = U()
+        doc["devices"].append({"id": lamp, "entity_id": entity, "label": label, "icon": None,
+                               "kind": "light", "floor": floor, "counts_as": "inside", "in_floor_off": True,
+                               "hidden": False, "in_more_controls": False})
+        doc["pins"].append({"id": U(), "device": lamp, "floor": floor, "x": 100, "y": 100})
+        self.ha.states[entity] = {"state": state, "attributes": {}}
+        return doc, lamp
+
+    RECT_JS = "return document.querySelector(arguments[0]).getBoundingClientRect().toJSON()"
+    EXISTS_JS = "return !!document.querySelector(arguments[0])"
+    CLASSES_JS = "return document.querySelector(arguments[0]).className.split(' ')"
+    PANEL_BUTTONS = ".dcp-panel .dcp-panel-btn, .dcp-panel .dcp-slider"
+
+    def _tap_pin(self, b, wait, label):
+        """Zoom into the room under the light's dot (if not zoomed yet) and
+        tap its pin. Returns the pin's selector."""
+        dot = '.dcp-btn.dot[aria-label^="%s"]' % label
+        full = '.dcp-layer .dcp-btn:not(.dot)[aria-label^="%s"]' % label
+        if not b.execute_script(self.EXISTS_JS, full):
+            wait.until(lambda x: x.execute_script(self.EXISTS_JS, dot))
+            r = b.execute_script(self.RECT_JS, dot)
+            b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+            wait.until(lambda x: x.execute_script(self.EXISTS_JS, full))
+        r = b.execute_script(self.RECT_JS, full)
+        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+        return full
+
+    def _close_panel(self, b, wait):
+        from selenium.webdriver.common.by import By
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        wait.until(lambda x: not x.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+
+    def test_a_failed_first_states_read_leaves_devices_unactionable(self):
+        """Reviewer: a failed first states request turned "Checking…" into
+        Off with a Turn on button. With no known state a failed read leaves
+        the device unactionable: the open sheet says "Not responding right
+        now" with no on/off action, the pin stays neutral, nothing is sent,
+        and the normal poll retries."""
+        import threading
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        from .ha_client import HAError
+        doc, _ = self._lamp_doc("light.reading", "Reading lamp", "off")
+        self._republish(doc)
+        gate, mode = threading.Event(), {"fail": True}
+        self.addCleanup(gate.set)
+
+        def held(*a, **k):
+            gate.wait(30)
+            if mode["fail"]:
+                raise HAError("down")
+            return self.ha(*a, **k)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=held)
+        p.start()
+        self.addCleanup(p.stop)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))   # not _open_guest: the states are held
+        wait = WebDriverWait(b, 15)
+        pin = self._tap_pin(b, wait, "Reading lamp")
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Reading lamp")
+        self.assertIn("Checking", b.execute_script("return document.querySelector('.dcp-panel').textContent"))
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        # The read fails (HA isn't answering: the states route says 502).
+        gate.set()
+        wait.until(lambda x: x.execute_script("return document.getElementById('dc-plan').dataset.states === 'down'"))
+        wait.until(lambda x: "Not responding" in x.execute_script(
+            "return (document.querySelector('.dcp-panel') || {}).textContent || ''"))
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        self.assertIn("pending", b.execute_script(self.CLASSES_JS, pin))
+        self.assertNotIn("on", b.execute_script(self.CLASSES_JS, pin))
+        head = b.execute_script("return document.querySelector('.dcp-sum-head').textContent")
+        self.assertNotIn("All lights off", head)
+        # A tap on the pin now says so and sends nothing.
+        self._close_panel(b, wait)
+        self._tap_pin(b, wait, "Reading lamp")
+        time.sleep(1)
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        self.call.assert_not_called()
+        # HA answers again: the normal poll picks it up and taps work.
+        mode["fail"] = False
+        WebDriverWait(b, 20).until(lambda x: x.execute_script(self.STATES_READY_JS))
+        self.assertNotIn("pending", b.execute_script(self.CLASSES_JS, pin))
+        self.call.assert_not_called()
+        if b.find_elements(By.CSS_SELECTOR, ".dcp-panel"):
+            self._close_panel(b, wait)
+        self._tap_pin(b, wait, "Reading lamp")
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.reading"))
+
+    def test_a_late_states_response_for_an_old_plan_is_dropped(self):
+        """Reviewer: a late states response for revision N filled revision
+        N+1's cache and marked it ready. Hold N's read, publish N+1 with the
+        same device ID bound to another entity, let the page load N+1, then
+        release N's response: the device stays unknown, the page isn't
+        ready and a tap sends nothing. When N+1's states arrive, taps work
+        on the new entity."""
+        import threading
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc, lamp = self._lamp_doc("light.reading", "Reading lamp", "on")   # on, not dimmable: a tap would switch it off
+        old_rev = self._republish(doc).revision
+        rebound = copy.deepcopy(doc)
+        dev = next(d for d in rebound["devices"] if d["id"] == lamp)
+        dev["entity_id"], dev["label"] = "light.rebound", "Rebound lamp"
+        self.ha.states["light.rebound"] = {"state": "off", "attributes": {}}
+        gate_old, gate_new, old_answered = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(gate_old.set)
+        self.addCleanup(gate_new.set)
+
+        def held(ids, *a, **k):
+            ids = list(ids)
+            if "light.reading" in ids:
+                gate_old.wait(30)
+                try:
+                    return self.ha(ids, *a, **k)
+                finally:
+                    old_answered.set()
+            if "light.rebound" in ids:
+                gate_new.wait(30)
+            return self.ha(ids, *a, **k)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=held)
+        p.start()
+        self.addCleanup(p.stop)
+        b = self._phone()
+        b.get(self.live_server_url + reverse("device_control"))   # not _open_guest: the states are held
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script(self.EXISTS_JS, '.dcp-btn.dot[aria-label^="Reading lamp"]'))
+        # N+1 is published; a second states request (for N) gets the 409 and
+        # the page loads N+1 while N's first read is still out.
+        new_rev = self._republish(rebound).revision
+        self.assertGreater(new_rev, old_rev)
+        b.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+        wait.until(lambda x: x.execute_script(self.EXISTS_JS, '.dcp-btn[aria-label^="Rebound lamp"]'))
+        # N's response lands now.
+        gate_old.set()
+        self.assertTrue(old_answered.wait(10))
+        time.sleep(1.5)
+        root = b.execute_script("const r = document.getElementById('dc-plan'); return [r.dataset.states, r.dataset.statesRev || null]")
+        self.assertEqual(root, ["loading", None])
+        pin = self._tap_pin(b, wait, "Rebound lamp")
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Rebound lamp")
+        self.assertIn("pending", b.execute_script(self.CLASSES_JS, pin))
+        self.assertFalse(b.find_elements(By.CSS_SELECTOR, self.PANEL_BUTTONS))
+        time.sleep(1)
+        self.call.assert_not_called()
+        # N+1's states arrive: the sheet offers the new entity's action.
+        gate_new.set()
+        wait.until(lambda x: x.execute_script(self.STATES_READY_JS))
+        self.assertEqual(b.execute_script("return document.getElementById('dc-plan').dataset.statesRev"), str(new_rev))
+        wait.until(lambda x: x.execute_script(
+            "return [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')].some(e => e.textContent.trim() === 'Turn on')"))
+        self.call.assert_not_called()
+        self._close_panel(b, wait)
+        self._tap_pin(b, wait, "Rebound lamp")
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_on", "light.rebound"))
+
 class GuestBrowserTestLoadsTests(TestCase):
     """Every guest browser test loads the page through _open_guest (which
     waits for the first states), except the one that holds them back."""
@@ -3314,5 +3475,6 @@ class GuestBrowserTestLoadsTests(TestCase):
         src = open(__file__, encoding="utf-8").read()
         body = src.split("class GuestPhoneBrowserTests", 1)[1].split("class GuestBrowserTestLoadsTests", 1)[0]
         raw = [ln.strip() for ln in body.splitlines() if 'reverse("device_control")' in ln and ".get(" in ln]
-        self.assertEqual(len(raw), 2, raw)   # _open_guest itself, and the held-states test
-        self.assertTrue(any("states are held" in ln for ln in raw), raw)
+        helper = [ln for ln in raw if "states are held" not in ln]
+        self.assertEqual(len(helper), 1, raw)   # _open_guest itself; the rest hold the states on purpose
+        self.assertGreaterEqual(len(raw), 2, raw)

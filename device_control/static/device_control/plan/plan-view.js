@@ -100,15 +100,15 @@
         return !!s && (s.state === 'missing' || s.state === 'unavailable' || s.state === 'offline' ||
             s.state === 'needs_permission');
     }
-    // Not yet known: no state read since the plan loaded (or HA says
-    // "unknown"). Never treated as off: the pin draws as loading, a tap
-    // opens its sheet without switching anything, and the sheet offers no
-    // on/off action until the state arrives.
+    // Not known: no state read for this plan revision yet, or the read
+    // failed before any state arrived (or HA says "unknown"). Never treated
+    // as off: the pin stays neutral, a tap switches nothing, and the sheet
+    // offers no on/off action ("Checking…" while the read is out, "Not
+    // responding right now" once it failed) until a state arrives.
     function pending(id) {
         var s = states[id];
         if (isDead(id)) return false;
-        if (!s || !s.state) return !haDown;
-        return s.state === 'unknown';
+        return !s || !s.state || s.state === 'unknown';
     }
     function lightsOnFloor(fid, inFloorOffOnly) {
         return plan.devices.filter(function (d) {
@@ -1081,8 +1081,11 @@
         // Always the revision this device was drawn from, never the current
         // one: a sheet left open across a plan change gets a 409, not a
         // command to whatever the device ID is bound to now.
+        var asked = plan;
         return post(URLS.action, { device_id: d.id, plan_revision: d._rev, action: action, value: value })
             .then(function (j) {
+                // Another plan loaded meanwhile: its cache isn't ours to touch.
+                if (plan !== asked) return;
                 if (j._status === 409 && j.stale) {
                     toast('Plan updated, try again');
                     return loadPlan();
@@ -1097,6 +1100,7 @@
                 setTimeout(function () { busy[d.id] = 0; fetchStates(); }, 2500);
             })
             .catch(function () {
+                if (plan !== asked) return;
                 if (prev) states[d.id] = prev;
                 busy[d.id] = 0;
                 repaint();
@@ -1123,7 +1127,8 @@
         head.appendChild(dot);
         // Unknown isn't off: no "All lights off" until every light is known.
         head.appendChild(el('span', '', on.length ? on.length + (on.length === 1 ? ' light on, ' : ' lights on, ') + lc(name)
-            : waiting(floorId) ? 'Checking lights, ' + lc(name) + '…' : 'All lights off, ' + lc(name)));
+            : waiting(floorId) ? (haDown ? 'Lights not responding, ' : 'Checking lights, ') + lc(name) + (haDown ? '' : '…')
+            : 'All lights off, ' + lc(name)));
         c.appendChild(head);
         var others = floorsOf(group).filter(function (f) { return f.id !== floorId; });
         if (others.length) {
@@ -1368,8 +1373,12 @@
                 devById = {};
                 plan.devices.forEach(function (d) { d._rev = j.revision; devById[d.id] = d; });
                 roomCache = {};
+                // A new plan starts with nothing known: states (and pending
+                // optimistic updates) belong to the plan they were read for.
                 states = {};
+                busy = {};
                 root.dataset.states = 'loading';
+                delete root.dataset.statesRev;
                 if (!ui.stage || !root.contains(ui.stage)) buildShell();
                 if (!floorsOf(group).length) group = floorsOf('indoor').length ? 'indoor' : 'outside';
                 pickDefaultFloor();
@@ -1384,11 +1393,20 @@
 
     function fetchStates() {
         if (!plan) return Promise.resolve();
-        var url = URLS.states + '?revision=' + plan.revision + (PREVIEW ? '&preview=1' : '');
-        return fetch(url, { credentials: 'same-origin' }).then(function (r) {
+        // Each request belongs to the plan it was made for. A response that
+        // lands after another plan loaded (a slow read for the old revision)
+        // is dropped: it neither fills the new plan's cache nor marks it
+        // ready, nor counts as a failure.
+        var asked = plan;
+        var url = URLS.states + '?revision=' + asked.revision + (PREVIEW ? '&preview=1' : '');
+        // Live state, never cached (and not queued behind an identical
+        // request that is still out).
+        return fetch(url, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
             return r.json().catch(function () { return {}; }).then(function (j) { return { r: r, j: j }; });
         }).then(function (x) {
+            if (plan !== asked) return;
             if (x.r.status === 409) return loadPlan();
+            if (x.r.ok && x.j.revision !== asked.revision) return;
             if (!x.r.ok) { haDown = true; root.dataset.states = 'down'; repaint(); return; }
             haDown = false;
             var now = Date.now();
@@ -1402,7 +1420,12 @@
             root.dataset.statesRev = String(plan.revision);
             repaint();
             refreshSheetStates();
-        }).catch(function () { haDown = true; root.dataset.states = 'down'; repaint(); });
+        }).catch(function () {
+            if (plan !== asked) return;
+            haDown = true;
+            root.dataset.states = 'down';
+            repaint();
+        });
     }
 
     function visible() {
