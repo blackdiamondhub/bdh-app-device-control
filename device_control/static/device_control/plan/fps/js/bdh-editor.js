@@ -228,7 +228,11 @@
         } }), ' ' + label);
     box.appendChild(tick('hidden', 'Hide from guests', false));
     box.appendChild(tick('in_more_controls', 'Also in More controls', false));
-    if (isLight) box.appendChild(tick('in_floor_off', 'Turned off by \u201cAll off\u201d on this floor', true));
+    if (isLight) {
+      const fl = Store.floor && Store.floor();
+      const dflt = BDHAdapter.defaultInFloorOff('light', b.icon || suggested(item), fl && fl.bdh ? fl.bdh.kind : 'indoor');
+      box.appendChild(tick('in_floor_off', 'Turned off by \u201cAll off\u201d on this floor', dflt));
+    }
     if (isLight) {
       const sel = h('select', { onchange: (e) => set(item, { counts_as: e.target.value }, 'counts as') },
         h('option', { value: 'inside', selected: b.counts_as !== 'outside' }, 'Inside light'),

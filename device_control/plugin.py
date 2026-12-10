@@ -66,8 +66,9 @@ spec = PluginSpec(
         "ha.call:cover.stop_cover",
         "ha.call:cover.set_cover_position",
         "ha.call:scene.turn_on",
-        "ha.call:fan.turn_on",
-        "ha.call:fan.turn_off",
+        # No ha.call:fan.*: the hub's scoped service table has no fan
+        # services yet, so native fan.* devices show "needs permission"
+        # (plan_views.writable). Fans on switch.* work.
     ),
     # Home Assistant is reached through the hub broker; nothing else is needed.
     network=NETWORK_NONE,

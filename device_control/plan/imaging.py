@@ -15,8 +15,12 @@ photo may add only about 20 MB while it is decoded and re-encoded
   encoder runs without ``optimize`` (which holds every DCT coefficient).
 
 Both limits are checked from the header, before any pixels are decoded.
-The result is at most MAX_OUTPUT_SIDE px on its longer side, with no
-metadata. The editor shrinks photos to that size before uploading.
+The result is at most MAX_OUTPUT_SIDE px on its longer side and at most
+MAX_STORED_BYTES (1.5 MB), with no metadata: a PNG that would be bigger is
+stored as a JPEG, and a JPEG steps down in quality and then in size. Ten
+floors' photos plus the largest plan therefore always fit in a plan
+download that imports again. The editor shrinks photos to 2048 px before
+uploading.
 """
 
 import io
@@ -27,7 +31,9 @@ MAX_JPEG_PIXELS = 40_000_000
 MAX_PNG_PIXELS = 4_200_000
 MAX_DECODE_PIXELS = 4_200_000
 MAX_OUTPUT_SIDE = 2048
+MAX_STORED_BYTES = 1536 * 1024
 JPEG_QUALITY = 85
+JPEG_QUALITIES = (JPEG_QUALITY, 75, 60, 45)
 
 BAD_PHOTO = "Use a JPEG or PNG under 8 MB"
 
@@ -98,17 +104,77 @@ def reencode(fileobj):
         # keeps the intermediate copies small.
         im.thumbnail((MAX_OUTPUT_SIDE, MAX_OUTPUT_SIDE), Image.Resampling.LANCZOS,
                      reducing_gap=2.0)
-        out = io.BytesIO()
-        if fmt == "JPEG":
-            if im.mode != "RGB":
-                im = im.convert("RGB")
-            im.save(out, "JPEG", quality=JPEG_QUALITY)
-            ctype = "image/jpeg"
-        else:
-            im.save(out, "PNG")
-            ctype = "image/png"
+        data, ctype = _encode_within(im, fmt, Image)
     except MediaError:
         raise
     except Exception:  # noqa: BLE001 - truncated or corrupt data
         raise MediaError(BAD_PHOTO)
-    return out.getvalue(), ctype, im.size[0], im.size[1]
+    return data, ctype, im.size[0], im.size[1]
+
+
+def _flatten(im, Image):
+    if im.mode == "RGB":
+        return im
+    if im.mode in ("RGBA", "LA", "P"):
+        im = im.convert("RGBA")
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        bg.paste(im, mask=im.getchannel("A"))
+        return bg
+    return im.convert("RGB")
+
+
+class _TooBig(Exception):
+    pass
+
+
+class _CappedBuffer(io.BytesIO):
+    """Stops an encode as soon as it passes MAX_STORED_BYTES, so a photo
+    that would be too big never sits in memory at full encoded size."""
+
+    def write(self, b):
+        if self.tell() + len(b) > MAX_STORED_BYTES:
+            raise _TooBig()
+        return super().write(b)
+
+
+def _strip(im):
+    """Drop everything but the pixels: EXIF, ICC profiles, XMP, comments and
+    PNG text chunks. A palette PNG keeps its transparency entry."""
+    keep = {"transparency": im.info["transparency"]} if "transparency" in im.info else {}
+    im.info = keep
+    return im
+
+
+# Passed on every save, so nothing is carried over from the source even by
+# Pillow versions that copy ``im.info`` into the output.
+NO_METADATA = {"icc_profile": None, "exif": b""}
+
+
+def _try_save(im, *args, **kw):
+    out = _CappedBuffer()
+    _strip(im)
+    try:
+        im.save(out, *args, **NO_METADATA, **kw)
+    except _TooBig:
+        return None
+    return out.getvalue()
+
+
+def _encode_within(im, fmt, Image):
+    """Encode ``im`` in at most MAX_STORED_BYTES, so ten floors' photos
+    always fit in a plan download that imports again. A PNG that is too big
+    becomes a JPEG; a JPEG steps down in quality, then in size."""
+    if fmt == "PNG":
+        data = _try_save(im, "PNG")
+        if data is not None:
+            return data, "image/png"
+    im = _flatten(im, Image)
+    while True:
+        for q in JPEG_QUALITIES:
+            data = _try_save(im, "JPEG", quality=q)
+            if data is not None:
+                return data, "image/jpeg"
+        w, h = im.size
+        if max(w, h) <= 256:
+            raise MediaError(BAD_PHOTO)
+        im = im.resize((max(1, w * 3 // 4), max(1, h * 3 // 4)), Image.Resampling.LANCZOS)

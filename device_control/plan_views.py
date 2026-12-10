@@ -9,11 +9,13 @@ published plan's guest set (see :func:`store.guest_devices`).
 import functools
 import json
 import logging
+import os
 import time
 
+from asgiref.sync import sync_to_async
 from bdh_sdk import is_admin
 from django.conf import settings
-from django.http import FileResponse, HttpResponse, JsonResponse
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
@@ -24,7 +26,26 @@ from .models import PlanMedia
 from .plan import archive, schema, store
 from .plan import media as plan_media
 
+try:
+    from bdh_sdk.ha_scope import SERVICES as _SDK_SERVICES
+except ImportError:  # pragma: no cover - older SDKs
+    _SDK_SERVICES = {("light", "turn_off"), ("switch", "turn_off"), ("cover", "open_cover")}
+try:
+    from bdh_sdk.rpc import PermissionDenied
+except ImportError:  # pragma: no cover
+    class PermissionDenied(Exception):
+        pass
+
 logger = logging.getLogger(__name__)
+
+
+def writable(entity_id):
+    """True if the hub's scoped service table lets an app control this
+    entity's domain. Native ``fan.*`` isn't in it yet (bdh-sdk), so those
+    devices show "needs permission" and nothing is sent; fans on
+    ``switch.*`` work."""
+    domain = schema.entity_domain(entity_id)
+    return (domain, "turn_off") in _SDK_SERVICES or (domain, "open_cover") in _SDK_SERVICES
 
 STALE_SAVE = "This plan was changed in another window. Reload to see the latest version."
 STALE_GUEST = "Plan updated, try again"
@@ -169,13 +190,13 @@ def api_publish_check(request):
     live, ha_ok = None, True
     ids = sorted(store.bound_entities(d.doc))
     if ids:
-        try:
-            live = set(get_entity_states(ids))
-        except HA_ERRORS:
+        reading = _read(ids)
+        if reading.unreachable:
             ha_ok = False
-        if live is not None and not live and ids:
-            # An empty answer for a non-empty ask means HA didn't answer.
-            live, ha_ok = None, False
+        else:
+            # Only entities HA said it doesn't have are broken; a refused
+            # read (no grant) isn't a broken link.
+            live = set(reading.states) | reading.denied
     check = store.publish_check(d.doc, pub.doc if pub else None, _catalog_lights_shades(), live)
     check["ha_ok"] = ha_ok
     check["draft_revision"] = d.revision
@@ -229,6 +250,42 @@ def api_media_upload(request):
                          "content_type": m.content_type})
 
 
+STREAM_CHUNK = 64 * 1024
+
+
+class FileStream(StreamingHttpResponse):
+    """Sends an open file a chunk at a time under ASGI (the app runtime is
+    uvicorn) as well as WSGI. Django serves a plain ``FileResponse`` under
+    ASGI by reading the whole file into a list first, which a 20 MB plan
+    download can't afford in 96 MB."""
+
+    def __init__(self, f, content_type, filename=None, attachment=False):
+        self._file = f
+        super().__init__(self._chunks(), content_type=content_type)
+        self._resource_closers.append(f.close)
+        try:
+            self["Content-Length"] = str(os.fstat(f.fileno()).st_size - f.tell())
+        except (OSError, AttributeError, ValueError):
+            pass
+        if filename:
+            self["Content-Disposition"] = f'{"attachment" if attachment else "inline"}; filename="{filename}"'
+
+    def _chunks(self):
+        while True:
+            b = self._file.read(STREAM_CHUNK)
+            if not b:
+                return
+            yield b
+
+    async def __aiter__(self):
+        read = sync_to_async(self._file.read, thread_sensitive=False)
+        while True:
+            b = await read(STREAM_CHUNK)
+            if not b:
+                return
+            yield b
+
+
 @admin_only
 @require_GET
 def api_media(request, media_id):
@@ -239,8 +296,10 @@ def api_media(request, media_id):
         f = open(plan_media.path_for(m), "rb")
     except FileNotFoundError:
         return JsonResponse({"error": "Not found"}, status=404)
-    resp = FileResponse(f, content_type=m.content_type)
-    resp["Cache-Control"] = "private, max-age=86400"
+    resp = FileStream(f, m.content_type)
+    # A tracing photo can show the inside of the house: never kept by a
+    # browser or proxy cache.
+    resp["Cache-Control"] = "no-store, private"
     resp["X-Content-Type-Options"] = "nosniff"
     return resp
 
@@ -249,8 +308,10 @@ def api_media(request, media_id):
 @require_GET
 def api_export(request):
     d = store.ensure_draft(request.user)
-    return FileResponse(archive.export_zip(d.doc), content_type="application/zip",
-                        as_attachment=True, filename="floor-plan.zip")
+    resp = FileStream(archive.export_zip(d.doc), "application/zip",
+                      filename="floor-plan.zip", attachment=True)
+    resp["Cache-Control"] = "no-store, private"
+    return resp
 
 
 @admin_only
@@ -360,6 +421,58 @@ def guest_plan(request):
     return JsonResponse({"published": True, "preview": preview, **_guest_doc(doc, rev)})
 
 
+class Reading:
+    """What a Home Assistant read found, entity by entity.
+
+    ``states`` holds the entities HA returned. The others are ``denied``
+    (the admin hasn't granted that domain's read), ``unreachable`` (HA or
+    the hub didn't answer for them) or missing (HA answered and doesn't
+    have them). One refused domain never fails the rest."""
+
+    def __init__(self):
+        self.states, self.denied, self.unreachable = {}, set(), set()
+
+    def status(self, eid):
+        if eid in self.states:
+            return "ok"
+        if eid in self.denied:
+            return "denied"
+        if eid in self.unreachable:
+            return "unreachable"
+        return "missing"
+
+    @property
+    def all_failed(self):
+        return not self.states and bool(self.unreachable)
+
+
+def _read(entity_ids):
+    """Read ``entity_ids`` one domain at a time (the broker refuses a whole
+    batch if any id in it isn't granted), telling apart permission denied,
+    missing and unreachable."""
+    out = Reading()
+    by_domain = {}
+    for eid in dict.fromkeys(entity_ids):
+        by_domain.setdefault(schema.entity_domain(eid), []).append(eid)
+    for _domain, ids in sorted(by_domain.items()):
+        try:
+            got = get_entity_states(ids) or {}
+        except PermissionDenied:
+            out.denied.update(ids)
+            continue
+        except HA_ERRORS as exc:
+            logger.warning("HA read failed for %s: %s", ids[:3], exc)
+            out.unreachable.update(ids)
+            continue
+        out.states.update({k: v for k, v in got.items() if k in ids})
+    # The SDK answers {} when HA itself doesn't answer, so an empty result
+    # for everything readable is "unreachable", not "all missing".
+    asked = [e for e in dict.fromkeys(entity_ids) if e not in out.denied]
+    if asked and not out.states:
+        out.unreachable.update(asked)
+    return out
+
+
 def _supports_brightness(attrs):
     modes = attrs.get("supported_color_modes") or []
     return any(m != "onoff" for m in modes)
@@ -369,13 +482,25 @@ def _supports_position(attrs):
     return bool(int(attrs.get("supported_features") or 0) & 4)
 
 
-def _device_state(device, data):
-    if data is None:
+def _device_state(device, reading):
+    """A guest-facing state. ``needs_permission``: the admin hasn't granted
+    the read (or the app can't write that domain yet); ``missing``: HA
+    doesn't have it; ``offline``: HA didn't answer for it."""
+    eid = device["entity_id"]
+    status = reading.status(eid)
+    if not writable(eid):
+        return {"state": "needs_permission"}
+    if status == "denied":
+        return {"state": "needs_permission"}
+    if status == "unreachable":
+        return {"state": "offline"}
+    if status == "missing":
         return {"state": "missing"}
+    data = reading.states[eid]
     attrs = data.get("attributes") or {}
     st = data.get("state", "unknown")
     out = {"state": "unavailable" if st in ("unavailable", "unknown") else st}
-    domain = schema.entity_domain(device["entity_id"])
+    domain = schema.entity_domain(eid)
     if domain == "light":
         out["dimmable"] = _supports_brightness(attrs)
         b = attrs.get("brightness")
@@ -389,33 +514,35 @@ def _device_state(device, data):
     return out
 
 
+def _stale_guest(rev=None):
+    body = {"error": STALE_GUEST, "stale": True}
+    if rev is not None:
+        body["current_revision"] = rev
+    return JsonResponse(body, status=409)
+
+
 @require_GET
 def guest_states(request):
     preview = request.GET.get("preview") == "1"
     found = _plan_for(request, preview)
+    if preview and found is None:
+        return _forbidden()
     try:
         asked = int(request.GET.get("revision", ""))
     except ValueError:
         asked = None
     if found is None:
-        return JsonResponse({"error": STALE_GUEST, "stale": True}, status=409)
+        return _stale_guest()
     doc, rev = found
     if asked != rev:
-        return JsonResponse({"error": STALE_GUEST, "stale": True, "current_revision": rev},
-                        status=409)
+        return _stale_guest(rev)
     devices = store.guest_devices(doc)
-    ids = sorted({d["entity_id"] for d in devices.values()})
-    try:
-        raw = get_entity_states(ids) if ids else {}
-    except HA_ERRORS as exc:
-        logger.warning("Plan states failed: %s", exc)
-        return JsonResponse({"error": "Home Assistant isn't answering", "ha_ok": False},
-                            status=502)
-    if ids and not raw:
+    reading = _read(sorted({d["entity_id"] for d in devices.values()}))
+    if reading.all_failed:
         return JsonResponse({"error": "Home Assistant isn't answering", "ha_ok": False},
                             status=502)
     return JsonResponse({"revision": rev, "ha_ok": True,
-                         "states": {did: _device_state(d, raw.get(d["entity_id"]))
+                         "states": {did: _device_state(d, reading)
                                     for did, d in devices.items()}})
 
 
@@ -424,7 +551,8 @@ def _bad(msg):
 
 
 def _service_for(device, action, value, attrs):
-    """``(domain, service, extra)`` for a guest action, or a string error."""
+    """``(domain, service, extra)`` for a guest action, or a string error.
+    ``attrs`` are the entity's attributes as just read (never None here)."""
     kind, eid = device["kind"], device["entity_id"]
     domain = schema.entity_domain(eid)
     if not schema.kind_allows(kind, eid):
@@ -439,7 +567,7 @@ def _service_for(device, action, value, attrs):
         if action == "set_position":
             if _int(value) is None or not 0 <= value <= 100:
                 return "Position must be 0 to 100"
-            if attrs is not None and not _supports_position(attrs):
+            if not _supports_position(attrs):
                 return "That shade can only open and close"
             return "cover", "set_cover_position", {"position": value}
         return "Unknown action"
@@ -449,7 +577,7 @@ def _service_for(device, action, value, attrs):
     if domain == "light" and action == "on" and value is not None:
         if _int(value) is None or not 0 <= value <= 100:
             return "Brightness must be 0 to 100"
-        if attrs is not None and not _supports_brightness(attrs):
+        if not _supports_brightness(attrs):
             return "That light can only turn on and off"
         return "light", "turn_on", {"brightness_pct": value}
     if value is not None:
@@ -466,42 +594,82 @@ def _after_success(entity_id):
             logger.warning("Couldn't clear the auto-off of %s", entity_id, exc_info=True)
 
 
+REFUSED = {
+    "denied": (403, "This app needs permission for that device"),
+    "missing": (409, "Not available"),
+    "unreachable": (502, "Home Assistant isn't answering"),
+    "unavailable": (409, "Not responding right now"),
+    "unsupported": (403, "This app can't control that kind of device yet"),
+}
+
+
+def _refuse(why):
+    status, msg = REFUSED[why]
+    return JsonResponse({"ok": False, "error": msg, "reason": why}, status=status)
+
+
+def _guest_request(request, body):
+    """``(doc, rev)`` for a guest POST, or a response to return. Preview
+    (the draft) is admin only; anything else uses the published plan."""
+    preview = bool(body.get("preview"))
+    found = _plan_for(request, preview)
+    if preview and found is None:
+        return _forbidden()
+    if found is None:
+        return _stale_guest()
+    doc, rev = found
+    if _int(body.get("plan_revision")) != rev:
+        return _stale_guest(rev)
+    return doc, rev
+
+
 @require_POST
 def guest_action(request):
     body = _json_body(request)
     if body is None:
         return _bad("Invalid JSON")
-    found = _plan_for(request, bool(body.get("preview")))
-    if found is None:
-        return JsonResponse({"error": STALE_GUEST, "stale": True}, status=409)
-    doc, rev = found
-    if _int(body.get("plan_revision")) != rev:
-        return JsonResponse({"error": STALE_GUEST, "stale": True, "current_revision": rev},
-                            status=409)
+    found = _guest_request(request, body)
+    if isinstance(found, HttpResponse):
+        return found
+    doc, _rev = found
     device = store.guest_devices(doc).get(body.get("device_id"))
     if device is None:
         return JsonResponse({"error": "That device isn't on this plan"}, status=403)
+    eid = device["entity_id"]
+    if not writable(eid):
+        return _refuse("unsupported")
     action, value = body.get("action"), body.get("value")
-    attrs = None
-    if value is not None:
-        try:
-            data = get_entity_states([device["entity_id"]]).get(device["entity_id"])
-        except HA_ERRORS:
-            data = None
-        attrs = (data or {}).get("attributes") if data else None
-    svc = _service_for(device, action, value, attrs)
+    # Read first: a missing, unavailable or unreadable target gets nothing
+    # sent, and dim/position need its capabilities.
+    reading = _read([eid])
+    status = reading.status(eid)
+    if status == "unreachable":
+        # HA answers {} both when it's down and when it has no such entity.
+        # If it answers for the plan's other entities of the same domain
+        # (same grant), it's up and this one is missing.
+        domain = schema.entity_domain(eid)
+        others = sorted({d["entity_id"] for d in store.guest_devices(doc).values()
+                         if d["entity_id"] != eid and schema.entity_domain(d["entity_id"]) == domain})
+        if others and _read(others).states:
+            status = "missing"
+    if status != "ok":
+        return _refuse(status)
+    data = reading.states[eid]
+    if data.get("state") in ("unavailable", "unknown"):
+        return _refuse("unavailable")
+    svc = _service_for(device, action, value, data.get("attributes") or {})
     if isinstance(svc, str):
         return _bad(svc)
     domain, service, extra = svc
     try:
-        ok, error = call_service(domain, service, device["entity_id"], extra_data=extra,
+        ok, error = call_service(domain, service, eid, extra_data=extra,
                                  deadline=time.monotonic() + ACTION_DEADLINE)
     except HA_ERRORS as exc:
         ok, error = False, str(exc)
     if not ok:
-        logger.warning("Plan action %s on %s failed: %s", action, device["entity_id"], error)
+        logger.warning("Plan action %s on %s failed: %s", action, eid, error)
         return JsonResponse({"ok": False, "error": "Not responding right now"}, status=502)
-    _after_success(device["entity_id"])
+    _after_success(eid)
     return JsonResponse({"ok": True})
 
 
@@ -510,42 +678,39 @@ def guest_floor_off(request):
     body = _json_body(request)
     if body is None:
         return _bad("Invalid JSON")
-    found = _plan_for(request, bool(body.get("preview")))
-    if found is None:
-        return JsonResponse({"error": STALE_GUEST, "stale": True}, status=409)
-    doc, rev = found
-    if _int(body.get("plan_revision")) != rev:
-        return JsonResponse({"error": STALE_GUEST, "stale": True, "current_revision": rev},
-                            status=409)
+    found = _guest_request(request, body)
+    if isinstance(found, HttpResponse):
+        return found
+    doc, _rev = found
     floor_id = body.get("floor_id")
     if floor_id not in {f["id"] for f in doc["floors"]}:
         return _bad("Unknown floor")
-    targets = store.floor_off_targets(doc, floor_id)
+    targets = [e for e in store.floor_off_targets(doc, floor_id) if writable(e)]
+    names = {d["entity_id"]: d["label"] for d in doc["devices"] if d.get("entity_id")}
+    reading = _read(targets) if targets else Reading()
+    if targets and not reading.states:
+        # Couldn't read anything (HA down, or every read refused): send nothing.
+        return JsonResponse({"ok": False, "error": "Home Assistant isn't answering",
+                             "succeeded": [], "failed": [],
+                             "skipped": [names.get(e, e) for e in targets]}, status=502)
     deadline = time.monotonic() + FLOOR_OFF_DEADLINE
-    try:
-        states = get_entity_states(targets) if targets else {}
-    except HA_ERRORS:
-        states = {}
     succeeded, failed, skipped = [], [], []
     for eid in targets:
-        st = states.get(eid)
-        if states and (st is None or st.get("state") in ("unavailable", "unknown")):
+        st = reading.states.get(eid)
+        if st is None or st.get("state") in ("unavailable", "unknown"):
             skipped.append(eid)
             continue
-        if st is not None and st.get("state") == "off":
+        if st.get("state") == "off":
             succeeded.append(eid)
             continue
-        domain = schema.entity_domain(eid)
         try:
-            ok, _err = call_service(domain, "turn_off", eid, deadline=deadline)
+            ok, _err = call_service(schema.entity_domain(eid), "turn_off", eid, deadline=deadline)
         except HA_ERRORS:
             ok = False
         (succeeded if ok else failed).append(eid)
         if ok:
             _after_success(eid)
-    names = {d["entity_id"]: d["label"] for d in doc["devices"] if d.get("entity_id")}
     return JsonResponse({"ok": not failed,
                          "succeeded": [names.get(e, e) for e in succeeded],
                          "failed": [names.get(e, e) for e in failed],
                          "skipped": [names.get(e, e) for e in skipped]})
-

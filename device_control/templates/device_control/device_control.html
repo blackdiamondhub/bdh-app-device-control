@@ -250,9 +250,10 @@
 <!-- Content -->
 <div class="dc-container">
     {% for tab in tabs %}
-    <div id="panel-{{ tab.key }}" class="dc-panel{% if forloop.first %} active{% endif %}{% if plan_published and tab.key == "lights" %} dc-has-plan{% endif %}">
-        {% if plan_published and tab.key == "lights" %}
-        <div class="dcp" id="dc-plan"
+    <div id="panel-{{ tab.key }}" class="dc-panel{% if forloop.first %} active{% endif %}{% if show_plan and tab.key == "lights" %} dc-has-plan{% endif %}">
+        {% if show_plan and tab.key == "lights" %}
+        <div class="dcp" id="dc-plan"{% if plan_preview %} data-preview="1"{% endif %}
+             data-csrf="{{ csrf_token }}"
              data-plan-url="{% url 'device_control_plan' %}"
              data-states-url="{% url 'device_control_plan_states' %}"
              data-action-url="{% url 'device_control_plan_action' %}"
@@ -1081,7 +1082,7 @@
         });
     }
 </script>
-{% if plan_published %}
+{% if show_plan %}
 <link rel="stylesheet" href="{% static 'device_control/plan/plan-view.css' %}">
 <script src="{% static 'device_control/plan/plan-icons.js' %}"></script>
 <script src="{% static 'device_control/plan/plan-view.js' %}"></script>

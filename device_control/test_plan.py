@@ -357,8 +357,11 @@ class AdminOnlyTests(PlanTestBase):
     def test_settings_page_is_registered(self):
         from .plugin import spec
         self.assertEqual([p.url_name for p in spec.settings_pages], ["device_control_plan_settings"])
-        for perm in ("ha.read:fan.*", "ha.call:fan.turn_on", "ha.call:fan.turn_off"):
-            self.assertIn(perm, spec.permissions)
+        self.assertIn("ha.read:fan.*", spec.permissions)
+        # Not grantable as a scoped call until the SDK's table has fan services.
+        from bdh_sdk.ha_scope import SERVICES
+        for svc in ("turn_on", "turn_off"):
+            self.assertEqual(f"ha.call:fan.{svc}" in spec.permissions, ("fan", svc) in SERVICES)
 
 
 class DraftPublishTests(PlanTestBase):
@@ -532,18 +535,68 @@ class GuestSetTests(PlanTestBase):
         self.assertEqual(check["broken_links"], [])
 
 
+class FakeHA:
+    """A stand-in for the SDK's ``get_entity_states`` that behaves like the
+    hub broker: it answers only for the ids asked, refuses a whole call
+    when any id in it is in a denied domain, and returns {} when HA is down."""
+
+    def __init__(self, states=None, denied=(), down=False):
+        self.states = dict(states or {})
+        self.denied = set(denied)
+        self.down = down
+        self.calls = []
+
+    def __call__(self, ids, *a, **kw):
+        ids = list(ids)
+        self.calls.append(ids)
+        if any(schema.entity_domain(e) in self.denied for e in ids):
+            from .plan_views import PermissionDenied
+            raise PermissionDenied("ha.read not granted")
+        if self.down:
+            return {}
+        return {e: self.states[e] for e in ids if e in self.states}
+
+
+def on(**attrs):
+    return {"state": "on", "attributes": attrs}
+
+
+DIMMABLE = {"supported_color_modes": ["brightness"]}
+
+
 class GuestApiTests(PlanTestBase):
     def setUp(self):
         super().setUp()
         self.pub = self.publish_doc()
+        self.ha = FakeHA({
+            CATALOG_LIGHT: on(**DIMMABLE, brightness=128),
+            "light.in_more": on(),
+            "light.upstairs": on(),
+            "cover.living_shade": {"state": "open", "attributes": {"supported_features": 15}},
+            "switch.patio_deck_heaters": {"state": "off", "attributes": {}},
+        })
+        p = patch("device_control.plan_views.get_entity_states", side_effect=self.ha)
+        p.start()
+        self.addCleanup(p.stop)
+        c = patch("device_control.plan_views.call_service", return_value=(True, None))
+        self.call = c.start()
+        self.addCleanup(c.stop)
 
-    def act(self, key, action="on", value=None, revision=None):
+    def act(self, key, action="on", value=None, revision=None, **extra):
         body = {"device_id": self.p.dev[key] if key in self.p.dev else key,
                 "plan_revision": self.pub.revision if revision is None else revision,
-                "action": action}
+                "action": action, **extra}
         if value is not None:
             body["value"] = value
         return self.post("device_control_plan_action", body)
+
+    def floor_off(self, floor=None, revision=None, **extra):
+        return self.post("device_control_plan_floor_off", {
+            "floor_id": floor or self.p.floor,
+            "plan_revision": self.pub.revision if revision is None else revision, **extra})
+
+    def called(self):
+        return [c.args[2] for c in self.call.call_args_list]
 
     def test_guest_plan_hides_entities_photos_and_non_guest_devices(self):
         r = self.client.get(reverse("device_control_plan")).json()
@@ -562,89 +615,139 @@ class GuestApiTests(PlanTestBase):
         store.remove()
         self.assertEqual(self.client.get(reverse("device_control_plan")).json(), {"published": False})
 
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_action_by_device_id(self, call):
+    def test_action_by_device_id(self):
         r = self.act("light", "off")
         self.assertEqual(r.status_code, 200)
-        call.assert_called_once()
-        self.assertEqual(call.call_args.args[:3], ("light", "turn_off", CATALOG_LIGHT))
+        self.call.assert_called_once()
+        self.assertEqual(self.call.call_args.args[:3], ("light", "turn_off", CATALOG_LIGHT))
 
-    @patch("device_control.plan_views.get_entity_states")
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_brightness_and_position(self, call, states):
-        states.return_value = {CATALOG_LIGHT: {"state": "on", "attributes": {
-            "supported_color_modes": ["brightness"]}}}
+    def test_brightness_and_position(self):
         r = self.act("light", "on", 40)
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(call.call_args.kwargs["extra_data"], {"brightness_pct": 40})
-        states.return_value = {"cover.living_shade": {"state": "open", "attributes": {
-            "supported_features": 15}}}
+        self.assertEqual(self.call.call_args.kwargs["extra_data"], {"brightness_pct": 40})
         r = self.act("shade", "set_position", 30)
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(call.call_args.args[:2], ("cover", "set_cover_position"))
-        self.assertEqual(call.call_args.kwargs["extra_data"], {"position": 30})
+        self.assertEqual(self.call.call_args.args[:2], ("cover", "set_cover_position"))
+        self.assertEqual(self.call.call_args.kwargs["extra_data"], {"position": 30})
 
-    @patch("device_control.plan_views.get_entity_states")
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_capabilities_enforced(self, call, states):
-        states.return_value = {CATALOG_LIGHT: {"state": "on", "attributes": {
-            "supported_color_modes": ["onoff"]}}}
+    def test_capabilities_enforced(self):
+        self.ha.states[CATALOG_LIGHT] = on(supported_color_modes=["onoff"])
         self.assertEqual(self.act("light", "on", 40).status_code, 400)
         self.assertEqual(self.act("light", "on", 140).status_code, 400)
         self.assertEqual(self.act("shade", "on").status_code, 400)
         self.assertEqual(self.act("heater", "on", 50).status_code, 400)
         self.assertEqual(self.act("light", "open").status_code, 400)
-        call.assert_not_called()
+        self.call.assert_not_called()
 
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_non_guest_devices_refused(self, call):
+    def test_dim_and_position_need_capability_data(self):
+        """No capability attributes read: dim and position are refused, not
+        sent blind. Plain on/off still works."""
+        self.ha.states[CATALOG_LIGHT] = on()
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {}}
+        self.assertEqual(self.act("light", "on", 40).status_code, 400)
+        self.assertEqual(self.act("shade", "set_position", 30).status_code, 400)
+        self.call.assert_not_called()
+        self.assertEqual(self.act("light", "on").status_code, 200)
+        self.assertEqual(self.act("shade", "open").status_code, 200)
+
+    def test_missing_unavailable_denied_and_unreachable_targets_send_nothing(self):
+        scenarios = [
+            ("missing", 409, lambda ha: ha.states.pop(CATALOG_LIGHT)),
+            ("unavailable", 409, lambda ha: ha.states.__setitem__(
+                CATALOG_LIGHT, {"state": "unavailable", "attributes": {}})),
+            ("unavailable", 409, lambda ha: ha.states.__setitem__(
+                CATALOG_LIGHT, {"state": "unknown", "attributes": {}})),
+            ("denied", 403, lambda ha: ha.denied.add("light")),
+            ("unreachable", 502, lambda ha: setattr(ha, "down", True)),
+        ]
+        for reason, status, setup in scenarios:
+            with self.subTest(reason=reason):
+                self.ha.states[CATALOG_LIGHT] = on(**DIMMABLE)
+                self.ha.denied.clear()
+                self.ha.down = False
+                setup(self.ha)
+                self.call.reset_mock()
+                r = self.act("light", "off")
+                self.assertEqual(r.status_code, status, r.content)
+                self.assertEqual(r.json()["reason"], reason)
+                self.call.assert_not_called()
+
+    def test_ha_errors_while_reading_are_unreachable(self):
+        from .ha_client import HAError
+        with patch("device_control.plan_views.get_entity_states", side_effect=HAError("timeout")):
+            r = self.act("light", "off")
+            self.assertEqual(r.status_code, 502)
+            self.assertEqual(r.json()["reason"], "unreachable")
+            s = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+            self.assertEqual(s.status_code, 502)
+        self.call.assert_not_called()
+
+    def test_non_guest_devices_refused(self):
         for key in ("hidden", "nopin", "switch_hidden", "unlinked"):
             self.assertEqual(self.act(key).status_code, 403, key)
         self.assertEqual(self.act(U()).status_code, 403)
-        call.assert_not_called()
+        self.call.assert_not_called()
 
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_draft_only_device_refused(self, call):
+    def test_draft_only_device_refused(self):
         doc = self.p.build()
         new = U()
         doc["devices"].append({**device_by(doc, self.p.dev["light"]), "id": new,
                                "entity_id": "light.draft_only"})
         doc["pins"].append({"id": U(), "device": new, "floor": self.p.floor, "x": 1, "y": 1})
         store.save_draft(doc, store.draft().revision)
+        self.ha.states["light.draft_only"] = on()
         self.assertEqual(self.act(new).status_code, 403)
-        call.assert_not_called()
+        self.call.assert_not_called()
 
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_stale_revision_is_409(self, call):
+    def test_guest_cannot_use_the_draft(self):
+        """``preview`` is the admin's draft: a guest asking for it gets 403
+        on every guest route and nothing is sent, even for a device that's
+        only in the draft."""
+        doc = self.p.build()
+        new = U()
+        doc["devices"].append({**device_by(doc, self.p.dev["light"]), "id": new,
+                               "entity_id": "light.draft_only"})
+        doc["pins"].append({"id": U(), "device": new, "floor": self.p.floor, "x": 1, "y": 1})
+        d = store.save_draft(doc, store.draft().revision)
+        self.ha.states["light.draft_only"] = on()
+        for login in (False, True):
+            if login:
+                self.client.force_login(get_user_model().objects.create_user("guest", password="x"))
+            self.assertEqual(self.act(new, revision=d.revision, preview=True).status_code, 403)
+            self.assertEqual(self.floor_off(revision=d.revision, preview=True).status_code, 403)
+            self.assertEqual(self.client.get(reverse("device_control_plan") + "?preview=1").status_code, 403)
+            r = self.client.get(reverse("device_control_plan_states") + f"?revision={d.revision}&preview=1")
+            self.assertEqual(r.status_code, 403)
+        self.call.assert_not_called()
+        # The admin can.
+        admin_client(self)
+        self.assertEqual(self.act(new, revision=d.revision, preview=True).status_code, 200)
+        self.assertEqual(self.called(), ["light.draft_only"])
+
+    def test_stale_revision_is_409(self):
         r = self.act("light", revision=self.pub.revision - 1)
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["error"], "Plan updated, try again")
-        call.assert_not_called()
+        self.call.assert_not_called()
 
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_remove_and_republish_rejects_old_revision(self, call):
+    def test_remove_and_republish_rejects_old_revision(self):
         old = self.pub.revision
         store.remove()
         self.assertEqual(self.act("light", revision=old).status_code, 409)
         store.publish(store.draft().revision)
         self.assertEqual(self.act("light", revision=old).status_code, 409)
-        call.assert_not_called()
+        self.call.assert_not_called()
 
     @patch("device_control.plan_views.appliances.cancel_off")
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_heater_clears_auto_off_like_today(self, call, cancel):
+    def test_heater_clears_auto_off_like_today(self, cancel):
         r = self.act("heater", "off")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(call.call_args.args[:3], ("switch", "turn_off", "switch.patio_deck_heaters"))
+        self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_off", "switch.patio_deck_heaters"))
         cancel.assert_called_once_with("switch.patio_deck_heaters")
 
-    @patch("device_control.plan_views.get_entity_states")
-    def test_states(self, states):
-        states.return_value = {
-            CATALOG_LIGHT: {"state": "on", "attributes": {"brightness": 128,
-                                                          "supported_color_modes": ["brightness"]}},
-            "cover.living_shade": {"state": "unavailable", "attributes": {}},
-        }
+    def test_states(self):
+        self.ha.states["cover.living_shade"] = {"state": "unavailable", "attributes": {}}
+        del self.ha.states["light.in_more"]
         r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
         s = r.json()["states"]
         self.assertEqual(s[self.p.dev["light"]], {"state": "on", "dimmable": True, "brightness": 50})
@@ -654,43 +757,257 @@ class GuestApiTests(PlanTestBase):
         r = self.client.get(reverse("device_control_plan_states") + "?revision=1")
         self.assertEqual(r.status_code, 409)
 
-    @patch("device_control.plan_views.get_entity_states")
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_floor_off(self, call, states):
-        states.return_value = {CATALOG_LIGHT: {"state": "on", "attributes": {}}}
-        r = self.post("device_control_plan_floor_off",
-                      {"floor_id": self.p.floor, "plan_revision": self.pub.revision})
+    def test_one_denied_domain_does_not_fail_the_rest(self):
+        """The broker refuses a whole read if any id isn't granted. Reading
+        per domain means a declined cover read marks only the shade."""
+        self.ha.denied.add("cover")
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        self.assertEqual(r.status_code, 200)
+        s = r.json()["states"]
+        self.assertEqual(s[self.p.dev["shade"]], {"state": "needs_permission"})
+        self.assertEqual(s[self.p.dev["light"]]["state"], "on")
+        self.assertEqual(s[self.p.dev["heater"]]["state"], "off")
+        # No read call mixed domains.
+        for ids in self.ha.calls:
+            self.assertEqual(len({schema.entity_domain(e) for e in ids}), 1, ids)
+
+    def test_ha_down_is_offline_not_missing(self):
+        self.ha.down = True
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        self.assertEqual(r.status_code, 502)
+        self.assertFalse(r.json()["ha_ok"])
+
+    def fan_plan(self):
+        """The published plan plus a native fan.* fan and a switch.* fan."""
+        doc = self.p.build()
+        self.native_fan, self.switch_fan = U(), U()
+        for did, eid in ((self.native_fan, "fan.bath_ceiling"), (self.switch_fan, "switch.bath_exhaust")):
+            doc["devices"].append({"id": did, "entity_id": eid, "label": eid, "icon": "fan", "kind": "fan",
+                                   "floor": self.p.floor, "counts_as": "inside", "in_floor_off": False,
+                                   "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": did, "floor": self.p.floor, "x": 90, "y": 90})
+        self.pub = self.publish_doc(doc)
+        self.ha.states["fan.bath_ceiling"] = on()
+        self.ha.states["switch.bath_exhaust"] = {"state": "off", "attributes": {}}
+
+    def test_native_fan_needs_permission_switch_fan_works(self):
+        """The SDK's scoped service table has no fan.* services yet: native
+        fans show "needs permission" and nothing is sent; switch.* fans
+        (both Sun Peaks exhaust fans) work now."""
+        from bdh_sdk.ha_scope import SERVICES
+        if ("fan", "turn_on") in SERVICES:
+            self.skipTest("The SDK grants fan.* now; this test should be updated")
+        self.fan_plan()
+        s = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}").json()["states"]
+        self.assertEqual(s[self.native_fan], {"state": "needs_permission"})
+        self.assertEqual(s[self.switch_fan], {"state": "off"})
+        r = self.act(self.native_fan, "on")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["reason"], "unsupported")
+        self.call.assert_not_called()
+        self.assertEqual(self.act(self.switch_fan, "on").status_code, 200)
+        self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_on", "switch.bath_exhaust"))
+
+    def test_declined_fan_read_marks_only_fans(self):
+        self.fan_plan()
+        self.ha.denied.add("fan")
+        r = self.client.get(reverse("device_control_plan_states") + f"?revision={self.pub.revision}")
+        self.assertEqual(r.status_code, 200)
+        s = r.json()["states"]
+        self.assertEqual(s[self.native_fan], {"state": "needs_permission"})
+        self.assertEqual(s[self.p.dev["light"]]["state"], "on")
+        self.assertEqual(s[self.switch_fan]["state"], "off")
+
+    def test_floor_off(self):
+        del self.ha.states["light.in_more"]
+        r = self.floor_off()
         out = r.json()
         self.assertEqual(r.status_code, 200)
         self.assertTrue(out["ok"])
         # The More-controls light is missing from HA: skipped, not a failure.
         self.assertEqual(out["failed"], [])
         self.assertEqual(len(out["skipped"]), 1)
-        called = [c.args[2] for c in call.call_args_list]
-        self.assertEqual(called, [CATALOG_LIGHT])
-        for eid in ("light.no_pin", "light.hidden_lamp", "light.upstairs"):
-            self.assertNotIn(eid, called)
+        self.assertEqual(self.called(), [CATALOG_LIGHT])
 
-    @patch("device_control.plan_views.get_entity_states", return_value={})
-    @patch("device_control.plan_views.call_service", return_value=(True, None))
-    def test_floor_off_takes_no_list_from_the_client(self, call, _states):
-        r = self.post("device_control_plan_floor_off",
-                      {"floor_id": self.p.floor, "plan_revision": self.pub.revision,
-                       "entity_ids": ["light.hidden_lamp"]})
+    def test_floor_off_skips_unavailable_and_already_off(self):
+        self.ha.states["light.in_more"] = {"state": "unavailable", "attributes": {}}
+        self.ha.states[CATALOG_LIGHT] = {"state": "off", "attributes": {}}
+        out = self.floor_off().json()
+        self.assertEqual(self.called(), [])
+        self.assertEqual(len(out["skipped"]), 1)
+        self.assertEqual(len(out["succeeded"]), 1)
+
+    def test_floor_off_sends_nothing_when_the_read_fails(self):
+        from .ha_client import HAError
+        for name, setup in (
+                ("HA down", lambda: setattr(self.ha, "down", True)),
+                ("all refused", lambda: self.ha.denied.add("light")),
+                ("empty", lambda: self.ha.states.clear()),
+                ("error", None)):
+            with self.subTest(name):
+                self.ha.down, self.ha.denied = False, set()
+                self.call.reset_mock()
+                if setup:
+                    setup()
+                    r = self.floor_off()
+                else:
+                    with patch("device_control.plan_views.get_entity_states", side_effect=HAError("x")):
+                        r = self.floor_off()
+                self.assertEqual(r.status_code, 502, r.content)
+                self.assertFalse(r.json()["ok"])
+                self.call.assert_not_called()
+
+    def test_floor_off_takes_no_list_from_the_client(self):
+        self.ha.states["light.hidden_lamp"] = on()
+        r = self.floor_off(entity_ids=["light.hidden_lamp"])
         self.assertEqual(r.status_code, 200)
-        self.assertNotIn("light.hidden_lamp", [c.args[2] for c in call.call_args_list])
+        self.assertNotIn("light.hidden_lamp", self.called())
 
     def test_floor_off_stale_and_unknown_floor(self):
-        r = self.post("device_control_plan_floor_off", {"floor_id": self.p.floor, "plan_revision": 1})
+        r = self.floor_off(revision=1)
         self.assertEqual(r.status_code, 409)
-        r = self.post("device_control_plan_floor_off",
-                      {"floor_id": U(), "plan_revision": self.pub.revision})
+        r = self.floor_off(floor=U())
         self.assertEqual(r.status_code, 400)
+        self.call.assert_not_called()
+
+
+class MainFloorOffTests(PlanTestBase):
+    """Turn off main floor lights, exactly: the garage and storage lights
+    (indoor lights on the main floor) go off; the deck light (on the
+    Outside floor) and the entry flood (on the main floor, but a flood that
+    counts as outside) are left alone, as are fans and heaters."""
+
+    def test_exact_targets(self):
+        main, outside = U(), U()
+        doc = {"schema_version": 1,
+               "floors": [{"id": main, "name": "Main floor", "order": 1, "kind": "indoor"},
+                          {"id": outside, "name": "Outside", "order": 2, "kind": "outside"}],
+               "vertices": [], "edges": [], "rooms": [], "openings": [], "furniture": [],
+               "devices": [], "pins": []}
+
+        def add(eid, floor, kind="light", icon=None, counts_as="inside", in_floor_off=None):
+            did = U()
+            if in_floor_off is None:
+                # The editor's default (lead ruling): indoor lights on, outside
+                # floors and floods off.
+                in_floor_off = (kind == "light" and floor == main and icon != "flood")
+            doc["devices"].append({"id": did, "entity_id": eid, "label": eid.split(".")[1], "icon": icon,
+                                   "kind": kind, "floor": floor, "counts_as": counts_as,
+                                   "in_floor_off": in_floor_off, "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": did, "floor": floor, "x": 10, "y": 10})
+
+        add("light.garage", main, icon="ceiling")
+        add("light.storage", main, icon="ceiling")
+        add("light.entry_flood", main, icon="flood", counts_as="outside")
+        add("light.deck", outside, icon="flood", counts_as="outside")
+        add("switch.garage_fan", main, kind="fan", icon="fan")
+        add("switch.garage_heater", main, kind="heater", icon="heater")
+        schema.validate(doc)
+        pub = self.publish_doc(doc)
+        self.assertEqual(store.floor_off_targets(doc, main), ["light.garage", "light.storage"])
+        ha = FakeHA({e: on() for e in ("light.garage", "light.storage", "light.entry_flood", "light.deck",
+                                         "switch.garage_fan", "switch.garage_heater")})
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha), \
+                patch("device_control.plan_views.call_service", return_value=(True, None)) as call:
+            r = self.post("device_control_plan_floor_off", {"floor_id": main, "plan_revision": pub.revision})
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(sorted(c.args[2] for c in call.call_args_list), ["light.garage", "light.storage"])
+        self.assertEqual(sorted(r.json()["succeeded"]), ["garage", "storage"])
+
+
+def csrf_from(html, pattern):
+    import re
+    m = re.search(pattern, html)
+    assert m, "no CSRF token rendered"
+    return m.group(1)
+
+
+class CsrfTests(PlanTestBase):
+    """The SDK's CSRF cookie is app-prefixed and HttpOnly, so JS can't read
+    it: every page renders the token and the JS sends that. These run with
+    CSRF enforced, like the real runtime."""
+
+    def setUp(self):
+        super().setUp()
+        from django.test import Client
+        self.client = Client(enforce_csrf_checks=True)
+
+    def test_editor_writes_need_the_rendered_token(self):
+        admin_client(self)
+        html = self.client.get(reverse("device_control_plan_editor")).content.decode()
+        token = csrf_from(html, r'name="csrfmiddlewaretoken" value="([^"]+)"')
+        d = self.client.get(reverse("device_control_plan_draft")).json()
+        body = json.dumps({"doc": self.doc, "base_revision": d["revision"]})
+        r = self.client.put(reverse("device_control_plan_draft"), body, content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+        r = self.client.put(reverse("device_control_plan_draft"), body, content_type="application/json",
+                            HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(r.status_code, 200, r.content)
+        rev = r.json()["revision"]
+        pub = json.dumps({"draft_revision": rev})
+        r = self.client.post(reverse("device_control_plan_publish"), pub, content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+        r = self.client.post(reverse("device_control_plan_publish"), pub, content_type="application/json",
+                             HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_settings_writes_need_the_rendered_token(self):
+        admin_client(self)
+        html = self.client.get(reverse("device_control_plan_settings")).content.decode()
+        token = csrf_from(html, r'name="csrfmiddlewaretoken" value="([^"]+)"')
+        self.publish_doc()
+        r = self.client.post(reverse("device_control_plan_remove"), "{}", content_type="application/json")
+        self.assertEqual(r.status_code, 403)
+        r = self.client.post(reverse("device_control_plan_remove"), "{}", content_type="application/json",
+                             HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_guest_action_uses_the_token_on_the_plan(self):
+        pub = self.publish_doc()
+        html = self.client.get(reverse("device_control")).content.decode()
+        token = csrf_from(html, r'id="dc-plan"[^>]*?data-csrf="([^"]+)"')
+        body = json.dumps({"device_id": self.p.dev["light"], "plan_revision": pub.revision, "action": "off"})
+        ha = FakeHA({CATALOG_LIGHT: on()})
+        with patch("device_control.plan_views.get_entity_states", side_effect=ha), \
+                patch("device_control.plan_views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_plan_action"), body, content_type="application/json")
+            self.assertEqual(r.status_code, 403)
+            call.assert_not_called()
+            r = self.client.post(reverse("device_control_plan_action"), body, content_type="application/json",
+                                 HTTP_X_CSRFTOKEN=token)
+            self.assertEqual(r.status_code, 200, r.content)
+            call.assert_called_once()
+
+    def test_preview_renders_before_the_first_publish(self):
+        """An admin's preview shows the draft even when nothing is published;
+        guests never get the preview flag."""
+        r = self.client.get(reverse("device_control") + "?plan_preview=1")
+        self.assertNotIn('id="dc-plan"', r.content.decode())
+        admin_client(self)
+        store.save_draft(self.doc, store.ensure_draft().revision)
+        self.assertIsNone(store.published())
+        html = self.client.get(reverse("device_control") + "?plan_preview=1").content.decode()
+        self.assertIn('id="dc-plan"', html)
+        self.assertRegex(html, r'id="dc-plan"[^>]*data-preview="1"')
+        self.assertNotIn('id="dc-plan"', self.client.get(reverse("device_control")).content.decode())
+
+    def test_no_shipped_js_reads_document_cookie(self):
+        root = os.path.join(os.path.dirname(__file__))
+        found = []
+        for base in (os.path.join(root, "static"), os.path.join(root, "templates")):
+            for dirpath, _dirs, files in os.walk(base):
+                for name in files:
+                    if name.endswith((".js", ".html")):
+                        path = os.path.join(dirpath, name)
+                        with open(path, encoding="utf-8", errors="replace") as f:
+                            if "document.cookie" in f.read():
+                                found.append(os.path.relpath(path, root))
+        self.assertEqual(found, [], "the CSRF cookie is HttpOnly; use the rendered token")
 
 
 class OldRouteScopingTests(PlanTestBase):
-    def old_action(self, eid, kind):
-        return self.post("device_control_action", {"entity_id": eid, "action": "off", "type": kind})
+    def old_action(self, eid, kind, action="off"):
+        return self.post("device_control_action", {"entity_id": eid, "action": action, "type": kind})
 
     @patch("device_control.views.call_service", return_value=(True, None))
     def test_before_publishing_nothing_changes(self, call):
@@ -699,26 +1016,55 @@ class OldRouteScopingTests(PlanTestBase):
 
     @patch("device_control.views.call_service", return_value=(True, None))
     def test_after_publishing(self, call):
+        """Every entity the published plan binds belongs to the plan route,
+        guest-reachable or not; unbound catalog controls keep working."""
         self.publish_doc()
-        # In the guest set: still works.
-        self.assertEqual(self.old_action(CATALOG_LIGHT, "light").status_code, 200)
-        # A switch the plan binds but hides: refused (rev 4).
+        bound = store.bound_entities(self.doc)
+        # Bound and in the guest set: only the plan route controls it now.
+        self.assertIn(CATALOG_LIGHT, bound)
+        self.assertEqual(self.old_action(CATALOG_LIGHT, "light").status_code, 403)
+        # Bound but hidden: refused.
         self.assertEqual(self.old_action(CATALOG_SWITCH, "switch").status_code, 403)
-        # A catalog light the plan doesn't place: plan-managed, refused.
-        other = sorted(e for e in get_all_entity_ids() if e.startswith("light.") and e != CATALOG_LIGHT)[0]
-        self.assertEqual(self.old_action(other, "light").status_code, 403)
-        # A catalog cover not in the plan: refused.
-        cover = sorted(e for e in get_all_entity_ids() if e.startswith("cover."))[0]
-        self.assertEqual(self.old_action(cover, "cover").status_code, 403)
+        call.assert_not_called()
+        # Catalog lights, covers and switches the plan doesn't bind: as before.
+        catalog = get_all_entity_ids()
+        for prefix in ("light.", "cover.", "switch."):
+            eid = sorted(e for e in catalog if e.startswith(prefix) and e not in bound)[0]
+            with self.subTest(eid=eid):
+                r = self.old_action(eid, prefix[:-1], "close" if prefix == "cover." else "off")
+                self.assertEqual(r.status_code, 200, r.content)
 
     @patch("device_control.views.call_service", return_value=(True, None))
-    def test_draft_only_and_hidden_are_refused(self, call):
+    def test_service_domain_comes_from_the_entity_not_the_request(self, call):
+        """A light id sent with type "switch" (or anything else) is served
+        as a light."""
+        light = sorted(e for e in get_all_entity_ids() if e.startswith("light."))[0]
+        for kind in ("switch", "cover", "media_player", "nonsense", None):
+            call.reset_mock()
+            r = self.old_action(light, kind)
+            self.assertEqual(r.status_code, 200, (kind, r.content))
+            self.assertEqual(call.call_args.args[:3], ("light", "turn_off", light))
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_bad_brightness_is_400(self, call):
+        light = sorted(e for e in get_all_entity_ids() if e.startswith("light."))[0]
+        r = self.post("device_control_action", {"entity_id": light, "action": "on", "brightness": "lots"})
+        self.assertEqual(r.status_code, 400)
+        call.assert_not_called()
+
+    @patch("device_control.views.call_service", return_value=(True, None))
+    def test_draft_only_binding_does_not_change_old_routes(self, call):
+        """Only the published plan decides; binding an entity in the draft
+        alone changes nothing until it's published."""
         self.publish_doc()
-        other = sorted(e for e in get_all_entity_ids() if e.startswith("light.") and e != CATALOG_LIGHT)[0]
+        other = sorted(e for e in get_all_entity_ids() if e.startswith("light.")
+                       and e not in store.bound_entities(self.doc))[0]
         doc = self.p.build()
-        doc["devices"][2]["entity_id"] = other  # nopin -> in the draft only, and still unplaced
+        doc["devices"][2]["entity_id"] = other  # nopin -> bound in the draft only
         doc["devices"][2]["in_more_controls"] = True
-        store.save_draft(doc, store.draft().revision)
+        d = store.save_draft(doc, store.draft().revision)
+        self.assertEqual(self.old_action(other, "light").status_code, 200)
+        store.publish(d.revision)
         self.assertEqual(self.old_action(other, "light").status_code, 403)
 
     @patch("device_control.views.get_entity_states", return_value={})
@@ -726,13 +1072,12 @@ class OldRouteScopingTests(PlanTestBase):
         self.publish_doc()
         self.client.get(reverse("device_control_states"))
         asked = set(states.call_args.args[0])
-        self.assertIn(CATALOG_LIGHT, asked)
+        bound = store.bound_entities(self.doc)
+        self.assertFalse(asked & bound)
+        self.assertNotIn(CATALOG_LIGHT, asked)
         self.assertNotIn(CATALOG_SWITCH, asked)
-        self.assertFalse({e for e in asked if e.startswith("cover.")})
-        # Unbound, non-light switches (TV sockets and the like) stay.
-        others = {e for e in get_all_entity_ids() if e.startswith("switch.") and e != CATALOG_SWITCH
-                  and e != "switch.patio_deck_heaters"}
-        self.assertTrue(others <= asked)
+        # Unbound catalog entities stay.
+        self.assertEqual(asked, set(get_all_entity_ids()) - bound)
 
 
 class GuestPageTests(PlanTestBase):
@@ -798,6 +1143,60 @@ class MediaTests(PlanTestBase):
         got = self.client.get(reverse("device_control_plan_media", args=[m.pk]))
         self.assertEqual(got.status_code, 200)
         self.assertEqual(got["Content-Type"], "image/jpeg")
+        # A tracing photo can show the inside of the house.
+        self.assertEqual(got["Cache-Control"], "no-store, private")
+        self.assertEqual(b"".join(got.streaming_content), stored)
+
+    def test_all_metadata_is_stripped(self):
+        """EXIF, ICC profiles, comments, XMP and PNG text chunks are all
+        dropped when a photo is re-saved, for JPEG and PNG, and for a PNG
+        that is stored as a JPEG."""
+        from PIL import Image, PngImagePlugin
+        icc = b"ICCSECRET" * 40
+        exif = Image.Exif()
+        exif[0x010F] = "SecretCam"
+        exif[0x9286] = "SecretComment"
+        inputs = {}
+        out = io.BytesIO()
+        Image.new("RGB", (300, 200), (10, 20, 30)).save(
+            out, "JPEG", exif=exif, icc_profile=icc, comment=b"SecretJPEGComment",
+            xmp=b"<x:xmpmeta>SecretXMP</x:xmpmeta>")
+        inputs["jpeg"] = out.getvalue()
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Author", "SecretAuthor")
+        info.add_itxt("Description", "SecretItxt", zip=True)
+        info.add_text("Comment", "SecretZtxt", zip=True)
+        for name, im in (("png", Image.new("RGB", (300, 200), (10, 20, 30))),
+                         ("png as jpeg", Image.effect_noise((1100, 1100), 80).convert("RGB"))):
+            out = io.BytesIO()
+            im.save(out, "PNG", pnginfo=info, icc_profile=icc, exif=exif, compress_level=1)
+            inputs[name] = out.getvalue()
+        for name, data in inputs.items():
+            with self.subTest(name):
+                self.assertIn(b"Secret", data)
+                stored, ctype, _w, _h = imaging.reencode(io.BytesIO(data))
+                self.assertEqual(ctype, "image/png" if name == "png" else "image/jpeg")
+                self.assertNotIn(b"Secret", stored)
+                self.assertNotIn(b"ICCSECRET", stored)
+                im = Image.open(io.BytesIO(stored))
+                for key in ("icc_profile", "exif", "comment", "xmp", "XML:com.adobe.xmp",
+                            "Author", "Description", "Comment"):
+                    self.assertNotIn(key, im.info, key)
+                self.assertFalse(getattr(im, "text", {}) if im.format == "PNG" else {})
+                for marker in (b"iCCP", b"tEXt", b"zTXt", b"iTXt", b"eXIf"):
+                    if im.format == "PNG":
+                        self.assertNotIn(marker, stored, marker)
+
+    def test_palette_png_keeps_transparency(self):
+        from PIL import Image
+        im = Image.new("P", (40, 40), 0)
+        im.putpalette([255, 0, 0, 0, 255, 0] + [0] * 762)
+        im.info["transparency"] = 0
+        out = io.BytesIO()
+        im.save(out, "PNG", transparency=0)
+        stored, ctype, _w, _h = imaging.reencode(io.BytesIO(out.getvalue()))
+        self.assertEqual(ctype, "image/png")
+        self.assertEqual(Image.open(io.BytesIO(stored)).info.get("transparency"), 0)
 
     def test_too_large_body(self):
         r = self.upload(b"\xff" * (imaging.MAX_UPLOAD_BYTES + 1))
@@ -843,6 +1242,27 @@ class MediaTests(PlanTestBase):
         wide = self.upload(make_image("PNG", (4096, 1024)), "image/png")
         self.assertEqual((wide.json()["width"], wide.json()["height"]), (2048, 512))
 
+    def test_every_stored_photo_fits_the_export_cap(self):
+        # Ten floors' photos must always fit a plan download that imports
+        # again (20 MB): each stored photo is at most 1.5 MB, whatever came in.
+        self.assertLessEqual(schema.MAX_FLOORS * imaging.MAX_STORED_BYTES + archive.MAX_PLAN_JSON_BYTES,
+                             archive.MAX_EXPANDED_BYTES)
+        cases = [
+            ("noisy JPEG", make_image("JPEG", (2048, 2048), noise=True), "image/jpeg", "image/jpeg"),
+            ("noisy PNG", make_image("PNG", (1400, 1400), noise=True), "image/png", "image/jpeg"),
+            ("plain PNG", make_image("PNG", (1400, 1400)), "image/png", "image/png"),
+        ]
+        for label, data, ctype, stored_as in cases:
+            with self.subTest(label):
+                self.assertLessEqual(len(data), imaging.MAX_UPLOAD_BYTES)
+                r = self.upload(data, ctype)
+                self.assertEqual(r.status_code, 200, r.content)
+                m = PlanMedia.objects.get(pk=r.json()["media_id"])
+                self.assertLessEqual(os.path.getsize(plan_media.path_for(m)), imaging.MAX_STORED_BYTES)
+                self.assertEqual(m.content_type, stored_as)
+        if len(make_image("JPEG", (2048, 2048), noise=True)) <= imaging.MAX_STORED_BYTES:
+            self.fail("the noisy JPEG case no longer exercises the cap")
+
     def test_jpeg_decode_scale_keeps_decoded_size_bounded(self):
         # Every accepted JPEG decodes to at most MAX_DECODE_PIXELS.
         for w in range(64, imaging.MAX_JPEG_SIDE + 1, 61):
@@ -876,6 +1296,10 @@ MAKE_SCRIPT = r"""
 import sys
 from PIL import Image
 fmt, w, h, path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+if fmt == "PNGNOISE":
+    # Pure noise: too big to store as a PNG, so it falls back to JPEG.
+    Image.effect_noise((w, h), 80).convert("RGB").save(path, "PNG", compress_level=1)
+    sys.exit(0)
 g = Image.linear_gradient("L").resize((w, h))
 n = Image.effect_noise((w, h), 24 if fmt == "JPEG" else 6)
 Image.merge("RGB", (g, n, Image.blend(g, n, 0.5))).save(
@@ -947,6 +1371,53 @@ class PhotoMemoryTests(TestCase):
         self.assertEqual(ok, "refused")
         self.assertLess(grew, 12 * 1024, f"grew {grew} KB")
 
+    def test_noisy_png_falls_back_to_jpeg_within_budget(self):
+        # The largest noise PNG under the 8 MB upload limit: the PNG attempt
+        # is stopped at 1.5 MB rather than buffered whole.
+        ok, grew = self.measure("PNGNOISE", 1600, 1600)
+        self.assertEqual(ok, "ok")
+        self.assertLess(grew, self.BUDGET_KB, f"grew {grew} KB")
+
+def asgi_get(client, path):
+    """GET ``path`` through Django's real ASGIHandler (what uvicorn calls),
+    with ``client``'s session cookie. Returns (status, headers, body parts
+    in the order they were sent)."""
+    from asgiref.sync import async_to_sync
+    import asyncio
+    from django.core import signals
+    from django.core.handlers.asgi import ASGIHandler
+    from django.db import close_old_connections
+
+    cookie = "; ".join(f"{k}={m.value}" for k, m in client.cookies.items()).encode()
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+             "root_path": "", "headers": [(b"host", b"testserver"), (b"cookie", cookie)],
+             "server": ("testserver", 80), "client": ("127.0.0.1", 5000)}
+    sent = []
+    asked = []
+
+    async def receive():
+        if not asked:
+            asked.append(1)
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()   # no disconnect; cancelled when the response is done
+
+    async def send(message):
+        sent.append(message)
+
+    # As the test client does: keep the test's transaction open.
+    signals.request_started.disconnect(close_old_connections)
+    signals.request_finished.disconnect(close_old_connections)
+    try:
+        async_to_sync(ASGIHandler())(scope, receive, send)
+    finally:
+        signals.request_started.connect(close_old_connections)
+        signals.request_finished.connect(close_old_connections)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    bodies = [m["body"] for m in sent if m["type"] == "http.response.body" and m.get("body")]
+    return start["status"], {k.lower(): v for k, v in start["headers"]}, bodies
+
+
 class ArchiveTests(PlanTestBase):
     def setUp(self):
         super().setUp()
@@ -1011,13 +1482,91 @@ class ArchiveTests(PlanTestBase):
             "invalid plan": [("plan.json", good_plan.replace('"ceiling"', '"disco"')),
                              (f"media/{mid}.jpg", good_photo)],
             "not a zip": None,
+            "non-string photo id": [("plan.json", good_plan.replace(f'"{mid}"', f'["{mid}"]')),
+                                    (f"media/{mid}.jpg", good_photo)],
+            "numeric photo id": [("plan.json", good_plan.replace(f'"{mid}"', "12")),
+                                 (f"media/{mid}.jpg", good_photo)],
+            "photo the plan doesn't use": [("plan.json", good_plan), (f"media/{mid}.jpg", good_photo),
+                                           (f"media/{U()}.jpg", good_photo)],
+            "photo with the wrong extension": [("plan.json", good_plan), (f"media/{mid}.gif", good_photo)],
+            "upper-case photo id": [("plan.json", good_plan), (f"media/{mid.upper()}.jpg", good_photo)],
+            "extra file": [("plan.json", good_plan), (f"media/{mid}.jpg", good_photo), ("notes.txt", b"x")],
+            "nested folder": [("plan.json", good_plan), (f"media/x/{mid}.jpg", good_photo)],
+            "plan.json not an object": [("plan.json", "[1, 2]")],
         }
         before = self.snapshot()
         for label, entries in cases.items():
             data = b"PK not really" if entries is None else self.zip_of(entries)
             r = self.do_import(data)
             self.assertEqual(r.status_code, 400, label)
+            self.assertIn("error", r.json(), label)
             self.assertEqual(self.snapshot(), before, label)
+
+    def test_damaged_entries_are_a_clean_400(self):
+        """A CRC mismatch, a truncated entry or a compression Python can't
+        read must be a 400 with nothing changed, not a server error."""
+        good_plan = json.dumps(self.doc)
+        mid = str(self.photo.pk)
+        good_photo = make_image("JPEG", (50, 50))
+        stored = io.BytesIO()
+        with zipfile.ZipFile(stored, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("plan.json", good_plan)
+            zf.writestr(f"media/{mid}.jpg", good_photo)
+        raw = stored.getvalue()
+        i = raw.index(b'"Living"')
+        bad_plan_crc = raw[:i] + b'"Livinh"' + raw[i + 8:]
+        j = raw.index(good_photo) + len(good_photo) // 2
+        bad_photo_crc = raw[:j] + bytes([raw[j] ^ 0xFF]) + raw[j + 1:]
+        # Claims a compression method Python doesn't implement (99 = AES).
+        k = raw.index(b"PK\x03\x04")
+        unsupported = bytearray(raw)
+        unsupported[k + 8:k + 10] = (99).to_bytes(2, "little")
+        c = raw.index(b"PK\x01\x02")
+        unsupported[c + 10:c + 12] = (99).to_bytes(2, "little")
+        before = self.snapshot()
+        for label, data in (("plan.json CRC", bad_plan_crc), ("photo CRC", bad_photo_crc),
+                            ("unsupported compression", bytes(unsupported)),
+                            ("truncated", raw[:len(raw) // 2])):
+            r = self.do_import(data)
+            self.assertEqual(r.status_code, 400, (label, r.content))
+            self.assertIn("error", r.json(), label)
+            self.assertEqual(self.snapshot(), before, label)
+
+    def test_export_streams_under_asgi(self):
+        """The app runs under uvicorn. Django reads a sync iterator into a
+        list before sending it under ASGI; the download must go out a chunk
+        at a time instead."""
+        import warnings
+        from asgiref.sync import async_to_sync
+        from .plan_views import STREAM_CHUNK, FileStream
+
+        f = tempfile.TemporaryFile()
+        f.write(os.urandom(STREAM_CHUNK * 5 + 7))
+        f.seek(0)
+        resp = FileStream(f, "application/zip")
+        self.assertEqual(resp["Content-Length"], str(STREAM_CHUNK * 5 + 7))
+
+        async def collect():
+            return [part async for part in resp]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            parts = async_to_sync(collect)()
+        self.assertEqual(len(parts), 6)
+        self.assertTrue(all(len(p) <= STREAM_CHUNK for p in parts))
+        resp.close()
+
+        # Through Django's own ASGI handler, as uvicorn serves it.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="StreamingHttpResponse must consume synchronous")
+            with patch("device_control.plan_views.STREAM_CHUNK", 1024):
+                status, headers, bodies = asgi_get(self.client, reverse("device_control_plan_export"))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers[b"cache-control"], b"no-store, private")
+        self.assertGreater(len(bodies), 1)
+        self.assertTrue(all(len(b) <= 1024 for b in bodies))
+        data = b"".join(bodies)
+        self.assertEqual(int(headers[b"content-length"]), len(data))
+        self.assertIn("plan.json", zipfile.ZipFile(io.BytesIO(data)).namelist())
 
     def test_expanded_size_limit(self):
         before = self.snapshot()
@@ -1029,6 +1578,41 @@ class ArchiveTests(PlanTestBase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("20 MB", r.json()["error"])
         self.assertEqual(self.snapshot(), before)
+
+    def test_largest_possible_export_round_trips(self):
+        # Ten floors, each with the biggest photo we store, and a plan at
+        # the document size limit: the download must import again.
+        doc = copy.deepcopy(self.doc)
+        photo = make_image("JPEG", (2048, 2048), noise=True)
+        bg = dict(doc["floors"][0]["background"])
+        doc["floors"] = doc["floors"][:1]
+        doc["devices"] = [d for d in doc["devices"] if d["floor"] != self.p.floor2]
+        doc["pins"] = [p for p in doc["pins"] if p["floor"] != self.p.floor2]
+        for i in range(schema.MAX_FLOORS):
+            m = plan_media.store(io.BytesIO(photo))
+            self.assertGreater(m.size, imaging.MAX_STORED_BYTES * 0.8, "photo isn't near the cap")
+            if i == 0:
+                doc["floors"][0]["background"] = dict(bg, media_id=str(m.pk))
+            else:
+                doc["floors"].append({"id": U(), "name": f"Floor {i}", "order": i + 1, "kind": "indoor",
+                                      "background": dict(bg, media_id=str(m.pk))})
+        size = lambda: len(json.dumps(doc, separators=(",", ":")).encode())
+        pad = {"entity_id": None, "label": "x" * schema.MAX_STRING, "icon": None, "kind": "light",
+               "floor": self.p.floor, "counts_as": "inside", "in_floor_off": True, "hidden": False,
+               "in_more_controls": False}
+        step = len(json.dumps(dict(pad, id=U()), separators=(",", ":")).encode()) + 1
+        while size() + step <= schema.MAX_DOC_BYTES and sum(len(doc[s]) for s in schema.SECTIONS) < schema.MAX_ELEMENTS:
+            doc["devices"].append(dict(pad, id=U()))
+        self.assertGreater(size(), schema.MAX_DOC_BYTES * 0.9)
+        self.publish_doc(doc)
+        resp = self.client.get(reverse("device_control_plan_export"))
+        data = b"".join(resp.streaming_content)
+        expanded = sum(i.file_size for i in zipfile.ZipFile(io.BytesIO(data)).infolist())
+        self.assertGreater(expanded, 15 * 1024 * 1024)
+        r = self.do_import(data)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(len(store.draft().doc["floors"]), schema.MAX_FLOORS)
+        self.assertEqual(len(store.draft().doc["devices"]), len(doc["devices"]))
 
     def test_stale_import(self):
         data = b"".join(self.client.get(reverse("device_control_plan_export")).streaming_content)
@@ -1044,6 +1628,43 @@ class ArchiveTests(PlanTestBase):
             r = self.do_import(data)
         self.assertEqual(r.status_code, 400)
         self.assertEqual(self.snapshot(), before)
+
+
+ADAPTER_JS = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps", "js", "bdh-adapter.js")
+ADAPTER_TEST_JS = os.path.join(os.path.dirname(__file__), "testdata", "adapter_test.js")
+
+
+class AdapterRoundTripTests(TestCase):
+    """The editor's adapter keeps ids (no-op save, two pins, moved corner,
+    split wall, renamed room) and the floor-off defaults. The same checks
+    run in the browser in EditorBrowserTests; this one needs node."""
+
+    def test_round_trips_in_node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed; EditorBrowserTests runs the same checks")
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const t = require(process.argv[2]);"
+            "const doc = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const f = t(window.BDHAdapter, doc);"
+            "console.log(JSON.stringify(f));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS, ADAPTER_TEST_JS],
+                             input=json.dumps(Doc().build()), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout.strip().splitlines()[-1]), [])
+
+    def test_unchanged_save_keeps_the_revision(self):
+        """The server side of a no-op save: the same document doesn't move
+        the draft revision or rewrite the row."""
+        doc = Doc().build()
+        d = store.ensure_draft()
+        first = store.save_draft(doc, d.revision)
+        again = store.save_draft(copy.deepcopy(doc), first.revision)
+        self.assertEqual(again.revision, first.revision)
+        self.assertEqual(Plan.objects.get(state=Plan.DRAFT).updated_at, first.updated_at)
 
 
 @tag("selenium")
@@ -1081,6 +1702,18 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.browser.get(self.live_server_url + reverse("device_control_plan_editor"))
         WebDriverWait(self.browser, 15).until(
             lambda b: b.execute_script("return !!(window.BDHSnap && document.querySelector('.statusbar'))"))
+
+    def test_adapter_round_trips(self):
+        """Durable ids through the real adapter in the browser: a no-op save
+        is identical, two pins keep one device, a moved corner keeps its
+        walls' ids and kinds, a split wall keeps its kind, a renamed room
+        keeps its id, and the floor-off defaults follow the lead's ruling."""
+        self.open_editor(1440, 900)
+        with open(ADAPTER_TEST_JS, encoding="utf-8") as f:
+            src = f.read()
+        fails = self.browser.execute_script(
+            src + "\nreturn adapterTests(window.BDHAdapter, arguments[0]);", Doc().build())
+        self.assertEqual(fails, [])
 
     def test_furniture_hugs_inner_wall_face(self):
         """A square-on piece dropped near a wall lands on the wall's inner face,

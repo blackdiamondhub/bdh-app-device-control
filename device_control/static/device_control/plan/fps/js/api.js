@@ -65,10 +65,16 @@ window.API = (function () {
   async function saveProject(project) {
     let doc;
     try {
-      doc = BDHAdapter.fromFps(project, state.doc);
+      const ents = (window.Store && Store.S && Store.S.entities) || [];
+      const guess = new Map(ents.map((e) => [e.entity_id, e.icon]));
+      doc = BDHAdapter.fromFps(project, state.doc, { guessIcon: (eid) => guess.get(eid) || null });
     } catch (e) {
       if (e instanceof BDHAdapter.Problem) { const err = new Error(e.message); err.status = 422; throw err; }
       throw e;
+    }
+    if (state.doc && JSON.stringify(doc) === JSON.stringify(state.doc)) {
+      // Nothing changed: don't write (a no-op save leaves the draft as it was).
+      return { savedAt: String(state.revision) };
     }
     const r = await req(url('draftUrl'), {
       method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }),

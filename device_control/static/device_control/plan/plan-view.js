@@ -19,7 +19,8 @@
         action: root.dataset.actionUrl,
         floorOff: root.dataset.floorOffUrl
     };
-    var PREVIEW = /[?&]plan_preview=1\b/.test(location.search);
+    // Admin preview of the draft: the server sets data-preview only for an admin.
+    var PREVIEW = root.dataset.preview === '1';
     var POLL_MS = 5000;
     var ROUND = { light: true };
     var NS = 'http://www.w3.org/2000/svg';
@@ -62,8 +63,9 @@
         }
     }
     function csrf() {
-        var m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
-        return m ? decodeURIComponent(m[1]) : '';
+        // The SDK's CSRF cookie is app-prefixed and HttpOnly, so the page
+        // renders the token (like legacy Controls and the editor).
+        return root.dataset.csrf || '';
     }
     function post(url, body) {
         if (PREVIEW) body.preview = true;

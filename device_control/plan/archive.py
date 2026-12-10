@@ -16,6 +16,7 @@ import re
 import shutil
 import tempfile
 import zipfile
+import zlib
 
 from django.db import transaction
 
@@ -26,6 +27,7 @@ from . import schema, store
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_EXPANDED_BYTES = 20 * 1024 * 1024
 MAX_ENTRIES = 30
+MAX_PLAN_JSON_BYTES = 4 * schema.MAX_DOC_BYTES
 TOO_BIG = "Use a plan download under 20 MB"
 _MEDIA_NAME = re.compile(
     r"^media/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(jpg|png)$")
@@ -43,7 +45,9 @@ def export_zip(doc):
     out = tempfile.TemporaryFile(dir=plan_media.media_root())
     try:
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("plan.json", json.dumps(doc, indent=1, sort_keys=True))
+            # Compact, the same form the validator measures, so a plan at
+            # the size limit still imports.
+            zf.writestr("plan.json", json.dumps(doc, separators=(",", ":"), sort_keys=True))
             for mid in sorted(schema.media_ids(doc)):
                 m = PlanMedia.objects.filter(pk=mid).first()
                 if m is None:
@@ -60,10 +64,16 @@ def export_zip(doc):
 
 
 def _read_entry(zf, info, limit):
+    """The entry's bytes, or ArchiveError: too big, truncated, a bad CRC,
+    a compression we can't read, or anything else a damaged zip throws."""
     if info.file_size > limit:
         raise ArchiveError(f"{info.filename} is too large")
-    with zf.open(info) as f:
-        data = f.read(limit + 1)
+    try:
+        with zf.open(info) as f:
+            data = f.read(limit + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, NotImplementedError,
+            RuntimeError, ValueError):
+        raise ArchiveError(f"{info.filename} is damaged")
     if len(data) > limit or len(data) != info.file_size:
         raise ArchiveError(f"{info.filename} is damaged")
     return data
@@ -111,7 +121,9 @@ def import_zip(fileobj, base_revision, user=None):
     """
     zf, plan_info, media_infos = _check_archive(fileobj)
     try:
-        doc = json.loads(_read_entry(zf, plan_info, schema.MAX_DOC_BYTES).decode("utf-8"))
+        # Room for a hand-formatted plan.json; validate() then applies the
+        # real (compact) size limit.
+        doc = json.loads(_read_entry(zf, plan_info, MAX_PLAN_JSON_BYTES).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ArchiveError("plan.json isn't valid JSON")
     if not isinstance(doc, dict) or not isinstance(doc.get("floors"), list):
@@ -123,9 +135,12 @@ def import_zip(fileobj, base_revision, user=None):
         bg = f.get("background") if isinstance(f, dict) else None
         if bg:
             mid = bg.get("media_id") if isinstance(bg, dict) else None
-            if mid not in media_infos:
+            if not isinstance(mid, str) or mid not in media_infos:
                 raise ArchiveError(f"Floor {i + 1}'s photo is missing from the archive")
             wanted.add(mid)
+    extra = sorted(set(media_infos) - wanted)
+    if extra:
+        raise ArchiveError(f"media/{extra[0]} isn't used by the plan")
 
     written, rows, mapping = [], [], {}
     try:

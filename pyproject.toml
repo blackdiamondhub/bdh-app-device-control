@@ -31,4 +31,5 @@ device_control = [
     "migrations/*.py",
     # Editor-produced plan used by the tests.
     "testdata/*.json",
+    "testdata/*.js",
 ]

@@ -80,6 +80,9 @@ def save_draft(doc, base_revision, user=None):
         current = d.revision if d else None
         if d is None or base_revision != current:
             raise Stale(current)
+        if d.doc == doc:
+            # Nothing changed: keep the revision and the row as they are.
+            return d
         d.doc = doc
         d.schema_version = schema.SCHEMA_VERSION
         d.revision = _next_revision()
@@ -225,26 +228,17 @@ def floor_off_targets(doc, floor_id):
     return out
 
 
-PLAN_MANAGED_DOMAINS = ("light", "cover", "fan")
-
-
 def old_route_ids(catalog_ids):
     """The entities the pre-plan ``/api/states/`` and ``/api/action/`` may
-    touch. Without a published plan: the catalog, as before. With one:
-    lights, covers, fans and anything the plan binds are plan-managed and
-    allowed only when in the guest set; the other catalog entities (TV,
-    Sonos, garage and the like) stay as they were."""
+    touch: the catalog, minus every entity the published plan binds. A
+    bound entity belongs to the plan and only the plan route (which carries
+    ``plan_revision``) controls it, whether or not guests can reach it there.
+    Unbound catalog controls (TV, Sonos, the tabs we keep) work as before."""
     catalog_ids = set(catalog_ids)
     pub = published()
     if pub is None:
         return catalog_ids
-    bound, guests = bound_entities(pub.doc), guest_entities(pub.doc)
-    out = set()
-    for eid in catalog_ids:
-        managed = eid.split(".", 1)[0] in PLAN_MANAGED_DOMAINS or eid in bound
-        if not managed or eid in guests:
-            out.add(eid)
-    return out
+    return catalog_ids - bound_entities(pub.doc)
 
 def guest_set_names(doc, catalog=None):
     """``{entity_id: name}`` guests can reach with ``doc`` published, or

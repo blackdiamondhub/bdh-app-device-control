@@ -195,6 +195,7 @@ window.BDHAdapter = (function () {
     const floors = doc.floors.slice().sort((a, b) => a.order - b.order).map((f, fi) => {
       const rooms = [], openings = [], items = [];
       const roomPts = new Map();
+      const floorVerts = doc.vertices.filter((v) => v.floor === f.id);
       for (const r of doc.rooms.filter((r) => r.floor === f.id)) {
         let pts = r.loop.map((s) => { const e = E.get(s.edge); const v = V.get(s.reversed ? e.v2 : e.v1); return [ft(v.x), ft(v.y)]; });
         pts = dropCollinear(pts);
@@ -202,9 +203,20 @@ window.BDHAdapter = (function () {
         const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
         const isRect = pts.length === 4 && fpsEdges(pts).every((e) => !e.diagonal);
         const rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
-        rooms.push({ id: r.id, name: r.name, shape: isRect ? 'rect' : 'poly', rect: isRect ? rect : null,
+        const room = { id: r.id, name: r.name, shape: isRect ? 'rect' : 'poly', rect: isRect ? rect : null,
           points: isRect ? null : pts, flooring: r.outdoor ? 'deck' : 'wood', master: null, ganged: false,
-          outdoor: !!r.outdoor, noLabel: false, shortcuts: [] });
+          outdoor: !!r.outdoor, noLabel: false, shortcuts: [] };
+        // The BDH corner ids in FPS's own point order, so moving a corner
+        // keeps its id (and so its walls' ids and kinds).
+        room.bdh = { corners: fpsPoints(room).map((p) => {
+          let best = null;
+          for (const v of floorVerts) {
+            const d = Math.hypot(ft(v.x) - p[0], ft(v.y) - p[1]);
+            if (!best || d < best.d) best = { v, d };
+          }
+          return best && best.d * IN <= SNAP_IN ? best.v.id : null;
+        }) };
+        rooms.push(room);
       }
       for (const o of doc.openings) {
         const e = E.get(o.edge);
@@ -278,10 +290,32 @@ window.BDHAdapter = (function () {
 
   class Problem extends Error {}
 
-  function fromFps(project, prev) {
+  function fromFps(project, prev, opts) {
+    opts = opts || {};
     prev = prev || { floors: [], vertices: [], edges: [], rooms: [], openings: [], furniture: [], devices: [], pins: [] };
+    const floorIdsAll = new Set((project.floors || []).map((pf) => idFor(pf.id, 'floor')));
+    const byDevice = new Map();
     const prevFloor = new Map(prev.floors.map((f) => [f.id, f]));
-    const prevEdgeKind = new Map(prev.edges.map((e) => [e.id, e]));
+    const prevVerts = prev.vertices;
+    const prevVertIds = new Set(prevVerts.map((v) => v.id));
+    const prevVById = new Map(prevVerts.map((v) => [v.id, v]));
+    const pairKey = (x, y) => (x < y ? x + '|' + y : y + '|' + x);
+    const prevEdgeByPair = new Map(prev.edges.map((e) => [pairKey(e.v1, e.v2), e]));
+    const prevEdgeIds = new Set(prev.edges.map((e) => e.id));
+    const usedEdgeIds = new Set();
+    const claimed = new Set();
+    const onSegment = (p, a, b) => {
+      const dx = b.x - a.x, dy = b.y - a.y, ll = dx * dx + dy * dy;
+      if (!ll) return false;
+      const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / ll;
+      return t >= -1e-6 && t <= 1 + 1e-6 && Math.abs((p.x - a.x) * dy - (p.y - a.y) * dx) / Math.sqrt(ll) <= ON_EDGE_IN;
+    };
+    // The old wall a new piece of wall lies along (a wall split by a new corner).
+    const parentEdge = (fid, a, b) => prev.edges.find((e) => {
+      const p1 = prevVById.get(e.v1), p2 = prevVById.get(e.v2);
+      return e.floor === fid && p1 && p2 && onSegment(a, p1, p2) && onSegment(b, p1, p2);
+    });
+    const prevRoom = new Map(prev.rooms.map((r) => [r.id, r]));
     const prevOpening = new Map(prev.openings.map((o) => [o.id, o]));
     const prevDevice = new Map(prev.devices.map((d) => [d.id, d]));
     const out = { schema_version: 1, floors: [], vertices: [], edges: [], rooms: [], openings: [], furniture: [], devices: [], pins: [] };
@@ -305,22 +339,48 @@ window.BDHAdapter = (function () {
       const rooms = (pf.rooms || []).map((r) => {
         const ptsFt = fpsPoints(r);
         let vs = ptsFt.map((p) => vertexAt(inch(p[0]), inch(p[1])));
+        // Claim the corner ids the room carried (same corner count), else
+        // reuse a previous corner at the same spot.
+        const corners = r.bdh && Array.isArray(r.bdh.corners) && r.bdh.corners.length === vs.length ? r.bdh.corners : null;
+        vs.forEach((v, i) => {
+          if (v.id) return;
+          const want = corners && corners[i];
+          if (want && UUID_RE.test(want) && !claimed.has(want)) { v.id = want; claimed.add(want); }
+        });
         vs = vs.filter((v, i) => v !== vs[(i + 1) % vs.length]);
         return { r, ptsFt, vs };
       });
-      for (const v of verts) v.id = uuidFrom(fid + ':v:' + v.x + ',' + v.y);
+      for (const v of verts) {
+        if (v.id) continue;
+        const same = prevVerts.find((p) => p.floor === fid && !claimed.has(p.id) && Math.abs(p.x - v.x) <= SNAP_IN && Math.abs(p.y - v.y) <= SNAP_IN);
+        if (same) { v.id = same.id; claimed.add(same.id); }
+      }
+      for (const v of verts) {
+        if (v.id) continue;
+        let id = uuidFrom(fid + ':v:' + v.x + ',' + v.y), n = 0;
+        while (claimed.has(id) || prevVertIds.has(id)) id = uuidFrom(fid + ':v:' + v.x + ',' + v.y + ':' + (++n));
+        v.id = id;
+        claimed.add(id);
+      }
 
       // 2. Walls: each room side split at every corner lying on it, so a
-      //    wall two rooms share (even partly) becomes one shared edge.
+      //    wall two rooms share (even partly) becomes one shared edge. A
+      //    wall between the same two corners as before keeps its id and
+      //    kind; a piece of a wall that was split keeps the wall's kind.
       const edgeByPair = new Map();
       const edgeFor = (a, b) => {
         const key = a.id < b.id ? a.id + '|' + b.id : b.id + '|' + a.id;
         let e = edgeByPair.get(key);
         if (!e) {
-          const id = uuidFrom(fid + ':e:' + key);
-          const old = prevEdgeKind.get(id);
-          const [v1, v2] = old && ((old.v1 === a.id && old.v2 === b.id) || (old.v1 === b.id && old.v2 === a.id)) ? [old.v1, old.v2] : [a.id, b.id];
-          e = { id, floor: fid, v1, v2, kind: old ? old.kind : 'wall' };
+          const old = prevEdgeByPair.get(key);
+          if (old) e = { id: old.id, floor: fid, v1: old.v1, v2: old.v2, kind: old.kind };
+          else {
+            let id = uuidFrom(fid + ':e:' + key), n = 0;
+            while (usedEdgeIds.has(id) || prevEdgeIds.has(id)) id = uuidFrom(fid + ':e:' + key + ':' + (++n));
+            const parent = parentEdge(fid, a, b);
+            e = { id, floor: fid, v1: a.id, v2: b.id, kind: parent ? parent.kind : 'wall' };
+          }
+          usedEdgeIds.add(e.id);
           edgeByPair.set(key, e);
         }
         return e;
@@ -357,7 +417,11 @@ window.BDHAdapter = (function () {
           sides.push(sideSegs);
         }
         const rid = idFor(r.id, fid + ':room');
-        const room = { id: rid, floor: fid, name: (r.name || 'Room').slice(0, 80), loop, outdoor: !!r.outdoor };
+        // Same walls as before: keep the saved loop (start and direction).
+        const old = prevRoom.get(rid);
+        const sameWalls = old && old.loop.length === loop.length &&
+          old.loop.every((s) => loop.some((n) => n.edge === s.edge && n.reversed === s.reversed));
+        const room = { id: rid, floor: fid, name: (r.name || 'Room').slice(0, 80), loop: sameWalls ? old.loop : loop, outdoor: !!r.outdoor };
         out.rooms.push(room);
         roomOut.push({ r, room, sides });
       }
@@ -405,11 +469,20 @@ window.BDHAdapter = (function () {
           else {
             const did = sh.device && UUID_RE.test(sh.device) && !devicesSeen.has(sh.device) ? sh.device : uuidFrom(oid + ':shade');
             devicesSeen.add(did);
-            out.devices.push({ id: did, entity_id: sh.entity_id, label: String(sh.label || sh.entity_id).slice(0, 80), icon: null,
-              kind: 'shade', floor: fid, counts_as: sh.counts_as === 'outside' ? 'outside' : 'inside', in_floor_off: false,
-              hidden: !!sh.hidden, in_more_controls: !sh.hidden && !!sh.in_more_controls });
+            const was = prevDevice.get(did) || {};
+            const shadeDev = { id: did, entity_id: sh.entity_id, label: String(sh.label || sh.entity_id).slice(0, 80),
+              icon: sh.icon === undefined ? (was.icon === undefined ? null : was.icon) : sh.icon,
+              kind: 'shade', floor: fid, counts_as: sh.counts_as === 'outside' ? 'outside' : 'inside', in_floor_off: !!sh.in_floor_off,
+              hidden: !!sh.hidden, in_more_controls: !sh.hidden && !!sh.in_more_controls };
+            out.devices.push(shadeDev);
+            byDevice.set(did, shadeDev);   // a pin for the same shade joins it
             o.device = did;
           }
+        }
+        if ((kind === 'window' || kind === 'opening') && old && old.kind === kind) {
+          // Nothing in the editor sets these for a window: keep them as saved.
+          o.hinge = old.hinge; o.swing = old.swing;
+          o.opens_into = roomOut.some((x) => x.room.id === old.opens_into) ? old.opens_into : null;
         }
         if (kind !== 'window' && kind !== 'opening') {
           const inward = inwardOf(fe, pts);
@@ -447,22 +520,38 @@ window.BDHAdapter = (function () {
         }
         const kind = it.kind === 'fixture' ? 'light' : DEVICE_KIND[key];
         if (!kind) continue;
+        const pin = { id: idFor(it.id, fid + ':pin'), device: null, floor: fid, x: inch(it.at[0]), y: inch(it.at[1]) };
+        // A second pin for a device already seen (same entity): one device,
+        // two pins.
+        const again = bdh.device && byDevice.get(bdh.device);
+        if (again && again.entity_id === (it.entity || null) && again.kind === kind) {
+          pin.device = again.id;
+          out.pins.push(pin);
+          continue;
+        }
         const did = bdh.device && UUID_RE.test(bdh.device) && !devicesSeen.has(bdh.device) ? bdh.device : uuidFrom(fid + ':d:' + it.id);
         devicesSeen.add(did);
         const old = prevDevice.get(did) || {};
         const room = roomOut.find((x) => inPoly(it.at, fpsPoints(x.r)));
         const outside = floor.kind === 'outside' || (room && room.room.outdoor);
         const pick = (k, dflt) => (bdh[k] !== undefined ? bdh[k] : (old[k] !== undefined ? old[k] : dflt));
-        const icon = pick('icon', null);
-        out.devices.push({
+        let icon = pick('icon', null);
+        if (icon && window.BDHPlanIcons && BDHPlanIcons.names.indexOf(icon) < 0) icon = null;
+        const shownIcon = icon || (it.entity && opts.guessIcon ? opts.guessIcon(it.entity) : null);
+        const dev = {
           id: did, entity_id: it.entity || null, label: (it.name || old.label || 'Light').slice(0, 80),
-          icon: icon && window.BDHPlanIcons && BDHPlanIcons.names.indexOf(icon) < 0 ? null : icon,
-          kind: bdh.kind && bdh.kind === kind ? bdh.kind : kind, floor: fid,
+          icon,
+          kind: bdh.kind && bdh.kind === kind ? bdh.kind : kind,
+          floor: old.floor && floorIdsAll.has(old.floor) ? old.floor : fid,
           counts_as: pick('counts_as', outside ? 'outside' : 'inside'),
-          in_floor_off: pick('in_floor_off', kind === 'light'), hidden: pick('hidden', false),
+          in_floor_off: pick('in_floor_off', defaultInFloorOff(kind, shownIcon, floor.kind)),
+          hidden: pick('hidden', false),
           in_more_controls: pick('in_more_controls', false),
-        });
-        out.pins.push({ id: idFor(it.id, fid + ':pin'), device: did, floor: fid, x: inch(it.at[0]), y: inch(it.at[1]) });
+        };
+        byDevice.set(did, dev);
+        out.devices.push(dev);
+        pin.device = did;
+        out.pins.push(pin);
       }
     });
 
@@ -481,8 +570,31 @@ window.BDHAdapter = (function () {
       devicesSeen.add(d.id);
     }
     for (const o of out.openings) if (o.device && !devicesSeen.has(o.device)) o.device = null;
+    // Floors in the same order as before keep their saved order numbers.
+    const oldOrders = out.floors.map((f) => (prevFloor.get(f.id) || {}).order);
+    if (oldOrders.every((n, i) => Number.isInteger(n) && (i === 0 || n > oldOrders[i - 1]))) {
+      out.floors.forEach((f, i) => { f.order = oldOrders[i]; });
+    }
+    // Keep the saved order, so saving an unchanged plan writes the same
+    // document; anything new goes after.
+    for (const k of ['vertices', 'edges', 'rooms', 'openings', 'furniture', 'devices', 'pins']) {
+      out[k] = orderLike(prev[k] || [], out[k]);
+    }
     return out;
   }
 
-  return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, _test: { dropCollinear, fpsEdges, signedArea } };
+  function orderLike(prevList, list) {
+    const rank = new Map(prevList.map((x, i) => [x.id, i]));
+    return list.map((x, i) => [x, rank.has(x.id) ? rank.get(x.id) : prevList.length + i])
+      .sort((a, b) => a[1] - b[1]).map((p) => p[0]);
+  }
+
+  /* Floor off default (lead ruling): on for lights on an indoor floor; off
+   * on an outside floor, for flood lights, and for anything not a light. */
+  function defaultInFloorOff(kind, icon, floorKind) {
+    return kind === 'light' && floorKind !== 'outside' && icon !== 'flood';
+  }
+
+  return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff,
+    _test: { dropCollinear, fpsEdges, signedArea } };
 }());
