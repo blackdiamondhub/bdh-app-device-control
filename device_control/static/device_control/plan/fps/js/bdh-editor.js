@@ -740,8 +740,10 @@
     Store.mutate(() => {
       op.bdh = op.bdh || { kind: opKind(op) };
       const was = op.bdh.shade || {};
+      const here = (S().project.floors || []).find((f) => (f.openings || []).includes(op));
       op.bdh.shade = { device: was.device || newDeviceId(), entity_id: e.entity_id, label: e.name || e.entity_id, icon: was.icon == null ? null : was.icon,
-        hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || 'inside', in_floor_off: false };
+        hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || 'inside', in_floor_off: false,
+        floor: was.floor || (here && here.id) || null };
     }, 'bind shade');
   }
 
@@ -982,9 +984,9 @@
     if (!pend.device) pend.device = newDeviceId();
     const already = allDevices().find((d) => d.id === pend.device);
     if (already && already.pins.length) {
-      return { entity: pend.entity, name: pend.name, bdh: Object.assign({}, already.b) };
+      return { entity: pend.entity, name: pend.name, bdh: Object.assign({}, already.b, { floor: already.b.floor || (already.floor && already.floor.id) || floor.id }) };
     }
-    return { entity: pend.entity, name: pend.name, bdh: { device: pend.device, kind: pend.kind, icon: null,
+    return { entity: pend.entity, name: pend.name, bdh: { device: pend.device, kind: pend.kind, icon: null, floor: floor.id,
       counts_as: outside ? 'outside' : 'inside', in_floor_off: BDHAdapter.defaultInFloorOff(pend.kind, icon, outside ? 'outside' : fbdh(floor).kind),
       hidden: false, in_more_controls: false } };
   }

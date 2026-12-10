@@ -133,6 +133,10 @@
 .dcp-btn.dot.loose::before { content: ''; position: absolute; left: 50%; top: 50%;
     width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 0; }
 .dcp-btn:focus-visible { outline: 3px solid var(--dcp-blue); outline-offset: 4px; }
+/* several devices too close to draw apart: one pin with a count (opens a picker) */
+.dcp-btn.dcp-cluster { font-weight: 700; font-size: 1.25rem; line-height: 1; }
+.dcp-btn.dcp-cluster.dot { --dcp-btn: 26px; font-size: 13px; }
+.dcp-btn.dcp-cluster.dot.on { color: #3a2300; }
 
 /* panel: brightness slider or Up / Stop / Down */
 .dcp-panel {
@@ -246,6 +250,10 @@
 .dcp-sheet-state { color: var(--dcp-muted); font-size: .95rem; }
 .dcp-sheet-state.dead { color: var(--dcp-amber); }
 .dcp-sheet .dcp-btn { flex: none; }
+.dcp-pick-row { width: 100%; min-height: 64px; border: 0; color: inherit; text-align: left; font: inherit; }
+.dcp-pick-row:focus-visible { outline: 3px solid var(--dcp-blue); }
+.dcp-pick-row .dcp-sheet-text { display: flex; flex-direction: column; }
+.dcp-pick-ic { --dcp-btn: 44px; pointer-events: none; }
 
 .dcp-toast {
     position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(20px);

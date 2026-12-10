@@ -409,7 +409,9 @@
   }
   function addPin(d) {
     stopPlacing(true);
-    pend = { addPin: true, entity: d.entity, name: d.name, kind: d.kind, icon: d.icon, device: d.b.device, b: Object.assign({}, d.b) };
+    // A new pin keeps the device's home floor, whichever floor it goes on.
+    pend = { addPin: true, entity: d.entity, name: d.name, kind: d.kind, icon: d.icon, device: d.b.device,
+      b: Object.assign({}, d.b, { floor: d.b.floor || (d.floor && d.floor.id) || null }) };
     if (!pend.b.device) {
       // An old single pin without a device id gets one, so the pins share it.
       const id = E().newDeviceId();
@@ -1034,6 +1036,6 @@
     showDevice,
     openAttention,
     closePanels,
-    _test: { cornerDrag, norm },
+    _test: { cornerDrag, norm, startPlacing },
   };
 }());

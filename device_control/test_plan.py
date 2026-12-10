@@ -2589,6 +2589,74 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertTrue(r["shade"]["in_more_controls"])
         self.assertIsNone(r["heater"])
 
+    def test_home_floor_holds_when_pins_go_in_any_order_without_a_reload(self):
+        """Reviewer repro, in the real editor: place a light on the main
+        floor, pin it again upstairs, wait for autosave, delete the
+        home-floor pin, then the remote pin. It stays in More controls on
+        the main floor (it used to move to the upper floor's Floor off).
+        The other order too. Each delete autosaves; nothing reloads."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = Doc()
+        doc = b.build()
+        main, upper = doc["floors"][0]["id"], doc["floors"][1]["id"]
+        for order in (("main", "upper"), ("upper", "main")):
+            with self.subTest(order=order):
+                d = store.ensure_draft()
+                store.save_draft(copy.deepcopy(doc), d.revision)
+                self.open_editor(1440, 900)
+                WebDriverWait(self.browser, 15).until(
+                    lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length)"))
+                self.browser.set_script_timeout(30)
+                r = self.browser.execute_async_script("""
+                    const [main, upper, order, done] = arguments;
+                    const S = Store.S, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+                    const go = (fid) => { S.activeFloorId = fid; Store.emit('floor'); };
+                    const settled = async () => {
+                      for (let i = 0; i < 100; i++) {
+                        await sleep(100);
+                        const sent = BDHAdapter.fromFps(JSON.parse(JSON.stringify(S.project)), API.state.doc);
+                        if (JSON.stringify(sent) === JSON.stringify(API.state.doc)) return true;
+                      }
+                      return false;
+                    };
+                    const dev = () => BDHEditor.allDevices().find((x) => x.entity === 'light.fresh_lamp');
+                    const pinOn = (fid) => S.project.floors.find((f) => f.id === fid).items
+                      .find((it) => it.entity === 'light.fresh_lamp');
+                    const del = (fid) => { go(fid); Store.select('item', pinOn(fid).id);
+                      window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Delete', bubbles: true})); };
+                    (async () => {
+                      try {
+                        go(main);
+                        BDHShell._test.startPlacing({entity_id: 'light.fresh_lamp', name: 'Fresh lamp'}, 'light');
+                        Canvas.placeType(S.armed.typeKey, {x: 6, y: 6});
+                        BDHShell.stopPlacing();
+                        go(upper);
+                        BDHShell.addPin(dev());
+                        Canvas.placeType(S.armed.typeKey, {x: 6, y: 6});
+                        BDHShell.stopPlacing();
+                        BDHEditor.setDevice(dev().id, {in_more_controls: true, in_floor_off: true}, 'test');
+                        const s1 = await settled();
+                        del(order[0] === 'main' ? main : upper);
+                        const s2 = await settled();
+                        del(order[1] === 'main' ? main : upper);
+                        const s3 = await settled();
+                        done({saved: [s1, s2, s3], revision: API.state.revision,
+                              loose: (S.project.bdhLoose || []).filter((l) => l.entity_id === 'light.fresh_lamp'),
+                              pins: S.project.floors.reduce((n, f) => n + f.items.filter((it) => it.entity === 'light.fresh_lamp').length, 0)});
+                      } catch (e) { done({error: String(e && e.stack || e)}); }
+                    })();
+                """, main, upper, list(order))
+                self.assertNotIn("error", r, r.get("error"))
+                self.assertEqual(r["saved"], [True, True, True], r)
+                self.assertEqual(r["pins"], 0)
+                self.assertEqual([x["floor"] for x in r["loose"]], [main], r["loose"])
+                saved = store.draft().doc
+                lamp = [x for x in saved["devices"] if x["entity_id"] == "light.fresh_lamp"]
+                self.assertEqual(len(lamp), 1, lamp)
+                self.assertEqual(lamp[0]["floor"], main)
+                self.assertTrue(lamp[0]["in_more_controls"])
+                self.assertIn("light.fresh_lamp", store.floor_off_targets(saved, main))
+                self.assertNotIn("light.fresh_lamp", store.floor_off_targets(saved, upper))
     def test_attention_lists_what_guests_lose_and_every_api_call_succeeds(self):
         """The Attention list asks the server what guests lose (the check
         needs the saved revision; a call without it was silently refused and
@@ -2671,6 +2739,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                      "light.garden_a": on(), "light.garden_b": {"state": "off", "attributes": {}},
                      "light.garden_c": on(),
                      CATALOG_LIGHT: on(**DIMMABLE, brightness=128)})
+        self.ha = ha
         patcher = patch("device_control.plan_views.get_entity_states", side_effect=ha)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -2758,7 +2827,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
     HIT_JS = """
         const out = [];
         document.querySelectorAll('.dcp-layer .dcp-btn').forEach(btn => {
-          if (getComputedStyle(btn).pointerEvents === 'none') return;
+          if (!btn.getClientRects().length || getComputedStyle(btn).pointerEvents === 'none') return;
           const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
           const pre = getComputedStyle(btn, '::before');
           const w = Math.max(r.width, pre.content !== 'none' ? parseFloat(pre.width) || 0 : 0);
@@ -2773,6 +2842,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
               miss.push(k + ':' + (e ? e.tagName + '.' + (e.getAttribute('class') || '') : 'none')); }
           }
           out.push({label: btn.getAttribute('aria-label') || '', cx: cx, cy: cy, w: w, h: h,
+                    cluster: btn.classList.contains('dcp-cluster'), dead: btn.classList.contains('dead'),
                     centre: at(cx, cy), corners: !miss.length, miss: miss});
         });
         return out;"""
@@ -2784,6 +2854,11 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
             self.assertGreaterEqual(x["h"], 48, x)
             self.assertTrue(x["centre"], "another hit area covers this pin: %s" % x)
             self.assertTrue(x["corners"], "the 48x48 hit box is covered or cut off: %s" % x)
+        for a in hits:
+            for b2 in hits:
+                if a is not b2:
+                    covered = abs(a["cx"] - b2["cx"]) < b2["w"] / 2 and abs(a["cy"] - b2["cy"]) < b2["h"] / 2
+                    self.assertFalse(covered, "%s's hit area covers %s's centre" % (b2["label"], a["label"]))
         for i, a in enumerate(hits):
             for b2 in hits[i + 1:]:
                 apart = max(abs(a["cx"] - b2["cx"]) - (a["w"] + b2["w"]) / 2,
@@ -2832,8 +2907,8 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         for x in hits:
             name = x["label"].split(":")[0]
             b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
-            panel = wait.until(lambda br: br.find_element(By.CSS_SELECTOR, ".dcp-panel"))
-            self.assertEqual(panel.find_element(By.CSS_SELECTOR, ".dcp-panel-name").text.strip(), name)
+            # Read in one script: the sheet re-renders when states refresh.
+            self.assertEqual(wait.until(lambda br: br.execute_script(self.PANEL_NAME_JS)), name)
             b.execute_script("document.querySelector('.dcp-stage').click()")
             wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
         self.call.assert_not_called()
@@ -2851,3 +2926,162 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
         wait.until(lambda x: x.find_elements(By.CSS_SELECTOR, ".dcp-layer .dcp-btn:not(.dot)"))
         self.assert_hit_boxes(b.execute_script(self.HIT_JS))
+
+    def _add_lights(self, doc, floor, spots, prefix):
+        """Lights at the given plan spots, alternately on and off in FakeHA.
+        Returns their labels."""
+        labels = []
+        for k, (x, y) in enumerate(spots):
+            dev, ent, label = U(), "light.%s_%d" % (prefix.lower(), k), "%s %d" % (prefix, k)
+            doc["devices"].append({"id": dev, "entity_id": ent, "label": label, "icon": None, "kind": "light",
+                                   "floor": floor, "counts_as": "inside", "in_floor_off": False,
+                                   "hidden": False, "in_more_controls": False})
+            doc["pins"].append({"id": U(), "device": dev, "floor": floor, "x": x, "y": y})
+            self.ha.states[ent] = on() if k % 2 else {"state": "off", "attributes": {}}
+            labels.append(label)
+        return labels
+
+    PANEL_NAME_JS = "const n = document.querySelector('.dcp-panel .dcp-panel-name'); return n && n.textContent.trim();"
+
+    def _reach_everything(self, b, wait, entities):
+        """Tap every visible pin. A device pin opens that device's sheet; a
+        cluster pin opens its picker, and each row there opens that row's
+        device. Returns the device names reached; checks no cluster tap or
+        picker row switched anything. entities maps entity_id to label."""
+        from selenium.webdriver.common.by import By
+        reached = []
+        close = "document.querySelector('.dcp-stage').click()"
+        for x in b.execute_script(self.HIT_JS):
+            if not x["cluster"]:
+                if x["dead"]:
+                    continue    # not in FakeHA: a tap only says so (fixture devices)
+                # A device pin does what the legend says (an off light turns
+                # on): the tap reaches this pin's device, by its sheet or by
+                # the switch it sends. Only cluster taps must switch nothing.
+                self.call.reset_mock()
+                b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+                wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-panel") or self.call.called)
+                name = x["label"].split(":")[0]
+                if self.call.called:
+                    self.assertEqual(self.call.call_count, 1)
+                    self.assertEqual(entities[self.call.call_args.args[2]], name, x)
+                else:
+                    self.assertEqual(b.execute_script(self.PANEL_NAME_JS), name)
+                reached.append(name)
+                if b.find_elements(By.CSS_SELECTOR, ".dcp-panel"):
+                    b.execute_script(close)
+                    wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+                self.call.reset_mock()
+                continue
+            b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+            wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row"))
+            rows = b.execute_script("""
+                return [...document.querySelectorAll('.dcp-picker .dcp-pick-row')].map(r => {
+                  const q = r.getBoundingClientRect();
+                  return {id: r.dataset.pick, h: q.height, w: q.width,
+                          name: r.querySelector('.dcp-sheet-name').textContent,
+                          state: r.querySelector('.dcp-sheet-state').textContent,
+                          icon: !!r.querySelector('.dcp-pick-ic svg')};
+                });""")
+            self.assertEqual(len(rows), int(x["label"].split(" ")[0]), (x, rows))
+            for row in rows:
+                self.assertGreaterEqual(row["h"], 48, row)
+                self.assertTrue(row["icon"], row)
+                self.assertRegex(row["state"], r"^(On|Off|Not responding right now)\b", row)
+            rows = [r for r in rows if r["state"] != "Not responding right now"]
+            b.execute_script("document.querySelector('.dcp-picker .dcp-sheet-close').click()")
+            wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-picker"))
+            self.call.assert_not_called()
+            for row in rows:
+                b.execute_script(self.CLICK_AT_JS, x["cx"], x["cy"])
+                wait.until(lambda br: br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row"))
+                b.execute_script("document.querySelector('.dcp-picker [data-pick=\"' + arguments[0] + '\"]').click()", row["id"])
+                reached.append(wait.until(lambda br: br.execute_script(self.PANEL_NAME_JS)))
+                self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-picker"))
+                b.execute_script(close)
+                wait.until(lambda br: not br.find_elements(By.CSS_SELECTOR, ".dcp-panel"))
+                self.call.assert_not_called()
+        return reached
+
+    def test_dense_pins_spread_in_two_dimensions_or_cluster_with_a_picker(self):
+        """Reviewer: ten pins at one spot ended up 23 px apart (the old
+        layout pushed along one axis). At 390 px, on the overview (dots
+        outside every room) and in a zoomed room: 2, 5 and 10 pins at one
+        spot plus a ring of near pins. Every device is reachable by its own
+        pin or through a cluster's picker, no visible pin's hit area covers
+        another pin's centre, every hit area is 48x48 or more, and no
+        cluster tap or picker row switches anything (a device pin does what
+        the legend says, and its tap reaches that device)."""
+        import math
+        from selenium.webdriver.support.ui import WebDriverWait
+        ring = lambda cx, cy, r: [(round(cx + r * math.cos(k * math.pi / 3)), round(cy + r * math.sin(k * math.pi / 3)))
+                                  for k in range(6)]
+        for n in (2, 5, 10):
+            for where in ("overview", "zoomed"):
+                with self.subTest(n=n, where=where):
+                    self.call.reset_mock()
+                    doc = copy.deepcopy(self.doc)
+                    if where == "overview":
+                        floor = self.garden
+                        names = self._add_lights(doc, floor, [(180, 120)] * n, "Dense")
+                        names += self._add_lights(doc, floor, ring(110, 170, 5), "Ring")
+                        names += ["Garden path", "String lights"]
+                    else:
+                        floor = doc["floors"][0]["id"]
+                        names = self._add_lights(doc, floor, [(70, 40)] * n, "Dense")
+                        names += self._add_lights(doc, floor, ring(40, 85, 5), "Ring")
+                    d = store.ensure_draft()
+                    store.publish(store.save_draft(doc, d.revision).revision)
+                    b = self._phone()
+                    b.get(self.live_server_url + reverse("device_control"))
+                    wait = WebDriverWait(b, 15)
+                    if where == "overview":
+                        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+                        wait.until(lambda x: x.execute_script(
+                            "return [...document.querySelectorAll('.dcp-layer .dcp-btn.loose')]"
+                            ".filter(e => e.getClientRects().length).length > 0 && "
+                            "!!document.querySelector('.dcp-btn[aria-label^=\"Dense 0\"]')"))
+                    else:
+                        wait.until(lambda x: x.execute_script("return document.querySelectorAll('.dcp-layer .dcp-btn.dot').length > 0"))
+                        # Tap Living under a dense dot (dots inside rooms pass the tap to the room).
+                        pt = b.execute_script("""
+                            const r = document.querySelector('.dcp-btn.dot[aria-label^="Dense 0"]').getBoundingClientRect();
+                            return [r.left + r.width / 2, r.top + r.height / 2];""")
+                        b.execute_script(self.CLICK_AT_JS, pt[0], pt[1])
+                        wait.until(lambda x: x.execute_script("return !!document.querySelector('.dcp-layer .dcp-btn:not(.dot)')"))
+                    hits = b.execute_script(self.HIT_JS)
+                    self.assert_hit_boxes(hits)
+                    if n == 10:
+                        self.assertTrue(any(h["cluster"] for h in hits), "10 at one spot fit no 3x3 grid: a cluster")
+                    if n == 2 and where == "overview":
+                        # Two at one spot spread in open space (the zoomed room is
+                        # already crowded by the fixture's own pins).
+                        self.assertFalse(any(h["cluster"] and "Dense" in h["label"] for h in hits), hits)
+                    if n == 10 and where == "zoomed" and os.environ.get("DC_SHOTS"):
+                        b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "phone-390-cluster-zoomed.png"))
+                    reached = self._reach_everything(b, wait, {d["entity_id"]: d["label"] for d in doc["devices"] if d["entity_id"]})
+                    self.assertEqual(len(reached), len(set(reached)), reached)
+                    self.assertTrue(set(names) <= set(reached), sorted(set(names) - set(reached)))
+                    if n == 10 and where == "overview":
+                        self._open_picker_shot(b, wait)
+
+    def _open_picker_shot(self, b, wait):
+        """Leave a 390 px shot of the cluster picker for bdh-ux when asked to."""
+        out = os.environ.get("DC_SHOTS")
+        if not out:
+            return
+        from selenium.webdriver.common.by import By
+        os.makedirs(out, exist_ok=True)
+        b.save_screenshot(os.path.join(out, "phone-390-cluster-overview.png"))
+        n = b.execute_script("""
+            const cs = [...document.querySelectorAll('.dcp-cluster')].filter(c => c.getClientRects().length);
+            cs.sort((p, q) => q._devices.length - p._devices.length);
+            cs[0].click();
+            return cs[0]._devices.length;""")
+        wait.until(lambda br: len(br.find_elements(By.CSS_SELECTOR, ".dcp-picker .dcp-pick-row")) == n)
+        b.save_screenshot(os.path.join(out, "phone-390-cluster-picker.png"))
+        b.execute_script("document.querySelector('.dcp-picker .dcp-pick-row').click()")
+        wait.until(lambda br: br.find_element(By.CSS_SELECTOR, ".dcp-panel"))
+        b.save_screenshot(os.path.join(out, "phone-390-cluster-picked.png"))
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        self.call.assert_not_called()

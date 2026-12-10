@@ -583,48 +583,93 @@
     }
 
     function btnSize() {
-        var b = ui.layer.querySelector('.dcp-btn');
-        return b ? b.offsetWidth : 56;
+        var bs = ui.layer.querySelectorAll('.dcp-btn[data-device]');
+        for (var i = 0; i < bs.length; i++) if (bs[i].offsetWidth) return bs[i].offsetWidth;
+        return 56;
     }
 
-    // Pull overlapping pins apart (on screen, at this size) so every hit
-    // area keeps GAP px from its neighbours. Positions in the plan stay put.
-    // Hit areas are boxes, so the gap is measured box to box: the larger of
-    // the x and y gaps must reach GAP. Pins move apart along that axis.
+    // Lay the tappable pins out on screen (positions in the plan stay put)
+    // so every hit area keeps GAP px from its neighbours and never covers
+    // another pin's centre. Hit areas are boxes, so distances are box to box.
+    //
+    // Pins whose spots clash form a group. Each pin in a group tries spots
+    // on a grid around its own position (half a pin apart, out to one pin
+    // plus GAP in each direction, so 2-D: up to 9 pins at one spot), nearest
+    // first, inside the plan area and clear of everything already placed.
+    // Pins that still find no clear spot join the nearest placed pin of
+    // their group, which becomes one cluster pin showing a count; tapping
+    // it opens a picker. So the result never overlaps, however dense.
     var GAP = 8;
     var LOOSE_HIT = 48;       // a loose phone dot's hit box (CSS .dcp-btn.dot.loose::before)
-    function spread(items, size, bounds) {
-        var min = size + GAP + 0.5;
-        function keepIn(p) {
+    function arrange(items, fixed, bounds) {
+        // items: {sx, sy, h (half the hit box), el}; fixed: {sx, sy, h} that
+        // pins must keep clear of (drawn but not tappable). Returns units
+        // {sx, sy, h, members: [items]} that keep GAP from each other.
+        function clash(x, y, h, o) {
+            return Math.max(Math.abs(x - o.sx), Math.abs(y - o.sy)) < h + o.h + GAP - 0.01;
+        }
+        function inB(x, y, h) {
+            return !bounds || (x - h >= bounds.l - 0.01 && x + h <= bounds.r + 0.01 &&
+                y - h >= bounds.t - 0.01 && y + h <= bounds.b + 0.01);
+        }
+        function clampIn(p, h) {
             if (!bounds) return;
-            var h = size / 2;
             p.sx = Math.max(bounds.l + h, Math.min(bounds.r - h, p.sx));
             p.sy = Math.max(bounds.t + h, Math.min(bounds.b - h, p.sy));
         }
-        items.forEach(keepIn);
-        for (var it = 0; it < 60; it++) {
-            var moved = false;
-            for (var i = 0; i < items.length; i++) {
-                for (var j = i + 1; j < items.length; j++) {
-                    var a = items[i], b = items[j];
-                    var dx = b.sx - a.sx, dy = b.sy - a.sy;
-                    if (Math.max(Math.abs(dx), Math.abs(dy)) >= min) continue;
-                    if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) dx = 0.01;
-                    if (Math.abs(dx) >= Math.abs(dy)) {
-                        var px = (min - Math.abs(dx)) / 2, sx = dx < 0 ? -1 : 1;
-                        a.sx -= sx * px; b.sx += sx * px;
-                    } else {
-                        var py = (min - Math.abs(dy)) / 2, sy = dy < 0 ? -1 : 1;
-                        a.sy -= sy * py; b.sy += sy * py;
-                    }
-                    keepIn(a); keepIn(b);
-                    moved = true;
-                }
+        var taken = fixed.slice(), units = [];
+        function spot(x0, y0, h, reach) {
+            var step = h + GAP / 2, cands = [];
+            for (var i = -reach; i <= reach; i++) for (var j = -reach; j <= reach; j++) cands.push([i, j]);
+            cands.sort(function (p, q) {
+                return (p[0] * p[0] + p[1] * p[1]) - (q[0] * q[0] + q[1] * q[1]) ||
+                    p[1] - q[1] || p[0] - q[0];
+            });
+            for (var k = 0; k < cands.length; k++) {
+                var x = x0 + cands[k][0] * step, y = y0 + cands[k][1] * step;
+                if (!inB(x, y, h)) continue;
+                if (taken.some(function (o) { return clash(x, y, h, o); })) continue;
+                return { sx: x, sy: y };
             }
-            if (!moved) break;
+            return null;
         }
+        items.forEach(function (i) { clampIn(i, i.h); });
+        // Groups: pins whose own spots clash, transitively.
+        var group = items.map(function (_, k) { return k; });
+        function root(k) { while (group[k] !== k) k = group[k] = group[group[k]]; return k; }
+        for (var a = 0; a < items.length; a++) for (var b = a + 1; b < items.length; b++) {
+            if (clash(items[a].sx, items[a].sy, items[a].h, items[b])) group[root(a)] = root(b);
+        }
+        var groups = {};
+        items.forEach(function (i, k) { (groups[root(k)] = groups[root(k)] || []).push(i); });
+        var list = Object.keys(groups).map(function (k) { return groups[k]; });
+        list.sort(function (p, q) { return q.length - p.length; });
+        list.forEach(function (g) {
+            // Each pin takes the nearest clear spot around its own position.
+            var mine = [], left = [];
+            g.forEach(function (i) {
+                var s = spot(i.sx, i.sy, i.h, 2);
+                if (!s) { left.push(i); return; }
+                var u = { sx: s.sx, sy: s.sy, h: i.h, members: [i] };
+                taken.push(u); mine.push(u);
+            });
+            // Pins left without a clear spot can't be separated: each joins
+            // the nearest placed pin of its group, which becomes a cluster
+            // showing a count (no new spot needed, so nothing can overlap).
+            left.forEach(function (i) {
+                var pool = mine.length ? mine : units, near = null, best = Infinity;
+                pool.forEach(function (u) {
+                    var dd = Math.pow(u.sx - i.sx, 2) + Math.pow(u.sy - i.sy, 2);
+                    if (dd < best) { best = dd; near = u; }
+                });
+                if (near) { near.members.push(i); return; }
+                var s = spot(i.sx, i.sy, i.h, 4) || { sx: i.sx, sy: i.sy };
+                var u = { sx: s.sx, sy: s.sy, h: i.h, members: [i] };
+                taken.push(u); mine.push(u);
+            });
+            units = units.concat(mine);
+        });        return units;
     }
-
     function overlap(a, b) {
         var w = Math.min(a.r, b.r) - Math.max(a.l, b.l), h = Math.min(a.b, b.b) - Math.max(a.t, b.t);
         return w > 0 && h > 0 ? w * h : 0;
@@ -670,36 +715,87 @@
         if (!view) return;
         var T = toScreen();
         var size = btnSize();
+        var overview = PHONE.matches && !zoomRoom;
+        var anchorDevs = openPanel && openPanel.anchor && openPanel.anchor._devices;
+        ui.layer.querySelectorAll('.dcp-cluster').forEach(function (c) { c.remove(); });
         var items = [];
         ui.layer.querySelectorAll('.dcp-btn, .dcp-here').forEach(function (b) {
             var p = b._pos;
+            b.style.display = '';
             items.push({ el: b, sx: T.x(p.x), sy: T.y(p.y), pin: b.classList.contains('dcp-btn') });
         });
         var pins = items.filter(function (i) { return i.pin; });
-        var overview = PHONE.matches && !zoomRoom;
-        if (!overview) spread(pins, size);
-        // Phone overview: dots inside rooms have no hit areas (the room is the
-        // target). Dots outside every room take taps with a LOOSE_HIT box, so
-        // they are spread like full pins: GAP px between hit areas, and pins
-        // at the same spot pulled apart, so no hit area covers another dot.
-        else {
-            // Kept inside the card (the stage), in layer coordinates.
-            var st = ui.stage.getBoundingClientRect(), lr = T.rect;
-            spread(pins.filter(function (i) { return i.el.classList.contains('loose'); }), LOOSE_HIT,
-                { l: st.left - lr.left, t: st.top - lr.top, r: st.right - lr.left, b: st.bottom - lr.top });
-        }
+        // Phone overview: dots inside rooms take no taps (the room is the
+        // target); they are obstacles a loose dot's hit area must stay off.
+        // Dots outside every room, and every pin elsewhere, are tappable.
+        var tappable = pins.filter(function (i) { return !overview || i.el.classList.contains('loose'); });
+        var fixed = pins.filter(function (i) { return tappable.indexOf(i) < 0; })
+            .map(function (i) { return { sx: i.sx, sy: i.sy, h: 0 }; });
+        tappable.forEach(function (i) { i.h = overview ? LOOSE_HIT / 2 : size / 2; });
+        // Kept inside the card (the stage), in layer coordinates.
+        var st = ui.stage.getBoundingClientRect(), lr = T.rect;
+        var units = arrange(tappable, fixed,
+            { l: st.left - lr.left, t: st.top - lr.top, r: st.right - lr.left, b: st.bottom - lr.top });
+        units.forEach(function (u) {
+            // One device drawn twice close together (a shade over two windows)
+            // is one pin, not a cluster.
+            var devs = [];
+            u.members.forEach(function (i) { if (devs.indexOf(i.el.dataset.device) < 0) devs.push(i.el.dataset.device); });
+            var lead = u.members[0];
+            u.members.forEach(function (i) { if (i !== lead || devs.length > 1) i.el.style.display = 'none'; });
+            if (devs.length > 1) {
+                var c = makeCluster(devs, overview);
+                c._pos = lead.el._pos;
+                ui.layer.appendChild(c);
+                lead = { el: c };
+                if (anchorDevs && anchorDevs.join() === devs.join()) { openPanel.anchor = c; c.classList.add('selected'); }
+            }
+            lead.el.style.left = u.sx + 'px';
+            lead.el.style.top = u.sy + 'px';
+            lead.box = { l: u.sx - u.h, r: u.sx + u.h, t: u.sy - u.h, b: u.sy + u.h };
+            lead.done = true;
+            u.lead = lead;
+        });
         var boxes = [];
         items.forEach(function (i) {
+            if (i.pin && tappable.indexOf(i) >= 0) return;   // placed above
             i.el.style.left = i.sx + 'px';
             i.el.style.top = i.sy + 'px';
-            var half = i.pin ? (overview ? (i.el.classList.contains('loose') ? LOOSE_HIT / 2 : 7) : size / 2 + 4) : 0;
-            if (i.pin) boxes.push({ l: i.sx - half, r: i.sx + half, t: i.sy - half, b: i.sy + half });
+            if (i.pin) boxes.push({ l: i.sx - 7, r: i.sx + 7, t: i.sy - 7, b: i.sy + 7 });
             else boxes.push({ l: i.sx - i.el.offsetWidth / 2, r: i.sx + i.el.offsetWidth / 2, t: i.sy - 12, b: i.sy + i.el.offsetHeight });
+        });
+        units.forEach(function (u) {
+            var b = u.lead.box;
+            boxes.push(overview ? b : { l: b.l - 4, r: b.r + 4, t: b.t - 4, b: b.b + 4 });
         });
         placeNames(T, boxes);
         if (openPanel) placePanel();
     }
 
+    // Several devices that can't be drawn apart: one pin with a count. A tap
+    // opens a picker; it never switches anything itself.
+    function makeCluster(ids, overview) {
+        var c = el('button', 'dcp-btn dcp-cluster round' + (overview ? ' dot loose' : ''));
+        c.type = 'button';
+        c._devices = ids;
+        c.appendChild(el('span', 'dcp-cluster-n', String(ids.length)));
+        c.addEventListener('click', function (e) {
+            e.stopPropagation();
+            openPicker(c);
+        });
+        paintCluster(c);
+        return c;
+    }
+
+    function paintCluster(c) {
+        var ds = c._devices.map(function (id) { return devById[id]; }).filter(Boolean);
+        var on = ds.filter(function (d) { return d.kind !== 'shade' && isOn(d.id); }).length;
+        c.classList.toggle('on', on > 0);
+        var what = ds.length + ' devices here: ' + ds.map(function (d) { return d.label; }).join(', ') +
+            (on ? ' (' + on + ' on)' : '');
+        c.setAttribute('aria-label', what);
+        c.title = what;
+    }
     // ── phone: tap a room to zoom ──────────────────────────────────────
 
     function roomAtClient(cx, cy) {
@@ -737,6 +833,7 @@
             var d = devById[b.dataset.device];
             if (d) paintButton(b, d);
         });
+        ui.layer.querySelectorAll('.dcp-cluster').forEach(paintCluster);
         renderSegments();
         renderSummary();
         updateBadge();
@@ -1107,6 +1204,61 @@
         document.body.appendChild(back);
         function done() { closePanel(); back.remove(); document.removeEventListener('keydown', esc); }
         function esc(e) { if (e.key === 'Escape') done(); }
+        close.addEventListener('click', done);
+        back.addEventListener('click', function (e) { if (e.target === back) done(); });
+        document.addEventListener('keydown', esc);
+        close.focus();
+    }
+
+    // The cluster pin's picker: one 48 px+ row per device, with its icon and
+    // state. Picking a row opens that device's sheet; nothing switches here.
+    function openPicker(c) {
+        closePanel();
+        var ds = c._devices.map(function (id) { return devById[id]; }).filter(Boolean);
+        var back = el('div', 'dcp-sheet-back');
+        var sh = el('div', 'dcp-sheet dcp-picker');
+        sh.setAttribute('role', 'dialog');
+        sh.setAttribute('aria-label', ds.length + ' devices here');
+        var head = el('div', 'dcp-sheet-head');
+        head.appendChild(el('h2', 'dcp-sheet-title', ds.length + ' devices here'));
+        var close = el('button', 'dcp-sheet-close', 'Close');
+        close.type = 'button';
+        head.appendChild(close);
+        sh.appendChild(head);
+        sh.appendChild(el('p', 'dcp-sheet-sub', 'These are too close together to tap one by one. Pick one.'));
+        function done() { back.remove(); document.removeEventListener('keydown', esc); }
+        function esc(e) { if (e.key === 'Escape') done(); }
+        ds.forEach(function (d) {
+            var row = el('button', 'dcp-sheet-row dcp-pick-row');
+            row.type = 'button';
+            row.dataset.pick = d.id;
+            var ic = el('span', 'dcp-btn ' + (ROUND[d.kind] ? 'round' : 'square') + ' dcp-pick-ic');
+            ic.dataset.device = d.id;
+            ic.innerHTML = ICON.svg(d.icon || defaultIcon(d));
+            paintButton(ic, d);
+            ic.removeAttribute('title');
+            ic.removeAttribute('aria-label');
+            ic.setAttribute('aria-hidden', 'true');
+            row.appendChild(ic);
+            var tx = el('span', 'dcp-sheet-text');
+            tx.appendChild(el('span', 'dcp-sheet-name', d.label));
+            var st = el('span', 'dcp-sheet-state', stateText(d));
+            st.dataset.stateFor = d.id;
+            st.classList.toggle('dead', isDead(d.id));
+            tx.appendChild(st);
+            row.appendChild(tx);
+            row.addEventListener('click', function () {
+                done();
+                if (isDead(d.id) || (haDown && !states[d.id])) {
+                    toast(d.label + ': ' + stateText(d).replace(/^./, function (x) { return x.toLowerCase(); }));
+                    return;
+                }
+                showPanel(d, c);
+            });
+            sh.appendChild(row);
+        });
+        back.appendChild(sh);
+        document.body.appendChild(back);
         close.addEventListener('click', done);
         back.addEventListener('click', function (e) { if (e.target === back) done(); });
         document.addEventListener('keydown', esc);

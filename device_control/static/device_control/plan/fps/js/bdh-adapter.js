@@ -364,6 +364,13 @@ window.BDHAdapter = (function () {
     opts = opts || {};
     prev = prev || { floors: [], vertices: [], edges: [], rooms: [], openings: [], furniture: [], devices: [], pins: [] };
     const floorIdsAll = new Set((project.floors || []).map((pf) => idFor(pf.id, 'floor')));
+    // A device's home floor: the editor's (an FPS floor id), else the saved
+    // one, else the floor this pin or window is on.
+    const homeFloor = (mine, saved, here) => {
+      const m = mine ? idFor(mine, 'floor') : null;
+      if (m && floorIdsAll.has(m)) return m;
+      return saved && floorIdsAll.has(saved) ? saved : here;
+    };
     const byDevice = new Map();
     const prevFloor = new Map(prev.floors.map((f) => [f.id, f]));
     const prevVerts = prev.vertices;
@@ -590,7 +597,7 @@ window.BDHAdapter = (function () {
             const was = prevDevice.get(did) || {};
             const shadeDev = { id: did, entity_id: sh.entity_id, label: String(sh.label || sh.entity_id).slice(0, 80),
               icon: sh.icon === undefined ? (was.icon === undefined ? null : was.icon) : sh.icon,
-              kind: 'shade', floor: fid, counts_as: sh.counts_as === 'outside' ? 'outside' : 'inside', in_floor_off: !!sh.in_floor_off,
+              kind: 'shade', floor: homeFloor(sh.floor, was.floor, fid), counts_as: sh.counts_as === 'outside' ? 'outside' : 'inside', in_floor_off: !!sh.in_floor_off,
               hidden: !!sh.hidden, in_more_controls: !sh.hidden && !!sh.in_more_controls };
             out.devices.push(shadeDev);
             byDevice.set(did, shadeDev);   // a pin for the same shade joins it
@@ -660,7 +667,10 @@ window.BDHAdapter = (function () {
           id: did, entity_id: it.entity || null, label: (it.name || old.label || 'Light').slice(0, 80),
           icon,
           kind: bdh.kind && bdh.kind === kind ? bdh.kind : kind,
-          floor: old.floor && floorIdsAll.has(old.floor) ? old.floor : fid,
+          // The home floor travels with the pin (set when the device was
+          // first placed, or loaded from the saved device), so it survives
+          // deleting pins in any order within a session.
+          floor: homeFloor(bdh.floor, old.floor, fid),
           counts_as: pick('counts_as', outside ? 'outside' : 'inside'),
           in_floor_off: pick('in_floor_off', defaultInFloorOff(kind, shownIcon, floor.kind)),
           hidden: pick('hidden', false),
@@ -683,7 +693,7 @@ window.BDHAdapter = (function () {
       for (const d of project.bdhLoose) {
         if (!d || !UUID_RE.test(String(d.id)) || devicesSeen.has(d.id)) continue;
         const kind = DEVICE_KINDS.includes(d.kind) ? d.kind : 'light';
-        const floor = d.floor && floorIds.has(d.floor) ? d.floor : (out.floors[0] || {}).id;
+        const floor = homeFloor(d.floor, null, (out.floors[0] || {}).id);
         if (!floor) continue;
         let icon = d.icon == null ? null : d.icon;
         if (icon && !ICON_NAMES.includes(icon)) icon = null;

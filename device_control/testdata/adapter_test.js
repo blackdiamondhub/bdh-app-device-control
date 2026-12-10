@@ -381,7 +381,54 @@ function adapterTests(A, doc) {
     const loose2 = (after2.bdhLoose || []).find((l) => l.id === light.id);
     check('home floor: unsaved device takes its pin floor', loose2 && loose2.floor === upper, canon(loose2));
   }
-  // 13. Property-style: varied valid documents come back unchanged from a
+  // 15. The home floor holds within one session, whatever order the pins
+  //     go in (reviewer: a light placed on the main floor and pinned again
+  //     upstairs, autosaved, then both pins deleted, moved to the upper
+  //     floor's Floor off). The editor stamps the home floor on every pin
+  //     when the device is first placed (bdh-editor placing / addPin); here
+  //     the project is never reloaded between saves, like the editor.
+  {
+    const perms = (xs) => (xs.length <= 1 ? [xs] : xs.flatMap((x, i) => perms(xs.slice(0, i).concat(xs.slice(i + 1))).map((p) => [x].concat(p))));
+    const base = A.toFps(clone(doc));
+    const main = base.floors[0].id, upper = base.floors[1].id;
+    const tmpl = base.floors[0].items.find((x) => x.props && x.props.bdh && x.props.bdh.kind === 'light');
+    const dev = '6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b';
+    const pin = (id, at) => {
+      const it = clone(tmpl);
+      it.id = id; it.at = at; it.entity = 'light.fresh_lamp'; it.name = 'Fresh lamp';
+      it.props.bdh = { device: dev, kind: 'light', icon: null, floor: main, counts_as: 'inside', in_floor_off: true,
+        hidden: false, in_more_controls: true };
+      return it;
+    };
+    const pins = [['p-main', 0], ['p-up-1', 1], ['p-up-2', 1]];
+    for (const order of perms(pins.map((p) => p[0]))) {
+      const name = 'home floor (' + order.join(' > ') + ')';
+      let P = clone(base);
+      pins.forEach(([id, fl], k) => P.floors[fl].items.push(pin(id, [tmpl.at[0] + k, tmpl.at[1]])));
+      let saved = save(clone(P), clone(doc));   // autosave after placing
+      let ok = true;
+      for (const id of order) {
+        const before = clone(P);
+        for (const f of P.floors) f.items = f.items.filter((x) => x.id !== id);
+        A.keepMoreControls(before, P);
+        saved = save(clone(P), saved);          // autosave after each delete
+        const d = saved.devices.find((x) => x.id === dev || x.entity_id === 'light.fresh_lamp');
+        if (!d || d.floor !== main || !d.in_more_controls || !d.in_floor_off) {
+          check(name + ' after deleting ' + id, false, canon(d)); ok = false; break;
+        }
+      }
+      if (!ok) continue;
+      const loose = (P.bdhLoose || []).filter((l) => l.entity_id === 'light.fresh_lamp');
+      check(name + ': one loose entry on the home floor', loose.length === 1 && loose[0].floor === main, canon(loose));
+    }
+    // The admin changing the home floor on purpose (setDevice with a floor)
+    // is the one way it moves.
+    const P = clone(base);
+    pins.forEach(([id, fl], k) => P.floors[fl].items.push(pin(id, [tmpl.at[0] + k, tmpl.at[1]])));
+    for (const f of P.floors) for (const it of f.items) if (it.props && it.props.bdh && it.props.bdh.device === dev) it.props.bdh.floor = upper;
+    const moved = save(P, clone(doc)).devices.find((x) => x.entity_id === 'light.fresh_lamp');
+    check('home floor: an explicit change moves it', moved && moved.floor === upper, canon(moved));
+  }  // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {
     let seed = 7;
