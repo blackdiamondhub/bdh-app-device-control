@@ -4499,6 +4499,243 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             finally:
                 self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
 
+    # ----- item 40: finishing an "Any shape" outline -----
+
+    POLY_JS = """
+        const fin = document.querySelector('.coach.auto [data-poly-finish]');
+        const can = document.querySelector('.coach.auto [data-poly-cancel]');
+        const first = document.querySelector('[data-poly-ghost] .poly-first');
+        const top = Store.S.undoStack.slice(-1)[0];
+        return {tool: Store.S.tool, n: Canvas.polyCount ? Canvas.polyCount() : null,
+                rooms: Store.floor().rooms.map((r) => ({name: r.name, shape: r.shape, pts: r.points})),
+                undo: Store.S.undoStack.length, label: top ? top.label : null,
+                coach: (document.querySelector('.coach.auto') || {}).textContent || null,
+                finish: fin ? {disabled: fin.disabled, r: fin.getBoundingClientRect().toJSON()} : null,
+                cancel: can ? {r: can.getBoundingClientRect().toJSON()} : null,
+                first: first ? first.getAttribute('class') : null,
+                ring: !!document.querySelector('[data-poly-ghost] .poly-close-ring')};
+    """
+    POLY_AT_JS = """
+        const p = Canvas.screenOf(arguments[0], arguments[1]);
+        const e = document.elementFromPoint(p.x, p.y);
+        return {x: p.x, y: p.y, onCanvas: !!(e && e.closest && e.closest('#canvas'))};
+    """
+    SHAPE = [(5, 5), (15, 5), (15, 12), (5, 12)]
+
+    def _poly_state(self):
+        return self.browser.execute_script(self.POLY_JS)
+
+    def _poly_pt(self, x, y):
+        p = self.browser.execute_script(self.POLY_AT_JS, x, y)
+        self.assertTrue(p["onCanvas"], "(%s, %s) ft isn't on the visible plan: %r" % (x, y, p))
+        return p
+
+    def _click(self, x, y, count=1):
+        for kind, b in (("mousePressed", 1), ("mouseReleased", 0)):
+            self.browser.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": kind, "x": x, "y": y, "button": "left", "buttons": b, "clickCount": count})
+
+    def _key(self, key, code, vk):
+        for kind in ("rawKeyDown", "keyUp"):
+            self.browser.execute_cdp_cmd("Input.dispatchKeyEvent", {
+                "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk})
+
+    def _start_poly(self):
+        self.browser.execute_script("Canvas.cancelPoly(); Store.setTool('select'); Store.select(null); Store.setTool('poly')")
+        time.sleep(0.3)
+        s = self._poly_state()
+        self.assertEqual(s["tool"], "poly", s)
+        self.assertIn(s["n"], (0, None), s)
+        return s
+
+    def _click_corners(self, corners):
+        for x, y in corners:
+            p = self._poly_pt(x, y)
+            self._mouse("mouseMoved", p["x"], p["y"], 0)
+            self._click(p["x"], p["y"])
+            time.sleep(0.6)   # past the double-click window
+
+    def _assert_finished(self, s0, corners, how):
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 5).until(lambda br: br.execute_script("return Store.S.tool") == "select")
+        s = self._poly_state()
+        msg = "%s: %r" % (how, s)
+        self.assertEqual(len(s["rooms"]), len(s0["rooms"]) + 1, "no room was added: " + msg)
+        room = s["rooms"][-1]
+        self.assertEqual(room["shape"], "poly", msg)
+        self.assertEqual([tuple(p) for p in room["pts"]], [tuple(map(float, c)) for c in corners],
+                         "the outline isn't the corners pressed (a corner doubled or lost): " + msg)
+        self.assertEqual(s["undo"], s0["undo"] + 1, "finishing took more or less than one undo step: " + msg)
+        self.assertEqual(s["label"], "draw shape", msg)
+        self.assertEqual(s["n"], 0, msg)
+        # Undo takes the room away in one step, leaving the floor as it was.
+        self.browser.execute_script("Store.undo()")
+        self._settled()
+        s2 = self._poly_state()
+        self.assertEqual(len(s2["rooms"]), len(s0["rooms"]), "one undo didn't remove the room: %s: %r" % (how, s2))
+
+    def test_an_any_shape_outline_can_be_finished_every_way(self):
+        """Stefan: "for 'any shape' I don't know how to end the shape, it just
+        keeps wanting me to add another point". Pressing the first corner
+        again added another corner there. An outline finishes by pressing
+        the first corner (a 48 px target that lights up and pulls the cursor
+        onto it), a double-click on the last corner, Enter, or Finish on
+        touch; each is one undo step. Fewer than three corners don't finish.
+        Esc drops the outline with no room and no undo step, and Backspace
+        takes back the last corner."""
+        doc = self.rooms_doc([])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        tri = self.SHAPE[:3]
+
+        with self.subTest(way="first corner"):
+            s0 = self._start_poly()
+            coach = s0["coach"] or ""
+            self._click_corners(tri)
+            p0 = self._poly_pt(*tri[0])
+            self._mouse("mouseMoved", p0["x"] + 8, p0["y"] + 6, 0)
+            time.sleep(0.3)
+            s = self._poly_state()
+            self._shot("b3-1440-anyshape-drawing.png")
+            # 10 px off the first corner, inside its 24 px radius: closes, on
+            # the corner itself.
+            self._click(p0["x"] + 8, p0["y"] + 6)
+            self._assert_finished(s0, tri, "first corner")
+            self.assertEqual(s["n"], 3, s)
+            self.assertIn("hot", s["first"] or "", "the first corner doesn't light up under the pointer: %r" % s)
+            self.assertTrue(s["ring"], "no 48 px close target is shown: %r" % s)
+            for words in ("Tap the first point to close", "Enter to finish", "Esc to cancel"):
+                self.assertIn(words, coach)
+
+        with self.subTest(way="first corner, outside its target"):
+            s0 = self._start_poly()
+            self._click_corners(tri)
+            p0 = self._poly_pt(*tri[0])
+            self._mouse("mouseMoved", p0["x"] + 30, p0["y"], 0)
+            time.sleep(0.3)
+            self.assertNotIn("hot", self._poly_state()["first"] or "")
+            self._key("Escape", "Escape", 27)
+            time.sleep(0.3)
+
+        with self.subTest(way="double-click"):
+            s0 = self._start_poly()
+            self._click_corners(tri[:2])
+            p2 = self._poly_pt(*tri[2])
+            self._mouse("mouseMoved", p2["x"], p2["y"], 0)
+            self._click(p2["x"], p2["y"], 1)
+            self._click(p2["x"] + 2, p2["y"] + 1, 2)
+            self._assert_finished(s0, tri, "double-click")
+
+        with self.subTest(way="Enter"):
+            s0 = self._start_poly()
+            self._click_corners(tri[:2])
+            self._key("Enter", "Enter", 13)
+            time.sleep(0.3)
+            s = self._poly_state()
+            self.assertEqual((s["tool"], s["n"], len(s["rooms"]), s["undo"]),
+                             ("poly", 2, len(s0["rooms"]), s0["undo"]),
+                             "Enter with two corners should do nothing: %r" % s)
+            self._click_corners(self.SHAPE[2:])
+            self._key("Enter", "Enter", 13)
+            self._assert_finished(s0, self.SHAPE, "Enter")
+
+        with self.subTest(way="Backspace"):
+            s0 = self._start_poly()
+            self._click_corners(self.SHAPE)
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.3)
+            s = self._poly_state()
+            self.assertEqual((s["tool"], s["n"]), ("poly", 3), "Backspace didn't take back one corner: %r" % s)
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.3)
+            self.assertEqual(self._poly_state()["n"], 2)
+            self._click_corners([(10, 14)])
+            self._key("Enter", "Enter", 13)
+            self._assert_finished(s0, [self.SHAPE[0], self.SHAPE[1], (10, 14)], "Backspace then Enter")
+
+        with self.subTest(way="Esc"):
+            s0 = self._start_poly()
+            self._click_corners(self.SHAPE)
+            self._key("Escape", "Escape", 27)
+            time.sleep(0.4)
+            s = self._poly_state()
+            self.assertEqual(s["n"], 0, s)
+            self.assertNotEqual(s["tool"], "poly", s)
+            self.assertEqual(len(s["rooms"]), len(s0["rooms"]), "Esc added a room: %r" % s)
+            self.assertEqual(s["undo"], s0["undo"], "Esc added an undo step: %r" % s)
+            self.assertFalse(self.browser.execute_script("return !!document.querySelector('[data-poly-ghost]')"), s)
+
+    def test_an_any_shape_outline_finishes_by_touch(self):
+        """On touch the coach bar has Finish and Cancel. Finish is disabled
+        until there are three corners; it finishes as one undo step. A
+        double-tap on the last corner finishes too, and Cancel drops the
+        outline with no room and no undo step."""
+        doc = self.rooms_doc([])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        try:
+            self.open_editor(1180, 820)
+            self._wait_project()
+            self._settled()
+            tri = self.SHAPE[:3]
+
+            def tap(x, y):
+                self._touch("touchStart", [(0, (x, y))])
+                self._touch("touchEnd", [])
+
+            def tap_corners(corners):
+                for c in corners:
+                    p = self._poly_pt(*c)
+                    tap(p["x"], p["y"])
+                    time.sleep(0.6)
+
+            def centre(r):
+                return r["x"] + r["width"] / 2, r["y"] + r["height"] / 2
+
+            with self.subTest(way="Finish"):
+                s0 = self._start_poly()
+                tap_corners(tri[:2])
+                s = self._poly_state()
+                self.assertIsNotNone(s["finish"], "no Finish button on touch: %r" % s)
+                self.assertIsNotNone(s["cancel"], "no Cancel button on touch: %r" % s)
+                self.assertTrue(s["finish"]["disabled"], "Finish is live with two corners: %r" % s)
+                self.assertGreaterEqual(s["finish"]["r"]["height"], 47.5, s)
+                tap(*centre(s["finish"]["r"]))
+                time.sleep(0.3)
+                self.assertEqual(self._poly_state()["n"], 2, "a disabled Finish did something")
+                tap_corners(tri[2:])
+                s = self._poly_state()
+                self.assertFalse(s["finish"]["disabled"], "Finish is still disabled with three corners: %r" % s)
+                self._shot("b3-1180t-anyshape-drawing.png")
+                tap(*centre(s["finish"]["r"]))
+                self._assert_finished(s0, tri, "Finish")
+
+            with self.subTest(way="double-tap"):
+                s0 = self._start_poly()
+                tap_corners(tri[:2])
+                p2 = self._poly_pt(*tri[2])
+                tap(p2["x"], p2["y"])
+                time.sleep(0.15)
+                tap(p2["x"] + 3, p2["y"] + 2)
+                self._assert_finished(s0, tri, "double-tap")
+
+            with self.subTest(way="Cancel"):
+                s0 = self._start_poly()
+                tap_corners(tri)
+                s = self._poly_state()
+                tap(*centre(s["cancel"]["r"]))
+                time.sleep(0.4)
+                s = self._poly_state()
+                self.assertEqual((s["n"], len(s["rooms"]), s["undo"]), (0, len(s0["rooms"]), s0["undo"]),
+                                 "Cancel left an outline, a room or an undo step: %r" % s)
+                self.assertNotEqual(s["tool"], "poly", s)
+        finally:
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+
 
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):

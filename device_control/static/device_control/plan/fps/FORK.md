@@ -32,6 +32,7 @@ and that this list and the manifest agree.
   waits while a drag is in progress and runs when it commits or is dropped.
   One save at a time: a save asked for while one is in flight waits for
   its answer (tracked apart from the dirty indicator, which an edit resets).
+  Delete/Backspace while drawing an outline removes its last corner.
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
   hook) and `pickEntity` exported for the BDH link button.
@@ -59,6 +60,13 @@ and that this list and the manifest agree.
   (autosave is let go only when that store change has finished). Room
   corners are 15 px squares with a 48 px grab target, and a corner moves
   by the pointer's travel from where it was grabbed.
+  An "Any shape" outline closes on a press within 24 px of its first
+  corner (which lights up, with the cursor pulled onto it), a double press
+  on the last corner, Enter or Finish, as one undo step; fewer than three
+  corners don't close. Upstream never closed on the first corner (a press
+  there added another corner) and a double click added the last corner
+  twice. Backspace takes back the last corner
+  while drawing.
   Openings keep their order from the wall's start corner, so a wall that
   turns past vertical doesn't swap them. The board is the content (or the
   empty floor's patch) with a pane-sized margin on every side and the grid
@@ -105,7 +113,9 @@ and that this list and the manifest agree.
   strand them, and hold autosave until they commit. A floor switch, a new
   project, Preview, Publish, the trace photo or any store change commits
   them first. A photo corner drag keeps the photo's aspect ratio and the
-  grab offset; a press that doesn't move changes nothing.
+  grab offset; a press that doesn't move changes nothing. While an
+  outline is being drawn the coach says how to finish it and, on touch,
+  has Finish (live from the third corner) and Cancel.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer. The canvas stack has no margin

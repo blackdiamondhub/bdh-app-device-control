@@ -378,6 +378,8 @@ window.Canvas = (function () {
      * guides and the measure group are drawn into it fresh. */
     painted.overlay.replaceChildren();
     drawSelection();
+    /* BDH: an outline being drawn survives a repaint (a scroll, a zoom). */
+    if (polyPts) drawPolyGhost(polyCursor);
   }
 
   /* Invisible hit targets, as scene nodes so they are patched like the rest.
@@ -1575,12 +1577,7 @@ window.Canvas = (function () {
       return;
     }
 
-    if (S.tool === 'poly') {
-      if (!polyPts) polyPts = [];
-      polyPts.push([ft.x, ft.y]);
-      drawPolyGhost(ft);
-      return;
-    }
+    if (S.tool === 'poly') { polyPress(ev, ft); return; }
 
     if (S.tool === 'aperture') {
       const hit = nearestEdge(raw, 1.5);
@@ -1738,7 +1735,7 @@ window.Canvas = (function () {
     onStatus({ x: raw.x, y: raw.y, room: room ? room.name : '' });
 
     if (!drag) {
-      if (S.tool === 'poly' && polyPts) drawPolyGhost(feetAt(ev));
+      if (S.tool === 'poly' && polyPts) drawPolyGhost(polyCursorAt(ev));
       else if (S.tool === 'aperture') {
         const hit = nearestEdge(raw, 1.5);
         if (hit) {
@@ -2126,6 +2123,7 @@ window.Canvas = (function () {
    * no drag and do nothing. */
   let dragFloor = null;
   function onStoreChange(reason) {
+    if (polyPts && ((reason === 'tool' && S.tool !== 'poly') || ['floor', 'remote', 'project'].includes(reason))) cancelPoly();
     if (!drag || !['floor', 'remote', 'project'].includes(reason)) return;
     const alive = !!dragFloor && !!S.project && (S.project.floors || []).includes(dragFloor);
     if (!alive) {
@@ -2332,24 +2330,90 @@ window.Canvas = (function () {
     }
   }
 
+  /* BDH: finishing an outline. Upstream only finished on a double-click
+   * (whose two presses first added two more corners on top of each other),
+   * Enter or a right-click, and "tap the first corner again" just added a
+   * corner there, so on a tablet an outline could never be closed.
+   *
+   *   - a press within 24 px of the first corner (a 48 px target) closes
+   *     it, once there are three corners; the cursor snaps to that corner
+   *     and it lights up when the pointer is over it;
+   *   - a second press on the last corner within 500 ms (a double-click or
+   *     double-tap) finishes; a lone press there adds nothing;
+   *   - Enter and the coach bar's Finish button finish, Backspace takes
+   *     back the last corner, Esc and Cancel drop the outline;
+   *   - fewer than three corners never finish (and never vanish either).
+   * Leaving the tool, the floor or the project drops the outline. */
+  const POLY_HIT_PX = HIT_PX / 2;
+  let polyCursor = null, polyLastAt = -1e9;
+
+  function polyPx(ev, p) {
+    const r = svg.getBoundingClientRect(), z = S.view.zoom || 1, P = projector();
+    return Math.hypot(r.left + P.X(p[0]) * z - ev.clientX, r.top + P.Y(p[1]) * z - ev.clientY);
+  }
+  const polyCanClose = () => !!polyPts && polyPts.length >= 3;
+  function polyCursorAt(ev) {
+    const ft = feetAt(ev);
+    polyCursor = polyCanClose() && polyPx(ev, polyPts[0]) <= POLY_HIT_PX
+      ? { x: polyPts[0][0], y: polyPts[0][1], hot: true } : { x: ft.x, y: ft.y, hot: false };
+    return polyCursor;
+  }
+  function polyChanged() {
+    try { window.dispatchEvent(new CustomEvent('fps:poly', { detail: { points: polyPts ? polyPts.length : 0 } })); } catch (e) { /* no window events */ }
+  }
+  function polyPress(ev, ft) {
+    if (!polyPts) polyPts = [];
+    const n = polyPts.length;
+    if (polyCanClose() && polyPx(ev, polyPts[0]) <= POLY_HIT_PX) { finishPoly(); return; }
+    if (n && polyPx(ev, polyPts[n - 1]) <= POLY_HIT_PX) {
+      if (n >= 3 && ev.timeStamp - polyLastAt < 500) { finishPoly(); return; }
+      polyLastAt = ev.timeStamp;
+      return;
+    }
+    polyPts.push([ft.x, ft.y]);
+    polyLastAt = ev.timeStamp;
+    polyCursor = { x: ft.x, y: ft.y, hot: false };
+    drawPolyGhost(polyCursor);
+    polyChanged();
+  }
+  function popPolyPoint() {
+    if (!polyPts || !polyPts.length) return false;
+    polyPts.pop();
+    if (!polyPts.length) { polyPts = null; ghost(null); }
+    else drawPolyGhost(polyCursor);
+    polyChanged();
+    return true;
+  }
+
   function drawPolyGhost(cursor) {
-    if (!polyPts || !polyPts.length) return;
-    const P = scene.projector;
-    const pts = polyPts.concat(cursor ? [[cursor.x, cursor.y]] : []);
-    const d = pts.map((p, i) => `${i ? 'L' : 'M'} ${P.X(p[0])} ${P.Y(p[1])}`).join(' ') + (polyPts.length > 1 ? ' Z' : '');
-    const g = el('g');
+    if (!polyPts || !polyPts.length || !scene) return;
+    const P = scene.projector, z = S.view.zoom || 1;
+    const pts = polyPts.concat(cursor && !cursor.hot ? [[cursor.x, cursor.y]] : []);
+    const d = pts.map((p, i) => `${i ? 'L' : 'M'} ${P.X(p[0])} ${P.Y(p[1])}`).join(' ') + (pts.length > 2 || (cursor && cursor.hot) ? ' Z' : '');
+    const g = el('g', { 'pointer-events': 'none', 'data-poly-ghost': polyPts.length });
     g.appendChild(el('path', { d, class: 'ghost' }));
-    for (const p of polyPts) g.appendChild(el('circle', { cx: P.X(p[0]), cy: P.Y(p[1]), r: 3.5, class: 'handle' }));
+    const hot = !!(cursor && cursor.hot);
+    polyPts.forEach((p, i) => {
+      const x = P.X(p[0]), y = P.Y(p[1]);
+      if (i === 0) {
+        if (hot) g.appendChild(el('circle', { cx: x, cy: y, r: POLY_HIT_PX / z, class: 'poly-close-ring' }));
+        g.appendChild(el('circle', { cx: x, cy: y, r: (hot ? 9 : 7) / z,
+          class: 'handle poly-first' + (hot ? ' hot' : ''), 'data-poly-first': hot ? 'hot' : '' }));
+      } else g.appendChild(el('circle', { cx: x, cy: y, r: 4 / z, class: 'handle poly-pt' }));
+    });
     ghost(g);
   }
 
   function finishPoly() {
-    if (!polyPts || polyPts.length < 3) { polyPts = null; ghost(null); return; }
+    if (!polyPts) return false;
+    if (polyPts.length < 3) { toast('A room needs at least three corners.', true); return false; }
     const name = `Room ${(Store.floor().rooms || []).length + 1}`;
     const id = Store.newRoomId(name);
     const pts = polyPts.map((p) => [round4(p[0]), round4(p[1])]);
     polyPts = null;
+    polyCursor = null;
     ghost(null);
+    polyChanged();
     Store.mutate(() => {
       Store.floor().rooms.push({
         id, name, _autoId: true, shape: 'poly', rect: null, points: pts,
@@ -2359,9 +2423,14 @@ window.Canvas = (function () {
     }, 'draw shape');
     Store.select('room', id);
     Store.setTool('select');
+    return true;
   }
 
-  function cancelPoly() { polyPts = null; ghost(null); }
+  function cancelPoly() {
+    const had = !!polyPts;
+    polyPts = null; polyCursor = null;
+    if (had) { ghost(null); drawSelection(); polyChanged(); }
+  }
 
   /* The one place an item is actually created from a library type — shared by
    * the click-to-place tool below and by dropping a library button straight
@@ -3044,6 +3113,7 @@ window.Canvas = (function () {
     locate: onScreen(locate), inspect: () => onInspect(),
     init, paint, fit: onScreen(fit), refit: onScreen(refit), zoomTo: onScreen(zoomTo), zoomStep: onScreen(zoomStep), deleteSelected: onScreen(deleteSelected),
     finishPoly, cancelPoly, drawSelection: onScreen(drawSelection), roomEdges,
+    popPolyPoint, polyCount: () => (polyPts ? polyPts.length : 0),
     usingTouch: () => touching(),
     nudgeRotation: onScreen(nudgeRotation), nudgeSize: onScreen(nudgeSize), nudgePosition: onScreen(nudgePosition),
     duplicateSelected: onScreen(duplicateSelected), alignMulti: onScreen(alignMulti), nodeToEl,

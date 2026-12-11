@@ -192,7 +192,9 @@
     smaller: () => Canvas.nudgeSize(1 / 1.15),
     bigger: () => Canvas.nudgeSize(1.15),
     duplicate: () => Canvas.duplicateSelected(),
-    delete: () => Canvas.deleteSelected(),
+    /* BDH: while an outline is being drawn, Backspace (or Delete) takes back
+     * its last corner instead of deleting the selection. */
+    delete: () => { if (S.tool === 'poly' && Canvas.polyCount && Canvas.polyCount()) Canvas.popPolyPoint(); else Canvas.deleteSelected(); },
 
     undo: () => { Store.undo() || Panels.toast('Nothing to undo'); },
     redo: () => { Store.redo() || Panels.toast('Nothing to redo'); },

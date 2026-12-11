@@ -921,12 +921,26 @@
     else if (pend) { html = ic('pin') + '<span>Placing <b>' + esc(pend.name) + '</b>. Tap where ' + (pend.kind === 'light' ? 'the light' : 'it') + ' is.</span>'; act = ['Done', () => stopPlacing()]; }
     else if (trace && bgOf(floor())) html = ic('picture') + '<span>Drag the corners until the photo\u2019s walls sit on yours.</span>';
     else if (S().tool === 'rect') html = ic('room') + '<span>Drag on the grid to draw a room.</span>';
-    else if (S().tool === 'poly') html = ic('shape') + '<span>Tap each corner. Tap the first corner again to close the room.</span>';
+    else if (S().tool === 'poly') {
+      /* BDH: how to finish, in words; on touch, as buttons too. Finish is
+       * live from the third corner. */
+      html = ic('shape') + '<span>Tap the first point to close \u00b7 Enter to finish \u00b7 Esc to cancel</span>';
+      if (Canvas.usingTouch()) {
+        const n = Canvas.polyCount ? Canvas.polyCount() : 0;
+        const fin = btn('pbtn pri', null, 'Finish', () => { Canvas.finishPoly(); });
+        fin.disabled = n < 3;
+        fin.dataset.polyFinish = '1';
+        const can = btn('pbtn', null, 'Cancel', () => { Canvas.cancelPoly(); Store.setTool('select'); paintAll(); });
+        can.dataset.polyCancel = '1';
+        act = [fin, can];
+      } else act = [];
+    }
     else if (S().tool === 'aperture') html = ic(stairs ? 'layers' : 'door') + '<span>Tap a wall to add ' + (stairs ? 'stairs' : 'it') + '.</span>';
     else if (S().tool === 'place' && S().armed && S().armed.kind === 'furniture') html = ic('sofa') + '<span>Tap the plan to put it there. Tap again for another.</span>';
     if (!html) return;
     const c = h('div', { class: 'coach auto', html });
-    if (act) c.append(btn('pbtn pri', null, act[0], act[1]));
+    if (Array.isArray(act)) { c.classList.add('poly-coach'); c.append(...act); }
+    else if (act) c.append(btn('pbtn pri', null, act[0], act[1]));
     else if (S().tool !== 'select') c.append(btn('pbtn', null, 'Done', () => { stairs = false; Store.setTool('select'); paintAll(); }));
     // Centre the bubble in the part of the plan a tablet drawer leaves visible.
     const padL = tablet() && palOpen ? 320 : 0;
@@ -1087,6 +1101,8 @@
     svg.addEventListener('pointerdown', () => { dragging = true; if (tbEl) tbEl.style.visibility = 'hidden'; });
     window.addEventListener('pointerup', () => { if (dragging) { dragging = false; requestAnimationFrame(placeToolbar); } });
     window.addEventListener('resize', () => { paintAll(); });
+    // BDH: the outline's corner count enables Finish in the coach bar.
+    window.addEventListener('fps:poly', () => paintCoach());
     paintAll();
     requestAnimationFrame(() => Canvas.fit());
     if (started) refreshLosing();
