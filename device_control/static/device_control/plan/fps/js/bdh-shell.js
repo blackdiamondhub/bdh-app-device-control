@@ -916,30 +916,37 @@
     if (old) old.remove();
     if (preview || !started) return;
     const { h, btn, ic, esc } = UI();
-    let html = null, act = null;
+    let html = null, act = null, polyAct = null;
     if (pend && pend.shade) { html = ic('window') + '<span>Tap the window this shade covers.</span>'; act = ['Cancel', () => stopPlacing()]; }
     else if (pend) { html = ic('pin') + '<span>Placing <b>' + esc(pend.name) + '</b>. Tap where ' + (pend.kind === 'light' ? 'the light' : 'it') + ' is.</span>'; act = ['Done', () => stopPlacing()]; }
     else if (trace && bgOf(floor())) html = ic('picture') + '<span>Drag the corners until the photo\u2019s walls sit on yours.</span>';
     else if (S().tool === 'rect') html = ic('room') + '<span>Drag on the grid to draw a room.</span>';
     else if (S().tool === 'poly') {
-      /* BDH: how to finish, in words; on touch, as buttons too. Finish is
-       * live from the third corner. */
-      html = ic('shape') + '<span>Tap the first point to close \u00b7 Enter to finish \u00b7 Esc to cancel</span>';
-      if (Canvas.usingTouch()) {
-        const n = Canvas.polyCount ? Canvas.polyCount() : 0;
-        const fin = btn('pbtn pri', null, 'Finish', () => { Canvas.finishPoly(); });
-        fin.disabled = n < 3;
-        fin.dataset.polyFinish = '1';
-        const can = btn('pbtn', null, 'Cancel', () => { Canvas.cancelPoly(); Store.setTool('select'); paintAll(); });
-        can.dataset.polyCancel = '1';
-        act = [fin, can];
-      } else act = [];
+      /* BDH: how to finish, in the words of the input in use, and as
+       * Finish and Cancel buttons at every size. Finish is live from the
+       * third corner and says why it isn't before then. */
+      const touch = Canvas.usingTouch();
+      html = ic('shape') + '<span data-poly-hint>' + (touch
+        ? 'Tap the first corner again to close the room.'
+        : 'Click the first corner again to close the room \u00b7 Enter to finish \u00b7 Esc to cancel.') + '</span>';
+      const n = Canvas.polyCount ? Canvas.polyCount() : 0;
+      const why = 'Add at least 3 corners';
+      const problem = Canvas.polyProblem ? Canvas.polyProblem() : null;
+      const fin = btn('pbtn pri', null, 'Finish', () => { Canvas.finishPoly(); });
+      fin.disabled = n < 3;
+      fin.dataset.polyFinish = '1';
+      if (n < 3) { fin.title = why; fin.setAttribute('aria-describedby', 'poly-why'); }
+      const can = btn('pbtn', null, 'Cancel', () => { Canvas.cancelPoly(); Store.setTool('select'); paintAll(); });
+      can.dataset.polyCancel = '1';
+      polyAct = n < 3 ? [h('span', { class: 'poly-why', id: 'poly-why', html: esc(why) }), fin, can] : [fin, can];
+      if (problem) polyAct.unshift(h('span', { class: 'poly-why bad', role: 'alert', 'data-poly-problem': '', html: esc(problem) }));
     }
     else if (S().tool === 'aperture') html = ic(stairs ? 'layers' : 'door') + '<span>Tap a wall to add ' + (stairs ? 'stairs' : 'it') + '.</span>';
     else if (S().tool === 'place' && S().armed && S().armed.kind === 'furniture') html = ic('sofa') + '<span>Tap the plan to put it there. Tap again for another.</span>';
     if (!html) return;
     const c = h('div', { class: 'coach auto', html });
-    if (Array.isArray(act)) { c.classList.add('poly-coach'); c.append(...act); }
+    /* BDH: an outline's own Finish and Cancel; `act` stays a [label, action] pair. */
+    if (polyAct) { c.classList.add('poly-coach'); c.append(...polyAct); }
     else if (act) c.append(btn('pbtn pri', null, act[0], act[1]));
     else if (S().tool !== 'select') c.append(btn('pbtn', null, 'Done', () => { stairs = false; Store.setTool('select'); paintAll(); }));
     // Centre the bubble in the part of the plan a tablet drawer leaves visible.

@@ -16,6 +16,9 @@
   let saveTimer = null;
   let saveHeld = false;
   let inFlight = false, again = false;
+  /* BDH: save failures. `ackSeq` is the last edit the server acknowledged;
+   * `uncertain` the document of a save that ran past its deadline. */
+  let ackSeq = 0, uncertain = null, failures = 0, retryTimer = null;
   if (window.Canvas && Canvas.onRelease) Canvas.onRelease(() => { if (saveHeld) { saveHeld = false; save(); } });
 
   /* ---------- saving, and saying so ----------
@@ -40,13 +43,14 @@
     saving: { label: 'Saving…', disabled: true, cls: 'primary saving' },
     error: { label: 'Retry save', disabled: false, cls: 'danger' },
     stale: { label: 'Reload', disabled: true, cls: 'danger' },
+    retrying: { label: 'Retrying…', disabled: false, cls: 'danger' },
   };
   let saveState = 'clean';
   let savedAt = null;
 
   function setSaveState(next) {
     saveState = next;
-    S.dirty = next === 'dirty' || next === 'error' || next === 'stale';
+    S.dirty = next === 'dirty' || next === 'error' || next === 'stale' || next === 'retrying';
     /* BDH: the top bar (bdh-editor.js) shows the state in the design's words. */
     if (window.BDHEditor) BDHEditor.saveState(next);
   }
@@ -61,7 +65,7 @@
 
   /* Kept as the old name so every existing caller reads the same. */
   function markSaved(saved) {
-    if (saved) savedAt = new Date();
+    if (saved) { savedAt = new Date(); ackSeq = editSeq; }
     else editSeq++;
     setSaveState(saved ? 'clean' : 'dirty');
   }
@@ -86,6 +90,8 @@
 
   async function save() {
     clearTimeout(saveTimer);
+    clearTimeout(retryTimer);
+    retryTimer = null;
     if (saveState === 'stale') return;
     /* BDH: not mid-drag (the project holds live, uncommitted positions);
      * Canvas calls back when the drag commits or is dropped. */
@@ -107,9 +113,18 @@
     const sent = JSON.parse(JSON.stringify(S.project));
     let ok = false;
     try {
+      /* BDH: the last save ran past its deadline. Find out whether it
+       * landed before sending anything on top of it. */
+      if (uncertain) {
+        const v = await API.reconcile(uncertain);
+        if (v === 'stale') { const e = new Error('The draft was changed elsewhere'); e.status = 409; throw e; }
+        uncertain = null;
+      }
       const r = await API.saveProject(sent, S.synced && S.synced.savedAt);
       Store.setSynced(Object.assign(sent, { savedAt: r && r.savedAt }));
       ok = true;
+      failures = 0;
+      ackSeq = sentAt;
       /* Only clean if nothing changed while the write was in flight. If
        * something did, the newer edit is still unsaved and says so. */
       if (editSeq === sentAt) markSaved(true);
@@ -119,10 +134,27 @@
        * the newer project and save THAT (adoptMerged schedules it), rather than
        * overwriting what an assistant or another tab just did. */
       /* BDH: a draft saved elsewhere since this tab loaded is not merged;
-       * the top bar offers a reload instead (bdh-editor.js). */
-      setSaveState(e.status === 409 ? 'stale' : 'error');
-      if (window.BDHEditor) BDHEditor.saveFailed(e);
-      else Panels.toast('Could not save: ' + e.message, true);
+       * the top bar offers a reload instead (bdh-editor.js), and a 409 is
+       * never retried. A network error, a 5xx or a timeout keeps the work
+       * and retries with backoff; a timeout is checked against the server
+       * first (above). Anything else (a 4xx the validator gave) waits for
+       * the next edit or Retry. */
+      if (e.timeout) uncertain = e.doc;
+      if (e.status === 409) {
+        setSaveState('stale');
+        if (window.BDHEditor) BDHEditor.saveFailed(e);
+      } else if (e.timeout || !e.status || e.status >= 500) {
+        failures++;
+        setSaveState('retrying');
+        const t = API.timing || {};
+        const wait = Math.min((t.retryBaseMs || 1000) * 2 ** (failures - 1), t.retryMaxMs || 30000);
+        retryTimer = setTimeout(save, wait);
+        if (failures === 1 && window.BDHEditor && BDHEditor.saveRetrying) BDHEditor.saveRetrying(e);
+      } else {
+        setSaveState('error');
+        if (window.BDHEditor) BDHEditor.saveFailed(e);
+        else Panels.toast('Could not save: ' + e.message, true);
+      }
     } finally {
       inFlight = false;
       const wanted = again;
@@ -130,6 +162,11 @@
       if (ok && editSeq !== sentAt) { if (wanted) save(); else scheduleSave(); }
     }
   }
+
+  /* BDH: an edit the server hasn't acknowledged yet, whatever the
+   * indicator says (it reads "Saving…", not dirty, while one is in flight).
+   * Close and leaving the page are guarded by this. */
+  function unsaved() { return editSeq !== ackSeq; }
 
   async function loadStates() {
     try {
@@ -192,9 +229,9 @@
     smaller: () => Canvas.nudgeSize(1 / 1.15),
     bigger: () => Canvas.nudgeSize(1.15),
     duplicate: () => Canvas.duplicateSelected(),
-    /* BDH: while an outline is being drawn, Backspace (or Delete) takes back
-     * its last corner instead of deleting the selection. */
-    delete: () => { if (S.tool === 'poly' && Canvas.polyCount && Canvas.polyCount()) Canvas.popPolyPoint(); else Canvas.deleteSelected(); },
+    /* BDH: while drawing an outline, Backspace (or Delete) takes back its
+     * last corner and is always used up there, even with none left. */
+    delete: () => { if (S.tool === 'poly') { if (Canvas.popPolyPoint) Canvas.popPolyPoint(); } else Canvas.deleteSelected(); },
 
     undo: () => { Store.undo() || Panels.toast('Nothing to undo'); },
     redo: () => { Store.redo() || Panels.toast('Nothing to redo'); },
@@ -461,7 +498,7 @@
     });
 
     window.addEventListener('beforeunload', (ev) => {
-      if (S.dirty || NotesUI.isEditing()) { ev.preventDefault(); ev.returnValue = ''; }
+      if (!S.leaving && (S.dirty || unsaved() || NotesUI.isEditing())) { ev.preventDefault(); ev.returnValue = ''; }
     });
   }
 
@@ -612,6 +649,6 @@
   /* BDH: no live-update stream (api/project/stream); a stale save is
    * reported by the server's 409 instead. */
 
-  window.FPSMain = { runAction, setOverlay };
+  window.FPSMain = { runAction, setOverlay, unsaved };
   boot();
 }());

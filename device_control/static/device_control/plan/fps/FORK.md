@@ -32,7 +32,14 @@ and that this list and the manifest agree.
   waits while a drag is in progress and runs when it commits or is dropped.
   One save at a time: a save asked for while one is in flight waits for
   its answer (tracked apart from the dirty indicator, which an edit resets).
-  Delete/Backspace while drawing an outline removes its last corner.
+  A save that fails (network error, 5xx, or no answer by its deadline)
+  keeps the work, shows "Draft not saved — retrying" and retries with
+  backoff; after a deadline the draft is read back first, so a save that
+  landed isn't sent twice. A 409 is never retried. Leaving the page is
+  guarded until the latest edit has been acknowledged (`unsaved()`), not
+  just while the dirty indicator shows.
+  Delete/Backspace while drawing an outline removes its last corner and
+  never reaches the selection, even with no corners left.
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
   hook) and `pickEntity` exported for the BDH link button.
@@ -65,8 +72,11 @@ and that this list and the manifest agree.
   on the last corner, Enter or Finish, as one undo step; fewer than three
   corners don't close. Upstream never closed on the first corner (a press
   there added another corner) and a double click added the last corner
-  twice. Backspace takes back the last corner
-  while drawing.
+  twice. A double press counts only on the last corner itself (6 px), so a
+  new corner placed close by is added. Backspace takes back the last corner
+  while drawing. An outline the server would refuse (two corners in the
+  same place after rounding to the inch, no area, edges crossing) isn't
+  closed: it stays open and the coach says why.
   Openings keep their order from the wall's start corner, so a wall that
   turns past vertical doesn't swap them. The board is the content (or the
   empty floor's patch) with a pane-sized margin on every side and the grid
@@ -95,18 +105,22 @@ and that this list and the manifest agree.
   (`BDHAdapter.keepMoreControls`). `beforeChange` hooks run before any
   mutate, undo, redo or project swap, so a drag in progress settles first;
   `afterChange` hooks run when the outermost of those has finished.
+  Starting the "Any shape" tool clears the selection.
 
 ## Ours
 
 - `js/api.js`: replaces upstream `api.js`; talks to the Django endpoints
-  named on `#fpe-root`.
+  named on `#fpe-root`. Each save has a deadline (`timing`); `reconcile`
+  reads the draft back after one to tell a save that landed from one that
+  didn't.
 - `js/bdh-adapter.js`: converts between the BDH plan document and the
   Floorplan Studio project, and trims the library to the device types and
   the doors and windows a BDH plan can hold (`filterLibrary`,
   `filterBoundaries`). A door or window it can't place on a wall is
   refused with a message, never dropped.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
-  progress is finished first), device fields, icon picker.
+  progress is finished first), device fields, icon picker, the "retrying"
+  save status, and a Close that asks while any edit is unacknowledged.
 - `js/bdh-shell.js`: the editor frame (floor tabs, left rail, Floors window,
   trace photo, wall-screen marker, Snap menu, status bar, item toolbar). Its
   handle drags listen on the window, so a handle rebuilt mid-drag doesn't
@@ -114,8 +128,10 @@ and that this list and the manifest agree.
   project, Preview, Publish, the trace photo or any store change commits
   them first. A photo corner drag keeps the photo's aspect ratio and the
   grab offset; a press that doesn't move changes nothing. While an
-  outline is being drawn the coach says how to finish it and, on touch,
-  has Finish (live from the third corner) and Cancel.
+  outline is being drawn the coach says how to finish it, worded for touch
+  or mouse, and always has Finish (live from the third corner; until then
+  it says "Add at least 3 corners") and Cancel, kept apart from the
+  coach's own action button; it also says why an outline can't close.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer. The canvas stack has no margin

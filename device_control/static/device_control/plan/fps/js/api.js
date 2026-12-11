@@ -62,6 +62,10 @@ window.API = (function () {
     };
   }
 
+  /* BDH: a save that hasn't answered by its deadline is abandoned and
+   * marked `timeout`; whether it landed is for `reconcile` to find out. */
+  const timing = { saveDeadlineMs: 15000, retryBaseMs: 1000, retryMaxMs: 30000 };
+
   async function saveProject(project) {
     let doc;
     try {
@@ -77,18 +81,47 @@ window.API = (function () {
       return { savedAt: String(state.revision) };
     }
     let r;
+    const ac = new AbortController();
+    let late = false;
+    const timer = setTimeout(() => { late = true; ac.abort(); }, timing.saveDeadlineMs);
     try {
       r = await req(url('draftUrl'), {
-        method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }),
+        method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }), signal: ac.signal,
       });
     } catch (e) {
       e.doc = doc;  // the validator's paths point into this one, not the last saved
+      if (late) e.timeout = true;
       throw e;
+    } finally {
+      clearTimeout(timer);
     }
     state.doc = doc;
     state.revision = r.revision;
     state.status = r.status;
     return { savedAt: String(r.revision) };
+  }
+
+  /* Keys in a fixed order, so a document read back compares equal to the
+   * one sent whatever order the store keeps them in. */
+  function canon(v) {
+    if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+    if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
+    return JSON.stringify(v === undefined ? null : v);
+  }
+
+  /* After a save that timed out: did it land? Reads the draft back.
+   * 'resend' (the draft is still at our base), 'landed' (it holds what we
+   * sent; adopted as the new base) or 'stale' (someone else wrote it). */
+  async function reconcile(doc) {
+    const d = await req(url('draftUrl'), { signal: AbortSignal.timeout(timing.saveDeadlineMs) });
+    if (d.revision === state.revision) return 'resend';
+    if (canon(d.doc) === canon(doc)) {
+      state.doc = doc;
+      state.revision = d.revision;
+      if (d.status) state.status = d.status;
+      return 'landed';
+    }
+    return 'stale';
   }
 
   function unavailable(name) {
@@ -101,6 +134,8 @@ window.API = (function () {
     url,
     bootstrap,
     saveProject,
+    reconcile,
+    timing,
     clientId: () => 'bdh',
     project: unavailable('project'),
     entities: async () => {

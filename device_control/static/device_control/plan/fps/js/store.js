@@ -309,6 +309,9 @@ window.Store = (function () {
   function setTool(tool) {
     S.tool = tool;
     if (tool !== 'place') S.armed = null;
+    /* BDH: drawing an outline starts with nothing selected, so no key
+     * meant for the outline can reach a selected room. */
+    if (tool === 'poly' && (S.selection || S.multi.length)) { S.selection = null; S.multi = []; emit('selection'); }
     emit('tool');
   }
 

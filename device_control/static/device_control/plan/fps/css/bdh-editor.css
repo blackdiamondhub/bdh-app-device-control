@@ -79,6 +79,12 @@ body.insp-on .xinsp { display: flex; }
 .poly-close-ring { fill: color-mix(in srgb, var(--accent) 22%, transparent); stroke: var(--accent); stroke-width: 2px; vector-effect: non-scaling-stroke; pointer-events: none; }
 .handle.poly-pt { fill: var(--accent); stroke: #06121f; stroke-width: 2px; vector-effect: non-scaling-stroke; }
 .coach .pbtn:disabled { opacity: .45; cursor: default; }
+.coach.poly-coach { white-space: normal; width: max-content; max-width: calc(100% - 24px); }
+.coach.poly-coach > span:not(.poly-why) { flex: 1 1 auto; min-width: 0; }
+.coach.poly-coach > .pbtn { flex: none; }
+.coach .poly-why { flex: none; white-space: nowrap; font-size: 15px; color: var(--muted, #9fb0c4); }
+.coach.poly-coach { flex-wrap: wrap; }
+.coach .poly-why.bad { order: 10; flex: 1 1 100%; white-space: normal; color: #ff9b8f; }
 .xov { position: absolute; left: 0; right: 0; top: 0; bottom: 56px; pointer-events: none; }
 .xov > * { pointer-events: auto; }
 

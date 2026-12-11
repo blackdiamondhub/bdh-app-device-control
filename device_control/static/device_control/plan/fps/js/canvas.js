@@ -2345,7 +2345,37 @@ window.Canvas = (function () {
    *   - fewer than three corners never finish (and never vanish either).
    * Leaving the tool, the floor or the project drops the outline. */
   const POLY_HIT_PX = HIT_PX / 2;
-  let polyCursor = null, polyLastAt = -1e9;
+  /* A double press counts only on the same last corner (a few px of
+   * jitter), not on a new corner placed near it. */
+  const POLY_SAME_PX = 6;
+  let polyCursor = null, polyLastAt = -1e9, polyProblem = null;
+
+  /* The server's outline rule (schema._polygon_ok), on the whole inches the
+   * adapter will send: no corner twice, some area, no edge touching or
+   * crossing another. Returns why not, in words, or null. */
+  function outlineProblem(ptsFt) {
+    const p = ptsFt.map((q) => [Math.round(q[0] * 12), Math.round(q[1] * 12)]);
+    const n = p.length;
+    if (new Set(p.map((q) => q[0] + ',' + q[1])).size !== n) return 'Two corners are in the same place. Take one back with Backspace.';
+    const orient = (a, b, c) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+    const onSeg = (a, b, c) => Math.min(a[0], b[0]) <= c[0] && c[0] <= Math.max(a[0], b[0]) && Math.min(a[1], b[1]) <= c[1] && c[1] <= Math.max(a[1], b[1]);
+    const cross = (p1, p2, p3, p4) => {
+      const o1 = orient(p1, p2, p3), o2 = orient(p1, p2, p4), o3 = orient(p3, p4, p1), o4 = orient(p3, p4, p2);
+      if (o1 !== o2 && o3 !== o4) return true;
+      return (o1 === 0 && onSeg(p1, p2, p3)) || (o2 === 0 && onSeg(p1, p2, p4)) || (o3 === 0 && onSeg(p3, p4, p1)) || (o4 === 0 && onSeg(p3, p4, p2));
+    };
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        if ((j + 1) % n === i || (i + 1) % n === j) continue;
+        if (cross(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n])) return 'The outline crosses itself. Take corners back with Backspace and go round the room in order.';
+      }
+    }
+    // Checked after crossing: a symmetric bow-tie also sums to no area.
+    let area = 0;
+    for (let i = 0; i < n; i++) area += p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1];
+    if (area === 0) return 'The corners are all in a line. Add a corner off the line.';
+    return null;
+  }
 
   function polyPx(ev, p) {
     const r = svg.getBoundingClientRect(), z = S.view.zoom || 1, P = projector();
@@ -2365,13 +2395,16 @@ window.Canvas = (function () {
     if (!polyPts) polyPts = [];
     const n = polyPts.length;
     if (polyCanClose() && polyPx(ev, polyPts[0]) <= POLY_HIT_PX) { finishPoly(); return; }
-    if (n && polyPx(ev, polyPts[n - 1]) <= POLY_HIT_PX) {
+    if (n && polyPx(ev, polyPts[n - 1]) <= POLY_SAME_PX) {
       if (n >= 3 && ev.timeStamp - polyLastAt < 500) { finishPoly(); return; }
       polyLastAt = ev.timeStamp;
       return;
     }
+    // A press that snaps onto the last corner adds nothing either.
+    if (n && polyPts[n - 1][0] === ft.x && polyPts[n - 1][1] === ft.y) { polyLastAt = ev.timeStamp; return; }
     polyPts.push([ft.x, ft.y]);
     polyLastAt = ev.timeStamp;
+    polyProblem = null;
     polyCursor = { x: ft.x, y: ft.y, hot: false };
     drawPolyGhost(polyCursor);
     polyChanged();
@@ -2379,6 +2412,7 @@ window.Canvas = (function () {
   function popPolyPoint() {
     if (!polyPts || !polyPts.length) return false;
     polyPts.pop();
+    polyProblem = null;
     if (!polyPts.length) { polyPts = null; ghost(null); }
     else drawPolyGhost(polyCursor);
     polyChanged();
@@ -2393,10 +2427,13 @@ window.Canvas = (function () {
     const g = el('g', { 'pointer-events': 'none', 'data-poly-ghost': polyPts.length });
     g.appendChild(el('path', { d, class: 'ghost' }));
     const hot = !!(cursor && cursor.hot);
+    /* Touch has no hover to light the first corner up, so once the outline
+     * can close its 48 px target shows all the time there. */
+    const ring = hot || (polyCanClose() && touching());
     polyPts.forEach((p, i) => {
       const x = P.X(p[0]), y = P.Y(p[1]);
       if (i === 0) {
-        if (hot) g.appendChild(el('circle', { cx: x, cy: y, r: POLY_HIT_PX / z, class: 'poly-close-ring' }));
+        if (ring) g.appendChild(el('circle', { cx: x, cy: y, r: POLY_HIT_PX / z, class: 'poly-close-ring' }));
         g.appendChild(el('circle', { cx: x, cy: y, r: (hot ? 9 : 7) / z,
           class: 'handle poly-first' + (hot ? ' hot' : ''), 'data-poly-first': hot ? 'hot' : '' }));
       } else g.appendChild(el('circle', { cx: x, cy: y, r: 4 / z, class: 'handle poly-pt' }));
@@ -2407,6 +2444,11 @@ window.Canvas = (function () {
   function finishPoly() {
     if (!polyPts) return false;
     if (polyPts.length < 3) { toast('A room needs at least three corners.', true); return false; }
+    /* BDH: an outline the server would refuse stays open to fix, with the
+     * reason, before anything reaches the store or the undo stack. */
+    const problem = outlineProblem(polyPts.map((p) => [round4(p[0]), round4(p[1])]));
+    if (problem) { polyProblem = problem; toast(problem, true); polyChanged(); return false; }
+    polyProblem = null;
     const name = `Room ${(Store.floor().rooms || []).length + 1}`;
     const id = Store.newRoomId(name);
     const pts = polyPts.map((p) => [round4(p[0]), round4(p[1])]);
@@ -2428,7 +2470,7 @@ window.Canvas = (function () {
 
   function cancelPoly() {
     const had = !!polyPts;
-    polyPts = null; polyCursor = null;
+    polyPts = null; polyCursor = null; polyProblem = null;
     if (had) { ghost(null); drawSelection(); polyChanged(); }
   }
 
@@ -2730,6 +2772,8 @@ window.Canvas = (function () {
   }
 
   function deleteSelected(options = {}) {
+    /* BDH: never while an outline is being drawn (its keys are its own). */
+    if (S.tool === 'poly') return;
     if (S.selection?.kind === 'annotation') { NotesUI.remove(S.selection.id); return; }
     const attached = options.withNotes ? new Set((Store.floor()?.annotations || [])
       .filter(n => Annotations.anchor(Store.floor(), n.target, S.library)).map(n => n.id)) : null;
@@ -3113,7 +3157,7 @@ window.Canvas = (function () {
     locate: onScreen(locate), inspect: () => onInspect(),
     init, paint, fit: onScreen(fit), refit: onScreen(refit), zoomTo: onScreen(zoomTo), zoomStep: onScreen(zoomStep), deleteSelected: onScreen(deleteSelected),
     finishPoly, cancelPoly, drawSelection: onScreen(drawSelection), roomEdges,
-    popPolyPoint, polyCount: () => (polyPts ? polyPts.length : 0),
+    popPolyPoint, polyCount: () => (polyPts ? polyPts.length : 0), polyProblem: () => polyProblem,
     usingTouch: () => touching(),
     nudgeRotation: onScreen(nudgeRotation), nudgeSize: onScreen(nudgeSize), nudgePosition: onScreen(nudgePosition),
     duplicateSelected: onScreen(duplicateSelected), alignMulti: onScreen(alignMulti), nodeToEl,
