@@ -151,7 +151,7 @@ def api_draft(request):
         return JsonResponse({"error": "Send {base_revision, doc}"}, status=400)
     base = _int(body.get("base_revision"))
     try:
-        d = store.save_draft(body["doc"], base, request.user)
+        d = store.save_draft(body["doc"], base, request.user, fence=body.get("fence") is True)
     except schema.PlanInvalid as exc:
         return _invalid(exc)
     except store.Stale as exc:

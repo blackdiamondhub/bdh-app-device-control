@@ -73,8 +73,13 @@ def ensure_draft(user=None):
     return d
 
 
-def save_draft(doc, base_revision, user=None):
-    """Replace the draft. Raises PlanInvalid (nothing changes) or Stale."""
+def save_draft(doc, base_revision, user=None, fence=False):
+    """Replace the draft. Raises PlanInvalid (nothing changes) or Stale.
+
+    `fence` moves the revision even when the document is unchanged. The
+    editor sends it while an earlier save of its own is in doubt (timed
+    out, answer lost): with the revision moved, that save can no longer
+    land on top, because its base is gone."""
     schema.validate(doc, media_exists)
     with transaction.atomic():
         # Don't load the stored doc (up to 1 MB of JSON, several times that
@@ -83,7 +88,7 @@ def save_draft(doc, base_revision, user=None):
         current = d.revision if d else None
         if d is None or base_revision != current:
             raise Stale(current)
-        if Plan.objects.filter(pk=d.pk, doc=doc).exists():
+        if not fence and Plan.objects.filter(pk=d.pk, doc=doc).exists():
             # Nothing changed: keep the revision and the row as they are.
             return d
         d.doc = doc

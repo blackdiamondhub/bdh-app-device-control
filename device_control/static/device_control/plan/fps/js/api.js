@@ -75,6 +75,21 @@ window.API = (function () {
   let saveSeq = 0;
   const unknown = [];
   const forget = (id) => { while (unknown.length && unknown[0].id <= id) unknown.shift(); };
+  /* At most this many distinct payloads are kept: the oldest unresolved
+   * and the newest ones. A repeat of the same payload (a retry) is the same
+   * entry. One dropped from the middle that did land reads as a conflict
+   * (a reload), never as saved. */
+  const MAX_UNKNOWN = 3;
+  function remember(doc, meta) {
+    const key = canon(doc);
+    const i = unknown.findIndex((u) => u.key === key);
+    const entry = i >= 0 ? unknown.splice(i, 1)[0] : { key, doc };
+    entry.id = ++saveSeq;
+    entry.meta = meta || entry.meta || null;
+    unknown.push(entry);
+    while (unknown.length > MAX_UNKNOWN) unknown.splice(1, 1);
+    return entry;
+  }
 
   async function saveProject(project, _savedAt, meta) {
     let doc;
@@ -86,7 +101,12 @@ window.API = (function () {
       if (e instanceof BDHAdapter.Problem) { const err = new Error(e.message); err.status = 422; throw err; }
       throw e;
     }
-    if (state.doc && JSON.stringify(doc) === JSON.stringify(state.doc)) {
+    /* BDH: while a save of ours is in doubt (it may still land), a
+     * document equal to the base is NOT a no-op: the in-doubt save could
+     * commit on top of it. It is sent with `fence`, which moves the
+     * revision, so the in-doubt save can no longer land. */
+    const fence = unknown.length > 0;
+    if (!fence && state.doc && JSON.stringify(doc) === JSON.stringify(state.doc)) {
       // Nothing changed: don't write (a no-op save leaves the draft as it was).
       return { savedAt: String(state.revision) };
     }
@@ -94,22 +114,23 @@ window.API = (function () {
     const ac = new AbortController();
     let late = false;
     const timer = setTimeout(() => { late = true; ac.abort(); }, timing.saveDeadlineMs);
-    const entry = { id: ++saveSeq, key: canon(doc), doc, meta: meta || null };
-    unknown.push(entry);
+    const entry = remember(doc, meta);
     try {
-      r = await req(url('draftUrl'), {
-        method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }), signal: ac.signal,
-      });
+      const body = { base_revision: state.revision, doc };
+      if (fence) body.fence = true;
+      r = await req(url('draftUrl'), { method: 'PUT', body: JSON.stringify(body), signal: ac.signal });
     } catch (e) {
       e.doc = doc;  // the validator's paths point into this one, not the last saved
       e.saveId = entry.id;
       if (late) e.timeout = true;
       // A 4xx other than 409 was refused outright: it can't land later.
-      if (e.status && e.status < 500 && e.status !== 409) unknown.splice(unknown.indexOf(entry), 1);
+      if (e.status && e.status < 500 && e.status !== 409 && unknown.indexOf(entry) >= 0) unknown.splice(unknown.indexOf(entry), 1);
       throw e;
     } finally {
       clearTimeout(timer);
     }
+    // Acknowledged on our base: anything older of ours can no longer land
+    // (the revision moved, or this one was fenced).
     forget(entry.id);
     state.doc = doc;
     state.revision = r.revision;

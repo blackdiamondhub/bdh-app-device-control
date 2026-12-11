@@ -2407,6 +2407,31 @@ class AdapterRoundTripTests(TestCase):
         got = json.loads(out.stdout.strip().splitlines()[-1])
         self.assertEqual(got, {k: v[1] for k, v in cases.items()})
 
+    def test_a_fenced_save_moves_the_revision_even_when_unchanged(self):
+        """The editor fences a save while an earlier one of its own is in
+        doubt: the revision moves even for the same document, so the
+        in-doubt save (on the old base) can no longer land."""
+        doc = Doc().build()
+        d = store.ensure_draft()
+        first = store.save_draft(doc, d.revision)
+        fenced = store.save_draft(copy.deepcopy(doc), first.revision, fence=True)
+        self.assertNotEqual(fenced.revision, first.revision)
+        late = copy.deepcopy(doc)
+        late["rooms"][0]["name"] = "Late"
+        with self.assertRaises(store.Stale):
+            store.save_draft(late, first.revision)
+
+    def test_the_draft_api_passes_fence_through(self):
+        admin_client(self)
+        doc = Doc().build()
+        d = store.ensure_draft()
+        rev = store.save_draft(doc, d.revision).revision
+        for fence, moved in ((False, False), ("yes", False), (True, True)):
+            r = self.client.put(reverse("device_control_plan_draft"), json.dumps(
+                {"base_revision": rev, "doc": doc, "fence": fence}), content_type="application/json")
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertEqual(r.json()["revision"] != rev, moved, fence)
+            rev = r.json()["revision"]
     def test_unchanged_save_keeps_the_revision(self):
         """The server side of a no-op save: the same document doesn't move
         the draft revision or rewrite the row."""
@@ -5017,6 +5042,11 @@ class EditorBrowserTests(StaticLiveServerTestCase):
           }
           if (!(draft && o.method === 'PUT')) return real(url, o);
           if (n.lateDone) await n.lateDone;
+          if (n.fail502 > 0) {
+            n.fail502--;
+            n.puts.push({mode: 'fail502', names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
+            return new Response('{"error": "bad gateway"}', {status: 502, headers: {'Content-Type': 'application/json'}});
+          }
           const mode = n.mode;
           n.puts.push({mode, names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
           n.mode = 'pass';
@@ -5188,6 +5218,116 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self._rename("Den after " + mode)
                 self._settled(timeout=10)
                 self.assertEqual(self._draft_names(), ["Den after " + mode])
+    def test_undo_to_the_saved_plan_waits_for_a_save_in_doubt(self):
+        """Reviewer: save A timed out, the user undid back to the saved plan,
+        the read-back still showed the old revision, then A committed. The
+        editor took the undo for a no-op, said Saved and dropped the leave
+        guard, and the server kept the undone move. While a save of ours is
+        in doubt nothing is a no-op: the server must end on the undone plan,
+        and the guard stays up until it does."""
+        self._open_one_room()
+        b = self.browser
+        # One save first, so the base is the adapter's own output and the
+        # undo below is byte-for-byte the saved document.
+        self._rename("Den saved")
+        self._settled()
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 400 }")
+        b.execute_script(self.NET_JS, "late")
+        self._rename("Den moved")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 5).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 1)
+        b.execute_script("Store.undo()")
+        self.assertEqual(self._save_state()["names"], ["Den saved"])
+        self.assertTrue(b.execute_script(
+            "return JSON.stringify(BDHAdapter.fromFps(Store.S.project, API.state.doc, {})) === JSON.stringify(API.state.doc)"),
+            "the undo isn't the saved document, so this doesn't test the no-op path")
+        end = time.time() + 20
+        while time.time() < end:
+            s = self._save_state()
+            if not s["unsaved"]:
+                self.assertEqual(self._draft_names(), ["Den saved"],
+                                 "the guard dropped while the server held the undone move: %r" % s)
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("never settled: %r" % self._save_state())
+        time.sleep(2)   # anything still in doubt would have landed by now
+        s = self._save_state()
+        self.assertEqual(s["lateStatus"], 200, "A never committed, so the case wasn't exercised: %r" % s)
+        self.assertEqual(self._draft_names(), ["Den saved"], "the server kept the undone move: %r" % s)
+        self.assertFalse(s["unsaved"], s)
+        self.assertEqual(s["state"], "clean", s)
+        self.assertIsNone(s["banner"], s)
+        self.assertEqual(b.execute_script("return API.unknownSaves().length"), 0)
+
+    def test_repeated_failures_keep_a_bounded_record(self):
+        """Reviewer: thirty 502s left thirty copies of the payload. A retry of
+        the same payload is the same entry and at most a few distinct ones
+        are kept; the final save still lands."""
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.retryBaseMs = 20; API.timing.retryMaxMs = 40 }")
+        b.execute_script(self.NET_JS, "pass")
+        b.execute_script("""
+            window.__net.fail502 = 30; window.__maxUnknown = 0;
+            window.__sampler = setInterval(() => {
+              window.__maxUnknown = Math.max(window.__maxUnknown, API.unknownSaves().length);
+            }, 5);""")
+        last = None
+        for k in range(8):
+            last = "Den %d" % k
+            self._rename(last)
+            time.sleep(0.25)
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 20).until(lambda br: br.execute_script("return window.__net.fail502") == 0)
+        self._settled(timeout=20)
+        s = self._save_state()
+        mx = b.execute_script("clearInterval(window.__sampler); return window.__maxUnknown")
+        self.assertGreaterEqual(len([p for p in s["puts"] if p["mode"] == "fail502"]), 30, s)
+        self.assertLessEqual(mx, 3, "%d payloads were kept for retries" % mx)
+        self.assertEqual(b.execute_script("return API.unknownSaves().length"), 0)
+        self.assertEqual(self._draft_names(), [last], s)
+        self.assertFalse(s["unsaved"], s)
+
+    def test_a_save_the_server_refuses_keeps_the_work_and_undo_recovers(self):
+        """A plan the editor lets through but the server refuses (here a
+        room of 210 corners; the limit is 200): a plain message, the work
+        kept and still dirty, and Undo saves again."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        b.execute_script(self.NET_JS, "pass")
+        b.execute_script("""
+            window.__toasts = [];
+            const t = Panels.toast;
+            Panels.toast = (m, e) => { window.__toasts.push(String(m)); return t(m, e); };
+            const pts = [];
+            for (let i = 0; i < 210; i++) {
+              const a = 2 * Math.PI * i / 210;
+              pts.push([Math.round((40 + 30 * Math.cos(a)) * 1000) / 1000, Math.round((40 + 30 * Math.sin(a)) * 1000) / 1000]);
+            }
+            Store.mutate(() => { Store.floor().rooms.push({
+              id: 'round', name: 'Round', shape: 'poly', rect: null, points: pts, floor: 'default',
+              outdoor: false, noLabel: false, chip_at: null, chip_rotate: 0, part_of: null}); }, 'draw shape');""")
+        WebDriverWait(b, 10).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "error")
+        s = self._save_state()
+        self.assertIn(400, s["statuses"], s)
+        toasts = b.execute_script("return window.__toasts")
+        said = [t for t in toasts if t.startswith("Not saved")]
+        self.assertTrue(said, "no message for the refused save: %r" % toasts)
+        self.assertNotRegex(said[-1], r"\$\.|\[object|undefined", said[-1])
+        self.assertEqual(s["names"], ["Den", "Round"], "the local work was dropped: %r" % s)
+        self.assertTrue(s["unsaved"] and s["dirty"], s)
+        self.assertEqual(self._draft_names(), ["Den"])
+        b.execute_script("Store.undo()")
+        self._settled(timeout=10)
+        self._rename("Den after")
+        self._settled(timeout=10)
+        s = self._save_state()
+        self.assertEqual(self._draft_names(), ["Den after"], s)
+        self.assertFalse(s["unsaved"], s)
+        self.assertEqual(s["state"], "clean", s)
+
     def test_close_and_leaving_wait_for_the_save_to_be_acknowledged(self):
         """Reviewer: Close didn't warn while a save was in flight (the
         indicator reads Saving…, not dirty). Close and leaving the page are

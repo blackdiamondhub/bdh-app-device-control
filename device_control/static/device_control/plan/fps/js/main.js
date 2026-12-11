@@ -23,6 +23,10 @@
    * Kept apart from the indicator: edits after it stay local, with no
    * saves, until the page is reloaded. */
   let conflict = false;
+  /* BDH: a save of ours whose outcome is unknown (it may still land). The
+   * editor is not clean while one is: the next save goes fenced (api.js)
+   * so that it can't. */
+  const inDoubt = () => !!(API.unknownSaves && API.unknownSaves().length);
   if (window.Canvas && Canvas.onRelease) Canvas.onRelease(() => { if (saveHeld) { saveHeld = false; save(); } });
 
   /* ---------- saving, and saying so ----------
@@ -125,7 +129,7 @@
       failures = 0;
       if (upTo > ackSeq) ackSeq = upTo;
       ok = true;
-      if (editSeq === ackSeq) markSaved(true);
+      if (editSeq === ackSeq && !inDoubt()) markSaved(true);
       else { savedAt = new Date(); setSaveState('dirty'); }
     };
     /* BDH: the draft was written since our base. If it holds a payload of
@@ -187,14 +191,14 @@
       inFlight = false;
       const wanted = again;
       again = false;
-      if (ok && !conflict && editSeq !== ackSeq) { if (wanted) save(); else scheduleSave(); }
+      if (ok && !conflict && (editSeq !== ackSeq || inDoubt())) { if (wanted) save(); else scheduleSave(); }
     }
   }
 
   /* BDH: an edit the server hasn't acknowledged yet, whatever the
    * indicator says (it reads "Saving…", not dirty, while one is in flight).
    * Close and leaving the page are guarded by this. */
-  function unsaved() { return editSeq !== ackSeq; }
+  function unsaved() { return editSeq !== ackSeq || inDoubt(); }
 
   async function loadStates() {
     try {
