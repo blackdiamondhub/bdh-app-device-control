@@ -66,7 +66,17 @@ window.API = (function () {
    * marked `timeout`; whether it landed is for `reconcile` to find out. */
   const timing = { saveDeadlineMs: 15000, retryBaseMs: 1000, retryMaxMs: 30000 };
 
-  async function saveProject(project) {
+  /* BDH: every payload sent gets a client save id and is kept here, with
+   * its canonical form, until a later save is acknowledged. A payload
+   * whose request failed or timed out may still be committed later (a
+   * slow server finishing after the deadline, an answer lost on the way
+   * back), so a 409 or a read-back is checked against all of them before
+   * it is called a conflict. */
+  let saveSeq = 0;
+  const unknown = [];
+  const forget = (id) => { while (unknown.length && unknown[0].id <= id) unknown.shift(); };
+
+  async function saveProject(project, _savedAt, meta) {
     let doc;
     try {
       const ents = (window.Store && Store.S && Store.S.entities) || [];
@@ -84,21 +94,27 @@ window.API = (function () {
     const ac = new AbortController();
     let late = false;
     const timer = setTimeout(() => { late = true; ac.abort(); }, timing.saveDeadlineMs);
+    const entry = { id: ++saveSeq, key: canon(doc), doc, meta: meta || null };
+    unknown.push(entry);
     try {
       r = await req(url('draftUrl'), {
         method: 'PUT', body: JSON.stringify({ base_revision: state.revision, doc }), signal: ac.signal,
       });
     } catch (e) {
       e.doc = doc;  // the validator's paths point into this one, not the last saved
+      e.saveId = entry.id;
       if (late) e.timeout = true;
+      // A 4xx other than 409 was refused outright: it can't land later.
+      if (e.status && e.status < 500 && e.status !== 409) unknown.splice(unknown.indexOf(entry), 1);
       throw e;
     } finally {
       clearTimeout(timer);
     }
+    forget(entry.id);
     state.doc = doc;
     state.revision = r.revision;
     state.status = r.status;
-    return { savedAt: String(r.revision) };
+    return { savedAt: String(r.revision), saveId: entry.id };
   }
 
   /* Keys in a fixed order, so a document read back compares equal to the
@@ -109,19 +125,27 @@ window.API = (function () {
     return JSON.stringify(v === undefined ? null : v);
   }
 
-  /* After a save that timed out: did it land? Reads the draft back.
-   * 'resend' (the draft is still at our base), 'landed' (it holds what we
-   * sent; adopted as the new base) or 'stale' (someone else wrote it). */
-  async function reconcile(doc) {
+  /* After a save that timed out, or any 409: whose is the draft? Reads it
+   * back. 'resend' (still at our base: nothing of ours landed yet),
+   * 'landed' (it holds a payload this editor sent; adopted as the new
+   * base, with that payload's `meta`) or 'stale' (someone else wrote it).
+   * The comparison is on the whole document in canonical form, so it is
+   * exact: if the server holds what we sent, building on it is right
+   * whoever wrote it. */
+  async function reconcile() {
     const d = await req(url('draftUrl'), { signal: AbortSignal.timeout(timing.saveDeadlineMs) });
-    if (d.revision === state.revision) return 'resend';
-    if (canon(d.doc) === canon(doc)) {
-      state.doc = doc;
+    if (d.revision === state.revision) return { verdict: 'resend' };
+    const key = canon(d.doc);
+    for (let i = unknown.length - 1; i >= 0; i--) {
+      const u = unknown[i];
+      if (u.key !== key) continue;
+      forget(u.id);
+      state.doc = u.doc;
       state.revision = d.revision;
       if (d.status) state.status = d.status;
-      return 'landed';
+      return { verdict: 'landed', saveId: u.id, meta: u.meta };
     }
-    return 'stale';
+    return { verdict: 'stale' };
   }
 
   function unavailable(name) {
@@ -136,6 +160,7 @@ window.API = (function () {
     saveProject,
     reconcile,
     timing,
+    unknownSaves: () => unknown.map((u) => u.id),
     clientId: () => 'bdh',
     project: unavailable('project'),
     entities: async () => {

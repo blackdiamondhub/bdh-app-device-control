@@ -2350,33 +2350,35 @@ window.Canvas = (function () {
   const POLY_SAME_PX = 6;
   let polyCursor = null, polyLastAt = -1e9, polyProblem = null;
 
-  /* The server's outline rule (schema._polygon_ok), on the whole inches the
-   * adapter will send: no corner twice, some area, no edge touching or
-   * crossing another. Returns why not, in words, or null. */
-  function outlineProblem(ptsFt) {
-    const p = ptsFt.map((q) => [Math.round(q[0] * 12), Math.round(q[1] * 12)]);
-    const n = p.length;
-    if (new Set(p.map((q) => q[0] + ',' + q[1])).size !== n) return 'Two corners are in the same place. Take one back with Backspace.';
-    const orient = (a, b, c) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
-    const onSeg = (a, b, c) => Math.min(a[0], b[0]) <= c[0] && c[0] <= Math.max(a[0], b[0]) && Math.min(a[1], b[1]) <= c[1] && c[1] <= Math.max(a[1], b[1]);
-    const cross = (p1, p2, p3, p4) => {
-      const o1 = orient(p1, p2, p3), o2 = orient(p1, p2, p4), o3 = orient(p3, p4, p1), o4 = orient(p3, p4, p2);
-      if (o1 !== o2 && o3 !== o4) return true;
-      return (o1 === 0 && onSeg(p1, p2, p3)) || (o2 === 0 && onSeg(p1, p2, p4)) || (o3 === 0 && onSeg(p3, p4, p1)) || (o4 === 0 && onSeg(p3, p4, p2));
-    };
-    for (let i = 0; i < n; i++) {
-      for (let j = i + 1; j < n; j++) {
-        if ((j + 1) % n === i || (i + 1) % n === j) continue;
-        if (cross(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n])) return 'The outline crosses itself. Take corners back with Backspace and go round the room in order.';
-      }
-    }
-    // Checked after crossing: a symmetric bow-tie also sums to no area.
-    let area = 0;
-    for (let i = 0; i < n; i++) area += p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1];
-    if (area === 0) return 'The corners are all in a line. Add a corner off the line.';
-    return null;
+  /* Whether a new room with these corners would save, in words, or null.
+   * The outline goes through the adapter's own conversion (corners within
+   * 2 in merged, rounded to the inch, walls split where they meet other
+   * rooms) and the server's outline rule (schema._polygon_ok) on the
+   * result, so the editor can't accept what the save would refuse. */
+  const OUTLINE_WORDS = {
+    duplicate: 'Two corners are in the same place, or too close together to keep apart. Take one back with Backspace.',
+    area: 'The corners are all in a line. Add a corner off the line.',
+    cross: 'The outline crosses itself. Take corners back with Backspace and go round the room in order.',
+    other: 'This outline would cut into the room next to it. Take corners back with Backspace and keep to its walls.',
+  };
+  function outlineProblem(room) {
+    // Its own corners first, for the plainest reason (three in a line also
+    // reuse a wall once converted, which would read as "crosses itself").
+    const own = BDHAdapter.loopProblem(room.points.map((q) => [Math.round(q[0] * 12), Math.round(q[1] * 12)]));
+    if (own) return OUTLINE_WORDS[own];
+    if (!window.API || !API.state || !API.state.doc) return null;
+    const fl = Store.floor();
+    const trial = JSON.parse(JSON.stringify(S.project));
+    const tf = trial.floors.find((f) => f.id === fl.id);
+    if (!tf) return null;
+    tf.rooms = (tf.rooms || []).concat([room]);
+    const res = BDHAdapter.checkRoom(trial, API.state.doc, fl.id, room.id);
+    if (!res) return null;
+    // A problem the plan already had isn't this outline's doing.
+    if (BDHAdapter.checkRoom(S.project, API.state.doc, fl.id, room.id)) return null;
+    if (res.message) return res.message.replace(/^"[^"]*" is too small to save\.$/, OUTLINE_WORDS.duplicate);
+    return res.mine ? OUTLINE_WORDS[res.kind] : OUTLINE_WORDS.other;
   }
-
   function polyPx(ev, p) {
     const r = svg.getBoundingClientRect(), z = S.view.zoom || 1, P = projector();
     return Math.hypot(r.left + P.X(p[0]) * z - ev.clientX, r.top + P.Y(p[1]) * z - ev.clientY);
@@ -2446,23 +2448,22 @@ window.Canvas = (function () {
     if (polyPts.length < 3) { toast('A room needs at least three corners.', true); return false; }
     /* BDH: an outline the server would refuse stays open to fix, with the
      * reason, before anything reaches the store or the undo stack. */
-    const problem = outlineProblem(polyPts.map((p) => [round4(p[0]), round4(p[1])]));
-    if (problem) { polyProblem = problem; toast(problem, true); polyChanged(); return false; }
-    polyProblem = null;
     const name = `Room ${(Store.floor().rooms || []).length + 1}`;
     const id = Store.newRoomId(name);
     const pts = polyPts.map((p) => [round4(p[0]), round4(p[1])]);
+    const room = {
+      id, name, _autoId: true, shape: 'poly', rect: null, points: pts,
+      floor: 'default', outdoor: false, noLabel: false,
+      chip_at: null, chip_rotate: 0, part_of: null,
+    };
+    const problem = outlineProblem(room);
+    if (problem) { polyProblem = problem; toast(problem, true); polyChanged(); return false; }
+    polyProblem = null;
     polyPts = null;
     polyCursor = null;
     ghost(null);
     polyChanged();
-    Store.mutate(() => {
-      Store.floor().rooms.push({
-        id, name, _autoId: true, shape: 'poly', rect: null, points: pts,
-        floor: 'default', outdoor: false, noLabel: false,
-        chip_at: null, chip_rotate: 0, part_of: null,
-      });
-    }, 'draw shape');
+    Store.mutate(() => { Store.floor().rooms.push(room); }, 'draw shape');
     Store.select('room', id);
     Store.setTool('select');
     return true;
@@ -3157,7 +3158,7 @@ window.Canvas = (function () {
     locate: onScreen(locate), inspect: () => onInspect(),
     init, paint, fit: onScreen(fit), refit: onScreen(refit), zoomTo: onScreen(zoomTo), zoomStep: onScreen(zoomStep), deleteSelected: onScreen(deleteSelected),
     finishPoly, cancelPoly, drawSelection: onScreen(drawSelection), roomEdges,
-    popPolyPoint, polyCount: () => (polyPts ? polyPts.length : 0), polyProblem: () => polyProblem,
+    popPolyPoint, polyCount: () => (polyPts ? polyPts.length : 0), polyPoints: () => (polyPts ? polyPts.map((p) => p.slice()) : []), polyProblem: () => polyProblem,
     usingTouch: () => touching(),
     nudgeRotation: onScreen(nudgeRotation), nudgeSize: onScreen(nudgeSize), nudgePosition: onScreen(nudgePosition),
     duplicateSelected: onScreen(duplicateSelected), alignMulti: onScreen(alignMulti), nodeToEl,

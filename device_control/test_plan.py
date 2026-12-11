@@ -2379,6 +2379,34 @@ class AdapterRoundTripTests(TestCase):
         self.assertIn(lid, store.guest_devices(saved))
         self.assertIn("light.moved_lamp", store.floor_off_targets(saved, p.floor))
         self.assertNotIn("light.moved_lamp", store.floor_off_targets(saved, p.floor2))
+
+    def test_the_outline_check_refuses_what_the_save_would(self):
+        """The editor's outline check (loopProblem, on inches after the
+        adapter's corner merge) names duplicate, zero-area and crossing
+        outlines, and passes an ordinary room."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed")
+        cases = {
+            "square": ([[0, 0], [120, 0], [120, 120], [0, 120]], None),
+            "collinear": ([[0, 0], [60, 0], [120, 0]], "area"),
+            "duplicate": ([[0, 0], [120, 0], [120, 0], [0, 120]], "duplicate"),
+            "bow-tie": ([[0, 0], [120, 120], [120, 0], [0, 120]], "cross"),
+        }
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const out = {};"
+            "for (const k in cases) out[k] = window.BDHAdapter.loopProblem(cases[k][0]);"
+            "console.log(JSON.stringify(out));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS],
+                             input=json.dumps(cases), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(got, {k: v[1] for k, v in cases.items()})
+
     def test_unchanged_save_keeps_the_revision(self):
         """The server side of a no-op save: the same document doesn't move
         the draft revision or rewrite the row."""
@@ -4850,6 +4878,55 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self._settled()
         self.assertEqual(store.draft().doc["rooms"], [], "a refused outline reached the draft")
 
+    def test_an_outline_the_adapter_would_merge_is_refused(self):
+        """Reviewer: the editor's check worked on the corners as drawn, but
+        the save merges corners within 2 in first, so the triangle (0,0),
+        (1 in,0), (0,4 ft) made a room and an undo step that then couldn't
+        save. The check runs the adapter's own conversion: it's refused in
+        the editor and stays editable."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_empty_1440()
+        b = self.browser
+        b.execute_script("Store.S.view.snap = false")
+        try:
+            s0 = self._start_poly()
+            a, c = self._poly_pt(5, 5), self._poly_pt(5, 9)
+            for x, y in ((a["x"], a["y"]), (c["x"], c["y"])):
+                self._click(x, y)
+                time.sleep(0.6)
+            # One screen pixel right of the first corner: about an inch at 59%.
+            self._click(a["x"] + 1, a["y"])
+            time.sleep(0.6)
+            pts = b.execute_script("return Canvas.polyPoints ? Canvas.polyPoints() : null")
+            if pts is not None:
+                inches = [(round(x * 12), round(y * 12)) for x, y in pts]
+                self.assertEqual(len(inches), 3, inches)
+                self.assertTrue(0 < inches[2][0] - inches[0][0] <= 2 and inches[2][1] == inches[0][1],
+                                "the third corner isn't 1-2 in from the first: %r" % inches)
+            self._key("Enter", "Enter", 13)
+            time.sleep(0.5)
+            s = self._poly_state()
+            self.assertEqual((s["tool"], s["n"], len(s["rooms"]), s["undo"]), ("poly", 3, len(s0["rooms"]), s0["undo"]),
+                             "an outline the save would refuse was closed: %r" % s)
+            self.assertIn("too close together", s["problem"] or "", s)
+            self._settled()
+            self.assertEqual(store.draft().doc["rooms"], [])
+            # Still editable: take the corner back, put it somewhere sensible.
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.3)
+            self.assertEqual(self._poly_state()["n"], 2)
+            p = self._poly_pt(9, 5)
+            self._click(p["x"], p["y"])
+            time.sleep(0.6)
+            self._key("Enter", "Enter", 13)
+            WebDriverWait(b, 5).until(lambda br: br.execute_script("return Store.S.tool") == "select")
+            s = self._poly_state()
+            self.assertEqual((len(s["rooms"]), s["undo"]), (len(s0["rooms"]) + 1, s0["undo"] + 1), s)
+            self._settled()
+            self.assertEqual(len(store.draft().doc["rooms"]), 1, "the fixed outline didn't save")
+        finally:
+            b.execute_script("Store.S.view.snap = true")
+
     def test_a_new_corner_near_the_last_one_is_not_a_double_press(self):
         """Reviewer: a new corner 20 px from the last one, within 500 ms,
         finished the room. A double press counts only on the same last
@@ -4931,8 +5008,15 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         window.fetch = async (url, o) => {
           o = o || {};
           const draft = String(url) === API.url('draftUrl');
-          if (draft && (o.method || 'GET') === 'GET') n.gets++;
+          if (draft && (o.method || 'GET') === 'GET') {
+            n.gets++;
+            const res = await real(url, o);
+            // 'late': the held save commits only now, after this read-back.
+            if (n.late) { const l = n.late; n.late = null; n.lateDone = real(url, l).then((r) => { n.lateStatus = r.status; }); }
+            return res;
+          }
           if (!(draft && o.method === 'PUT')) return real(url, o);
+          if (n.lateDone) await n.lateDone;
           const mode = n.mode;
           n.puts.push({mode, names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
           n.mode = 'pass';
@@ -4941,10 +5025,13 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             return new Response('{"error": "bad gateway"}', {status: 502, headers: {'Content-Type': 'application/json'}});
           }
           if (mode === 'neterr') { await new Promise((r) => setTimeout(r, n.slowMs)); throw new TypeError('Failed to fetch'); }
-          if (mode === '409') return new Response('{"error": "stale"}', {status: 409, headers: {'Content-Type': 'application/json'}});
           if (mode === 'stall-landed') { await real(url, Object.assign({}, o, {signal: undefined})); return hang(o); }
           if (mode === 'stall-lost') return hang(o);
-          return real(url, o);
+          if (mode === 'late') { n.late = Object.assign({}, o, {signal: undefined}); return hang(o); }
+          if (mode === 'lost-answer') { await real(url, Object.assign({}, o, {signal: undefined})); throw new TypeError('Failed to fetch'); }
+          const res = await real(url, o);
+          n.statuses = (n.statuses || []).concat([res.status]);
+          return res;
         };
     """
     SAVE_JS = """
@@ -4953,6 +5040,8 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 unsaved: !!(window.FPSMain && FPSMain.unsaved && FPSMain.unsaved()),
                 status: st ? st.textContent : null, puts: window.__net ? window.__net.puts : [],
                 gets: window.__net ? window.__net.gets : 0,
+                statuses: window.__net ? (window.__net.statuses || []) : [],
+                lateStatus: window.__net ? (window.__net.lateStatus || null) : null,
                 banner: (document.querySelector('#xov .banner') || {}).textContent || null,
                 names: Store.floor().rooms.map((r) => r.name)};
     """
@@ -5031,24 +5120,74 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self._settled(timeout=10)
             self.assertEqual(self._draft_names(), ["Den after"])
 
-    def test_a_conflict_is_never_retried(self):
-        """A 409 (the draft was changed elsewhere) is never retried: the
-        reload banner shows and the local work stays."""
+    def _elsewhere(self, name):
+        """Another editor (a second tab, an assistant) writes the draft."""
+        d = store.draft()
+        doc = json.loads(json.dumps(d.doc))
+        doc["rooms"][0]["name"] = name
+        store.save_draft(doc, d.revision)
+
+    def test_a_real_conflict_is_never_retried_and_stops_autosave(self):
+        """A 409 for a draft someone else wrote is a conflict: never retried,
+        the reload banner shows and the local work stays. Reviewer: an edit
+        after it started autosave again. Further edits stay local, with no
+        requests, until a reload."""
+        from selenium.webdriver.support.ui import WebDriverWait
         self._open_one_room()
         b = self.browser
         b.execute_script("if (API.timing) { API.timing.retryBaseMs = 300 }")
-        b.execute_script(self.NET_JS, "409")
+        b.execute_script(self.NET_JS, "pass")
+        self._elsewhere("Den elsewhere")
         self._rename("Den here")
-        from selenium.webdriver.support.ui import WebDriverWait
         WebDriverWait(b, 5).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "stale")
         time.sleep(3)
         s = self._save_state()
-        self.assertEqual(len(s["puts"]), 1, "a 409 was sent again: %r" % s)
+        self.assertEqual(len(s["puts"]), 1, "a conflict was sent again: %r" % s)
         self.assertIn("changed in another window", s["banner"] or "", s)
         self.assertEqual(s["names"], ["Den here"], "the local work was dropped: %r" % s)
-        self.assertEqual(self._draft_names(), ["Den"], s)
+        self.assertEqual(self._draft_names(), ["Den elsewhere"], s)
         self.assertTrue(s["unsaved"], s)
+        with self.subTest(after="an edit after the conflict"):
+            self._rename("Den again")
+            time.sleep(2.5)   # well past the 600 ms debounce and the retry base
+            s = self._save_state()
+            self.assertEqual(len(s["puts"]), 1, "an edit after a conflict sent a save: %r" % s)
+            self.assertEqual(s["state"], "stale", s)
+            self.assertEqual(s["names"], ["Den again"], s)
+            self.assertEqual(self._draft_names(), ["Den elsewhere"], s)
+            blocked = b.execute_script(
+                "const ev = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(ev); return ev.defaultPrevented")
+            self.assertTrue(blocked, "leaving after a conflict isn't guarded")
 
+    def test_a_late_commit_of_our_own_save_is_not_a_conflict(self):
+        """Reviewer: save A timed out, the read-back still showed the old
+        revision, then A committed, and the next save got a 409 that was
+        reported as a conflict. A 409 is checked against every payload this
+        editor sent whose outcome it never heard: if the draft holds one,
+        it's ours, and the latest edit is sent on top of it."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 400 }")
+        for mode, how in (("late", "commits after the read-back"), ("lost-answer", "answer lost")):
+            with self.subTest(save=how):
+                b.execute_script(self.NET_JS, mode)
+                first, latest = "Den %s 1" % mode, "Den %s 2" % mode
+                self._rename(first)
+                WebDriverWait(b, 5).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 1)
+                self._rename(latest)   # made while A's outcome is unknown
+                self._settled(timeout=20)
+                s = self._save_state()
+                self.assertIsNone(s["banner"], "our own late save was taken for a conflict: %r" % s)
+                self.assertEqual(self._draft_names(), [latest], "the latest edit wasn't saved on top: %r" % s)
+                self.assertFalse(s["unsaved"], s)
+                self.assertIn(409, s["statuses"], "the case didn't produce the 409 it is about: %r" % s)
+                if mode == "late":
+                    self.assertEqual(s["lateStatus"], 200, "A never committed: %r" % s)
+                # Still saving normally afterwards.
+                self._rename("Den after " + mode)
+                self._settled(timeout=10)
+                self.assertEqual(self._draft_names(), ["Den after " + mode])
     def test_close_and_leaving_wait_for_the_save_to_be_acknowledged(self):
         """Reviewer: Close didn't warn while a save was in flight (the
         indicator reads Saving…, not dirty). Close and leaving the page are

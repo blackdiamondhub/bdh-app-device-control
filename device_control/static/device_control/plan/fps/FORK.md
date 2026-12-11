@@ -35,7 +35,11 @@ and that this list and the manifest agree.
   A save that fails (network error, 5xx, or no answer by its deadline)
   keeps the work, shows "Draft not saved — retrying" and retries with
   backoff; after a deadline the draft is read back first, so a save that
-  landed isn't sent twice. A 409 is never retried. Leaving the page is
+  landed isn't sent twice. A 409 is checked the same way against every
+  payload whose outcome is unknown (a save that committed late or lost its
+  answer is ours, and the latest edit goes on top); only a real mismatch is
+  a conflict, which is never retried and stops autosave until a reload.
+  Leaving the page is
   guarded until the latest edit has been acknowledged (`unsaved()`), not
   just while the dirty indicator shows.
   Delete/Backspace while drawing an outline removes its last corner and
@@ -76,7 +80,9 @@ and that this list and the manifest agree.
   new corner placed close by is added. Backspace takes back the last corner
   while drawing. An outline the server would refuse (two corners in the
   same place after rounding to the inch, no area, edges crossing) isn't
-  closed: it stays open and the coach says why.
+  closed: it stays open and the coach says why. The check runs the
+  adapter's own conversion (`BDHAdapter.checkRoom`), so it sees the outline
+  the save would send.
   Openings keep their order from the wall's start corner, so a wall that
   turns past vertical doesn't swap them. The board is the content (or the
   empty floor's patch) with a pane-sized margin on every side and the grid
@@ -110,14 +116,15 @@ and that this list and the manifest agree.
 ## Ours
 
 - `js/api.js`: replaces upstream `api.js`; talks to the Django endpoints
-  named on `#fpe-root`. Each save has a deadline (`timing`); `reconcile`
-  reads the draft back after one to tell a save that landed from one that
-  didn't.
+  named on `#fpe-root`. Each save has a deadline (`timing`) and a client
+  save id; `reconcile` reads the draft back after a deadline or a 409 and
+  compares it with every payload whose outcome is unknown.
 - `js/bdh-adapter.js`: converts between the BDH plan document and the
   Floorplan Studio project, and trims the library to the device types and
   the doors and windows a BDH plan can hold (`filterLibrary`,
   `filterBoundaries`). A door or window it can't place on a wall is
-  refused with a message, never dropped.
+  refused with a message, never dropped. `checkRoom` runs the conversion
+  and the server's outline rule for the editor.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
   progress is finished first), device fields, icon picker, the "retrying"
   save status, and a Close that asks while any edit is unacknowledged.
