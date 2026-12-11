@@ -659,11 +659,17 @@ window.Canvas = (function () {
       ov.appendChild(el('path', { d, class: 'sel-outline' }));
       // Vertex handles: a rect room exposes its four corners, a polygon every
       // point. Dragging either edits the room in place.
-      const g = el('g', { 'pointer-events': 'all' });
+      /* BDH: squares like the trace photo's corners, 15 px on screen at any
+       * zoom, grabbed by the usual 48 px target (they were 11 px circles
+       * that shrank with the zoom). */
+      const g = el('g', { 'pointer-events': 'all', class: 'vertex-handle' });
+      const vs = 15 / (S.view.zoom || 1);
       pts.forEach((p, i) => {
-        const h = el('circle', { cx: P.X(p[0]), cy: P.Y(p[1]), r: 5.5, class: 'handle' });
-        h.dataset.vertex = i;
-        g.appendChild(h);
+        const x = P.X(p[0]), y = P.Y(p[1]);
+        const hit = hitBox(g, x, y, 'cursor:nwse-resize');
+        hit.dataset.vertex = i;
+        g.appendChild(el('rect', { x: x - vs / 2, y: y - vs / 2, width: vs, height: vs, rx: vs / 5,
+          class: 'handle vertex', 'pointer-events': 'none', 'data-vertex-mark': i }));
       });
       ov.appendChild(g);
     } else {
@@ -1600,6 +1606,7 @@ window.Canvas = (function () {
       const room = Store.selected();
       drag = { mode: 'vertex', index: +target.dataset.vertex, room: room.id, before: Store.clone(room),
         walls: wallOpenings(Store.floor(), room), lastOk: PlanScene.roomPoints(room)[+target.dataset.vertex].slice() };
+      drag.grab = [drag.lastOk[0] - raw.x, drag.lastOk[1] - raw.y];
       drag.ops = drag.walls;
       try { svg.setPointerCapture(ev.pointerId); } catch {}
       return;
@@ -1933,7 +1940,12 @@ window.Canvas = (function () {
        * its own; Shift holds it to one axis. The latch (applyLock's corner
        * mode) caught whichever way the first few pixels went, so a diagonal
        * resize went down or left but not both, or was forced onto 45°. */
-      const locked = applyLock(drag, ft.x - start[0], ft.y - start[1], ev, start, true);
+      /* BDH: by how far the pointer went from where it grabbed the handle,
+       * so a press anywhere on the 48 px target doesn't jump the corner to
+       * the pointer; snapped on each axis. */
+      const g = drag.grab || [0, 0];
+      const at = { x: Store.snap(raw.x + g[0]), y: Store.snap(raw.y + g[1]) };
+      const locked = applyLock(drag, at.x - start[0], at.y - start[1], ev, start, true);
       pts[drag.index] = [start[0] + locked.dx, start[1] + locked.dy];
       /* Onto a neighbour's corner or wall, unless Alt says "not quite" — or
        * the drag is locked to an axis, which a snap would pull it off. */
@@ -2074,6 +2086,9 @@ window.Canvas = (function () {
   }
   function released() {
     if (busy()) return;
+    /* BDH: a drag settled by a change the Store is still making (an undo, a
+     * rename) lets go when that change is done (Store.afterChange). */
+    if (Store.changing && Store.changing()) return;
     for (const f of releaseHooks.slice()) { try { f(); } catch (e) { /* a hook must not break the canvas */ } }
   }
   function holdSave(on) {
@@ -2783,7 +2798,16 @@ window.Canvas = (function () {
     const fb = floor.bdh || {};
     if (Array.isArray(fb.wall_screen)) { xs.push(fb.wall_screen[0]); ys.push(fb.wall_screen[1]); }
     const bg = fb.background;
-    if (bg && bg.w && bg.h) { xs.push(bg.x, bg.x + bg.w); ys.push(bg.y, bg.y + bg.h); }
+    if (bg && bg.w && bg.h) {
+      /* BDH: the photo's corners as drawn, turned about its centre: the
+       * unturned rectangle clipped a long photo turned 90°. */
+      const cx = bg.x + bg.w / 2, cy = bg.y + bg.h / 2;
+      const rad = (Number(bg.rotation) || 0) * Math.PI / 180, co = Math.cos(rad), si = Math.sin(rad);
+      for (const [px, py] of [[bg.x, bg.y], [bg.x + bg.w, bg.y], [bg.x + bg.w, bg.y + bg.h], [bg.x, bg.y + bg.h]]) {
+        xs.push(cx + (px - cx) * co - (py - cy) * si);
+        ys.push(cy + (px - cx) * si + (py - cy) * co);
+      }
+    }
     const ok = (v) => Number.isFinite(v);
     const fx = xs.filter(ok), fy = ys.filter(ok);
     if (!fx.length || !fy.length) return [0, 0, EMPTY_FT[0], EMPTY_FT[1]];
@@ -2938,6 +2962,7 @@ window.Canvas = (function () {
     Store.on(onStoreChange);
     /* BDH: and before any edit, undo, redo or new project is snapshotted. */
     if (Store.beforeChange) Store.beforeChange(settleBeforeChange);
+    if (Store.afterChange) Store.afterChange(() => released());
     svg.addEventListener('keydown', ev => { if (ev.target.dataset.annotation && ['Enter',' '].includes(ev.key)) { ev.preventDefault(); ev.stopPropagation(); NotesUI.edit(ev.target.dataset.annotation); } });
 
     /* Hold Space to pan — promised by the Pan tool's own tooltip since the

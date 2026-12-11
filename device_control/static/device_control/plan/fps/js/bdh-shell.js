@@ -700,7 +700,14 @@
         const s = at(p[0], p[1]);
         if (!s) return;
         const el = h('div', { class: 'xh', style: `left:${s.x}px;top:${s.y}px`, 'aria-label': 'Photo corner', role: 'button' });
-        dragEl(el, (ft) => cornerDrag(fl, i, corners, ft), 'resize photo');
+        /* BDH: a press doesn't resize: the grab offset is kept, and the
+         * photo changes only once the pointer moves (a press 0.5 ft off a
+         * corner used to snap the photo to the pointer with no undo step). */
+        let off = null;
+        dragEl(el, (ft, first) => {
+          if (first) { off = [corners[i][0] - ft.x, corners[i][1] - ft.y]; return; }
+          cornerDrag(fl, i, corners, { x: ft.x + off[0], y: ft.y + off[1] });
+        }, 'resize photo');
         handles.push(el);
       });
       const m = at(c[0], c[1]);

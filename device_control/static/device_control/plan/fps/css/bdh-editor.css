@@ -70,6 +70,9 @@ body.insp-on .xinsp { display: flex; }
 .canvas-wrap .canvas-scroll { position: absolute; left: 0; right: 0; top: 0; bottom: 56px; padding: 0; }
 #canvasStack { box-shadow: none; border-radius: 0; }
 .handle-hit { fill: transparent; stroke: none; }
+/* Room corners: the trace photo's corner squares (.xh::before) in SVG. */
+.handle.vertex { fill: var(--accent2); stroke: #06121f; stroke-width: 3px; vector-effect: non-scaling-stroke; }
+.vertex-handle .handle-hit:hover + .handle.vertex { fill: #fff; }
 .xov { position: absolute; left: 0; right: 0; top: 0; bottom: 56px; pointer-events: none; }
 .xov > * { pointer-events: auto; }
 

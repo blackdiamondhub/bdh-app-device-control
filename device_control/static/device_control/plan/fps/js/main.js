@@ -15,6 +15,7 @@
   const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
   let saveTimer = null;
   let saveHeld = false;
+  let inFlight = false, again = false;
   if (window.Canvas && Canvas.onRelease) Canvas.onRelease(() => { if (saveHeld) { saveHeld = false; save(); } });
 
   /* ---------- saving, and saying so ----------
@@ -91,20 +92,28 @@
     if (window.Canvas && Canvas.busy && Canvas.busy()) { saveHeld = true; return; }
     /* A save already in flight must not be joined by a second one: the two
      * would race to write the same document and the loser's toast would fire
-     * over a state that had already moved on. */
-    if (saveState === 'saving') return;
+     * over a state that had already moved on.
+     * BDH: tracked on its own, not by the indicator: an edit made while a
+     * save is in flight sets the indicator back to dirty, and the guard
+     * went with it (an undo mid-drag sent the move and its reversal
+     * together on the same revision). The next save goes once this one
+     * has answered. */
+    if (inFlight) { again = true; return; }
     const sentAt = editSeq;
+    inFlight = true;
     setSaveState('saving');
     /* A snapshot, not the live object: an edit made while the request is in
      * flight must not be recorded as already on the server. */
     const sent = JSON.parse(JSON.stringify(S.project));
+    let ok = false;
     try {
       const r = await API.saveProject(sent, S.synced && S.synced.savedAt);
       Store.setSynced(Object.assign(sent, { savedAt: r && r.savedAt }));
+      ok = true;
       /* Only clean if nothing changed while the write was in flight. If
        * something did, the newer edit is still unsaved and says so. */
       if (editSeq === sentAt) markSaved(true);
-      else { savedAt = new Date(); setSaveState('dirty'); scheduleSave(); }
+      else { savedAt = new Date(); setSaveState('dirty'); }
     } catch (e) {
       /* Written elsewhere since this tab loaded it: merge this tab's edits onto
        * the newer project and save THAT (adoptMerged schedules it), rather than
@@ -114,6 +123,11 @@
       setSaveState(e.status === 409 ? 'stale' : 'error');
       if (window.BDHEditor) BDHEditor.saveFailed(e);
       else Panels.toast('Could not save: ' + e.message, true);
+    } finally {
+      inFlight = false;
+      const wanted = again;
+      again = false;
+      if (ok && editSeq !== sentAt) { if (wanted) save(); else scheduleSave(); }
     }
   }
 

@@ -107,9 +107,24 @@ window.Store = (function () {
    * settled first, so the snapshot never holds positions nobody has let go
    * of and the drag never goes on editing a project that has gone. The
    * settle commits through mutate itself; that inner call skips the hooks. */
-  const beforeHooks = [];
-  let inBefore = false;
+  const beforeHooks = [], afterHooks = [];
+  let inBefore = false, depth = 0;
   function beforeChange(fn) { beforeHooks.push(fn); }
+  /* BDH: called once the outermost change (and everything it settled
+   * first) has finished. A drag settled by an undo lets autosave go only
+   * then, so the save carries the undone project, not the drag's move
+   * followed by its reversal in a second request. */
+  function afterChange(fn) { afterHooks.push(fn); }
+  function changing() { return depth > 0; }
+  function change(why, fn) {
+    depth++;
+    try {
+      settleFirst(why);
+      return fn();
+    } finally {
+      if (--depth === 0) for (const f of afterHooks.slice()) { try { f(why); } catch (e) { console.error(e); } }
+    }
+  }
   function settleFirst(why) {
     if (inBefore) return;
     inBefore = true;
@@ -120,8 +135,8 @@ window.Store = (function () {
 
   /* The one write path. `label` shows up nowhere yet but makes the stack
    * readable in the console while debugging, which is worth the byte. */
-  function mutate(fn, label) {
-    settleFirst('mutate');
+  function mutate(fn, label) { return change('mutate', () => mutateNow(fn, label)); }
+  function mutateNow(fn, label) {
     preserveDeployment();
     S.undoStack.push({ label, snapshot: clone(S.project) });
     if (S.undoStack.length > MAX_UNDO) S.undoStack.shift();
@@ -145,8 +160,8 @@ window.Store = (function () {
    * has ever happened to the project. `main.js` decides whether to call this
    * at all; it skips the replacement outright while there are unsaved local
    * edits, so a human mid-edit is never overwritten out from under them. */
-  function replaceProject(project) {
-    settleFirst('remote');
+  function replaceProject(project) { return change('remote', () => replaceNow(project)); }
+  function replaceNow(project) {
     preserveDeployment();
     S.project = project;
     setSynced(project);
@@ -166,8 +181,8 @@ window.Store = (function () {
   /* A merge of this tab's edits with a newer project from elsewhere. Not an
    * undo entry and not `replaceProject`: the result holds unsaved local edits,
    * so it stays dirty and the 'project' event saves it. */
-  function adoptMerged(project) {
-    settleFirst('merge');
+  function adoptMerged(project) { return change('merge', () => adoptNow(project)); }
+  function adoptNow(project) {
     preserveDeployment();
     S.project = project;
     preserveDeployment();
@@ -176,8 +191,8 @@ window.Store = (function () {
     emit('project');
   }
 
-  function undo() {
-    settleFirst('undo');
+  function undo() { return change('undo', undoNow); }
+  function undoNow() {
     preserveDeployment();
     const entry = S.undoStack.pop();
     if (!entry) return false;
@@ -191,8 +206,8 @@ window.Store = (function () {
     return true;
   }
 
-  function redo() {
-    settleFirst('redo');
+  function redo() { return change('redo', redoNow); }
+  function redoNow() {
     preserveDeployment();
     const entry = S.redoStack.pop();
     if (!entry) return false;
@@ -336,7 +351,7 @@ window.Store = (function () {
   return {
     S, on, emit, clone, sunConfig, previewStates,
     floor, theme, uiTheme, setAdvanced, setMultiSelect,
-    mutate, undo, redo, replaceProject, setSynced, adoptMerged, beforeChange,
+    mutate, undo, redo, replaceProject, setSynced, adoptMerged, beforeChange, afterChange, changing,
     uniqueId, newRoomId, newItemId, renameRoom,
     select, selected, toggleMulti, setMulti, isMulti, setTool, arm, snap,
     canUndo: () => S.undoStack.length > 0,

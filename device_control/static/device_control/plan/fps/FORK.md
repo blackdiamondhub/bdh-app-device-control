@@ -30,6 +30,8 @@ and that this list and the manifest agree.
   logic, dashboard, import/export, help, theme or benchmark controls. Saves
   go to the BDH draft; a stale save (409) is reported, not merged. Autosave
   waits while a drag is in progress and runs when it commits or is dropped.
+  One save at a time: a save asked for while one is in flight waits for
+  its answer (tracked apart from the dirty indicator, which an edit resets).
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
   hook) and `pickEntity` exported for the BDH link button.
@@ -53,7 +55,10 @@ and that this list and the manifest agree.
   capture, a pointerup elsewhere, a mouse back with no button) is committed
   as one undo step before autosave is let go; so is one whose floor is
   switched or whose project is replaced mid-drag, on its own floor, and so is
-  one in progress when an undo, redo or any other edit reaches the store.
+  one in progress when an undo, redo or any other edit reaches the store
+  (autosave is let go only when that store change has finished). Room
+  corners are 15 px squares with a 48 px grab target, and a corner moves
+  by the pointer's travel from where it was grabbed.
   Openings keep their order from the wall's start corner, so a wall that
   turns past vertical doesn't swap them. The board is the content (or the
   empty floor's patch) with a pane-sized margin on every side and the grid
@@ -62,7 +67,7 @@ and that this list and the manifest agree.
   stays put under the pointer, and zooming holds the point under the
   pointer (or the middle of the pane, with no pointer) in plan feet; Fit
   rebuilds the board if a cheap resize left too little margin to centre
-  the drawing. Fit frames
+  the drawing. The trace photo counts by its turned corners. Fit frames
   the floor's content, or a 40 by 30 ft patch at the origin on an empty
   floor, at no more than 2x, in the part of the pane the tablet's floating
   palette and inspector leave uncovered (however narrow, at whatever zoom
@@ -80,7 +85,8 @@ and that this list and the manifest agree.
 - `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
   device in More controls when its last pin or window is deleted
   (`BDHAdapter.keepMoreControls`). `beforeChange` hooks run before any
-  mutate, undo, redo or project swap, so a drag in progress settles first.
+  mutate, undo, redo or project swap, so a drag in progress settles first;
+  `afterChange` hooks run when the outermost of those has finished.
 
 ## Ours
 
@@ -98,11 +104,13 @@ and that this list and the manifest agree.
   handle drags listen on the window, so a handle rebuilt mid-drag doesn't
   strand them, and hold autosave until they commit. A floor switch, a new
   project, Preview, Publish, the trace photo or any store change commits
-  them first. A photo corner drag keeps the photo's aspect ratio.
+  them first. A photo corner drag keeps the photo's aspect ratio and the
+  grab offset; a press that doesn't move changes nothing.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
   re-fitted and jumped under the pointer. The canvas stack has no margin
-  of its own; the board draws it.
+  of its own; the board draws it. Room corner squares match the trace
+  photo's.
 
 The tests in `device_control/test_plan.py` (`EditorBrowserTests`) cover
 the wall snap and the status bar in a real browser.

@@ -4211,6 +4211,294 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 wu = self.browser.execute_script(self.OPS_JS, "Wedge")
                 self.assertEqual((wu["pts"], wu["ops"]), (w0["pts"], w0["ops"]), "undo didn't put it back: " + name)
 
+    @staticmethod
+    def _room_origin(doc, name):
+        """The top-left corner of a room in a saved document, in inches."""
+        vx = {v["id"]: (v["x"], v["y"]) for v in doc["vertices"]}
+        ed = {e["id"]: e for e in doc["edges"]}
+        r = next(r for r in doc["rooms"] if r["name"] == name)
+        pts = [vx[ed[s["edge"]][k]] for s in r["loop"] for k in ("v1", "v2")]
+        return [min(p[0] for p in pts), min(p[1] for p in pts)]
+
+    def test_an_undo_mid_drag_sends_one_save_at_a_time(self):
+        """Reviewer: an undo during a drag committed the drag and let the
+        held save go before the undo had finished, so the move (x=4) went
+        out and then its reversal (x=0) while the first was still pending,
+        both on the same revision. With a save held by the drag and a slow
+        server, there is never more than one save in flight, and the draft
+        ends with the room where it started and the earlier edit kept."""
+        d = store.ensure_draft()
+        doc0 = self.drag_doc()
+        store.save_draft(doc0, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        self.browser.execute_script("Store.select(null)")
+        time.sleep(0.2)
+        g = self.browser.execute_script(self.GRAB_JS, "room")
+        self.assertIsNotNone(g["at"], g)
+        self.browser.set_script_timeout(40)
+        r = self.browser.execute_async_script("""
+            const [at, px, done] = arguments;
+            const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+            // Undo swaps in a snapshot, so look the floor up afresh each time.
+            const f = Store.floor(), room = (n) => Store.floor().rooms.find((x) => x.name === n);
+            const sent = [], real = API.saveProject;
+            let inflight = 0, max = 0;
+            API.saveProject = async (p, ...rest) => {
+              inflight++; max = Math.max(max, inflight);
+              const fl = p.floors.find((x) => x.id === f.id);
+              sent.push({great: PlanScene.roomPoints(fl.rooms.find((x) => x.name === 'Great room'))[0],
+                         den: PlanScene.roomPoints(fl.rooms.find((x) => x.name === 'Den'))[0], inflight});
+              try {
+                const res = await real.call(API, p, ...rest);
+                await sleep(1500);   // a slow server: the answer comes late
+                return res;
+              } finally { inflight--; }
+            };
+            const fire = (type, x, y) => {
+              const el = type === 'pointerdown' ? document.elementFromPoint(x, y) : document.getElementById('canvas');
+              el.dispatchEvent(new PointerEvent(type, {pointerId: 1, isPrimary: true, pointerType: 'mouse', bubbles: true,
+                clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1}));
+            };
+            (async () => {
+              try {
+                const start = PlanScene.roomPoints(room('Great room'))[0];
+                // An edit queues a save (600 ms), then a drag starts at once
+                // and holds it.
+                Store.select('room', room('Den').id);
+                Canvas.nudgePosition(1, 0);
+                Store.select(null);
+                const denAfter = PlanScene.roomPoints(room('Den'))[0];
+                fire('pointerdown', at.x, at.y);
+                for (let k = 1; k <= 4; k++) { fire('pointermove', at.x + k * px, at.y + k * px / 2); await sleep(250); }
+                const mid = PlanScene.roomPoints(room('Great room'))[0];
+                const during = sent.length;
+                Store.undo();
+                for (let k = 5; k <= 7; k++) { fire('pointermove', at.x + k * px, at.y + k * px / 2); await sleep(50); }
+                fire('pointerup', at.x + 7 * px, at.y + 3.5 * px);
+                // Until nothing is in flight or unsaved for 2.5 s.
+                let quiet = 0;
+                for (let i = 0; i < 200 && quiet < 25; i++) {
+                  await sleep(100);
+                  quiet = inflight === 0 && !Store.S.dirty ? quiet + 1 : 0;
+                }
+                API.saveProject = real;
+                done({during, sent, start, mid, denAfter, max, dirty: Store.S.dirty, quiet,
+                      end: PlanScene.roomPoints(room('Great room'))[0]});
+              } catch (e) { API.saveProject = real; done({error: String(e && e.stack || e)}); }
+            })();
+        """, g["at"], g["px"])
+        self.assertNotIn("error", r, r.get("error"))
+        self.assertGreater(r["mid"][0] - r["start"][0], 1, "the room didn't follow the drag: %r" % r)
+        self.assertEqual(r["during"], 0, "a save went out mid-drag: %r" % r)
+        self.assertTrue(r["sent"], "nothing was saved: %r" % r)
+        self.assertEqual(r["max"], 1, "two saves were in flight at once: %r" % r)
+        self.assertGreaterEqual(r["quiet"], 25, "the saves never settled: %r" % r)
+        self.assertFalse(r["dirty"], "the editor ended unsaved (a 409?): %r" % r)
+        self.assertEqual(r["end"], r["start"], r)
+        self.assertEqual(r["sent"][-1]["great"], r["start"], "the last save didn't carry the undone room: %r" % r)
+        self.assertEqual(r["sent"][-1]["den"], r["denAfter"], "the earlier edit was lost: %r" % r)
+        saved = store.draft().doc
+        self.assertEqual(self._room_origin(saved, "Great room"), self._room_origin(doc0, "Great room"),
+                         "the draft doesn't have the room back where it was: %r" % r)
+        self.assertAlmostEqual(self._room_origin(saved, "Den")[0], r["denAfter"][0] * 12, 3, r)
+
+    PHOTO_JS = """
+        const g = Store.floor().bdh.background;
+        const cx = g.x + g.w / 2, cy = g.y + g.h / 2, a = (Number(g.rotation) || 0) * Math.PI / 180;
+        const pts = [[g.x, g.y], [g.x + g.w, g.y], [g.x + g.w, g.y + g.h], [g.x, g.y + g.h]].map(([x, y]) =>
+          [cx + (x - cx) * Math.cos(a) - (y - cy) * Math.sin(a), cy + (x - cx) * Math.sin(a) + (y - cy) * Math.cos(a)]);
+        const b = document.getElementById('canvas').getBoundingClientRect();
+        const w = document.getElementById('canvasScroll'), wr = w.getBoundingClientRect();
+        return {pts, scr: pts.map((p) => Canvas.screenOf(p[0], p[1])), zoom: Store.S.view.zoom,
+                board: [b.left, b.top, b.right, b.bottom],
+                pane: [wr.left + w.clientLeft, wr.top + w.clientTop, wr.left + w.clientLeft + w.clientWidth, wr.top + w.clientTop + w.clientHeight],
+                bg: [g.x, g.y, g.w, g.h, g.rotation]};
+    """
+
+    def _inside(self, s, box, what, msg):
+        self.assertTrue(box[0] - 1 <= s["x"] <= box[2] + 1 and box[1] - 1 <= s["y"] <= box[3] + 1,
+                        "a photo corner is outside the %s: %s" % (what, msg))
+
+    def test_a_turned_photo_is_inside_the_board_and_the_fit(self):
+        """Reviewer: the board used the trace photo's unturned rectangle, so a
+        long photo turned 90 degrees ran off the board and its ends couldn't
+        be scrolled to. A 100 x 10 ft photo turned 90 degrees: at Fit all
+        four corners are in view, and at 100 % and 200 % all four are on the
+        board (reachable by scrolling)."""
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 20))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 0, "y": 0, "w": 1200, "h": 120,
+                                          "rotation": 90, "opacity": 0.4, "locked": False, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        time.sleep(0.4)
+        p = self.browser.execute_script(self.PHOTO_JS)
+        self.assertEqual(p["bg"][4], 90, p)
+        self.assertGreater(max(q[1] for q in p["pts"]) - min(q[1] for q in p["pts"]), 99, "not turned: %r" % p)
+        for s in p["scr"]:
+            self._inside(s, p["pane"], "pane at Fit", "%r" % p)
+            self._inside(s, p["board"], "board at Fit", "%r" % p)
+        for z in (1, 2):
+            with self.subTest(zoom=z):
+                self.browser.execute_script("Canvas.zoomTo(arguments[0])", z)
+                time.sleep(0.4)
+                p = self.browser.execute_script(self.PHOTO_JS)
+                for s in p["scr"]:
+                    self._inside(s, p["board"], "board at %d%%" % (z * 100), "%r" % p)
+
+    def test_pressing_a_photo_corner_without_moving_changes_nothing(self):
+        """Reviewer: pressing a photo corner 0.5 ft off its centre resized
+        the photo (20 x 10 ft to 19.6 x 9.8) with no drag and no undo step,
+        and a queued save then wrote it. A press and release, off centre,
+        with a save queued: the photo is as it was, no save carries a
+        change to it, and there is no undo step."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 24, "y": 24, "w": 240, "h": 120,
+                                          "rotation": 0, "opacity": 0.4, "locked": False, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        self.browser.execute_script("BDHShell.openTrace()")
+        WebDriverWait(self.browser, 10).until(lambda br: br.execute_script(
+            "return document.querySelectorAll('.xh[aria-label=\"Photo corner\"]').length === 4"))
+        time.sleep(0.3)
+        bg_js = "const g = Store.floor().bdh.background; return [g.x, g.y, g.w, g.h];"
+        b0 = self.browser.execute_script(bg_js)
+        for i, (ox, oy) in enumerate(((0.5, 0.5), (-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5))):
+            with self.subTest(corner=i):
+                self.browser.execute_script(self.SAVES_JS)
+                # An edit queues a save, then the press comes at once.
+                self.browser.execute_script(
+                    "Store.mutate(() => { Store.floor().rooms[0].name = arguments[0]; }, 'rename room')", "Room %d" % i)
+                undo0 = self.browser.execute_script("return Store.S.undoStack.length")
+                h = self.browser.execute_script("""
+                    const el = document.querySelectorAll('.xh[aria-label="Photo corner"]')[arguments[0]];
+                    const r = el.getBoundingClientRect(), o = Canvas.screenOf(0, 0);
+                    return {x: r.left + r.width / 2, y: r.top + r.height / 2, px: Canvas.screenOf(1, 0).x - o.x};
+                """, i)
+                x, y = h["x"] + ox * h["px"], h["y"] + oy * h["px"]
+                self._mouse("mouseMoved", x, y, 0)
+                self._mouse("mousePressed", x, y)
+                time.sleep(0.2)
+                self._mouse("mouseReleased", x, y, 0)
+                WebDriverWait(self.browser, 10).until(lambda br: br.execute_script(
+                    "return (window.__saves || []).length > 0 && !Store.S.dirty && !Canvas.busy()"))
+                time.sleep(0.8)
+                r = self.browser.execute_script("""
+                    const g = Store.floor().bdh.background, id = Store.floor().id;
+                    return {bg: [g.x, g.y, g.w, g.h], undo: Store.S.undoStack.length,
+                            label: (Store.S.undoStack.slice(-1)[0] || {}).label,
+                            saved: window.__saves.map((p) => { const b = p.floors.find((f) => f.id === id).bdh.background;
+                                                               return [b.x, b.y, b.w, b.h]; })};
+                """)
+                msg = "corner %d, press %r ft off: %r -> %r" % (i, (ox, oy), b0, r)
+                self.assertEqual(r["bg"], b0, "a press resized the photo: " + msg)
+                self.assertEqual(r["undo"], undo0, "a press left an undo step: " + msg)
+                self.assertEqual(r["label"], "rename room", msg)
+                for s in r["saved"]:
+                    self.assertEqual(s, b0, "a save carried a changed photo: " + msg)
+
+    VERTEX_JS = """
+        const out = [];
+        for (const h of document.querySelectorAll('[data-vertex]')) {
+          const r = h.getBoundingClientRect(), i = h.dataset.vertex;
+          const m = document.querySelector('[data-vertex-mark="' + i + '"]');
+          const mr = m ? m.getBoundingClientRect() : null;
+          const c = {x: r.left + r.width / 2, y: r.top + r.height / 2}, top = document.elementFromPoint(c.x, c.y);
+          out.push({i, hit: [r.width, r.height], mark: mr ? [mr.width, mr.height] : null,
+                    grabs: !!(top && top.dataset && top.dataset.vertex === i)});
+        }
+        return out;
+    """
+    CORNER_AT_JS = """
+        const r = Store.floor().rooms.find((x) => x.name === arguments[0]);
+        const p = PlanScene.roomPoints(r)[arguments[1]];
+        return Canvas.screenOf(p[0], p[1]);
+    """
+
+    def _assert_vertex_handles(self, label):
+        hs = self.browser.execute_script(self.VERTEX_JS)
+        self.assertEqual(len(hs), 4, "%s: %r" % (label, hs))
+        for h in hs:
+            msg = "%s: %r" % (label, h)
+            self.assertGreaterEqual(min(h["hit"]), 47.5, "a corner's hit area is under 48 px: " + msg)
+            self.assertIsNotNone(h["mark"], "no visible corner square: " + msg)
+            self.assertTrue(13.5 <= min(h["mark"]) and max(h["mark"]) <= 16.5, "the corner square isn't 14-16 px: " + msg)
+            self.assertTrue(h["grabs"], "the corner's hit area is covered: " + msg)
+
+    def test_room_corner_handles_are_big_and_stay_under_the_pointer(self):
+        """UX: room corners were 11 px dots. They are 14-16 px squares, like
+        the trace photo's corners, grabbed by a 48 px target, at 1440 with
+        a mouse and at 1180 by touch; and a corner grabbed off centre stays
+        under the pointer, at the same offset, all through a diagonal drag
+        (it used to jump to the pointer on the first move)."""
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        with self.subTest(width=1440):
+            self.open_editor(1440, 900)
+            self._wait_project()
+            w0 = self.browser.execute_script(self.OPS_JS, "Great room")
+            nw = min(range(4), key=lambda i: sum(w0["pts"][i]))
+            h = self._corner_handle("Great room", nw)
+            self._assert_vertex_handles("1440")
+            self._shot("b3-1440-room-handles.png")
+            off = (6, 5)
+            x, y = h["at"]["x"] + off[0], h["at"]["y"] + off[1]
+            self._mouse("mouseMoved", x, y, 0)
+            self._mouse("mousePressed", x, y)
+            try:
+                for frame in range(3):
+                    dx, dy = -3 * h["px"], -2 * h["px"]
+                    n = int(max(abs(dx), abs(dy)) / 4) + 1
+                    for k in range(n):
+                        x += dx / n
+                        y += dy / n
+                        self._mouse("mouseMoved", x, y)
+                    time.sleep(0.15)
+                    c = self.browser.execute_script(self.CORNER_AT_JS, "Great room", nw)
+                    msg = "frame %d: pointer %r, corner %r" % (frame + 1, (x, y), c)
+                    self.assertLessEqual(abs(x - c["x"] - off[0]), 1.5, "the corner left the pointer: " + msg)
+                    self.assertLessEqual(abs(y - c["y"] - off[1]), 1.5, "the corner left the pointer: " + msg)
+            finally:
+                self._mouse("mouseReleased", x, y, 0)
+                time.sleep(0.3)
+            w1 = self.browser.execute_script(self.OPS_JS, "Great room")
+            self.assertAlmostEqual(w1["bbox"][0], -9, 3, w1)
+            self.assertAlmostEqual(w1["bbox"][1], -6, 3, w1)
+            self.assertEqual(w1["undo"], w0["undo"] + 1, w1)
+            self.browser.execute_script("Store.undo()")
+            self._settled()
+        with self.subTest(width="1180 touch"):
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+            try:
+                self.open_editor(1180, 820)
+                self._wait_project()
+                self.browser.execute_script("Store.select(null)")
+                time.sleep(0.3)
+                c = self.browser.execute_script("""
+                    const r = Store.floor().rooms.find((x) => x.name === 'Great room'), b = PlanScene.roomBBox(r);
+                    return Canvas.screenOf(b[0] + b[2] * 0.6, b[1] + b[3] * 0.6);
+                """)
+                self._touch("touchStart", [(0, (c["x"], c["y"]))])
+                self._touch("touchEnd", [])
+                time.sleep(0.5)
+                self.assertEqual(self.browser.execute_script(
+                    "return Store.S.selection && Store.selected() && Store.selected().name"), "Great room")
+                self._assert_vertex_handles("1180 touch")
+                self._shot("b3-1180t-room-handles.png")
+            finally:
+                self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+
 
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):
