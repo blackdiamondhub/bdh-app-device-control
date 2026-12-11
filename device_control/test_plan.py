@@ -2882,22 +2882,24 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         return {pos, at, px, doc, clipped, wsbox, scr: pos ? Canvas.screenOf(pos[0][0], pos[0][1]) : null};
     """
 
-    def _mouse(self, kind, x, y, buttons=1):
+    def _mouse(self, kind, x, y, buttons=1, modifiers=0):
         self.browser.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+            "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1,
+            "modifiers": modifiers})
 
-    def _drag(self, at, legs):
-        """Press at `at`, then move along each (dx, dy) leg in 4 px steps, then let go."""
+    def _drag(self, at, legs, modifiers=0):
+        """Press at `at`, then move along each (dx, dy) leg in 4 px steps, then
+        let go. `modifiers` is CDP's bit set (1 = Alt)."""
         x, y = at["x"], at["y"]
-        self._mouse("mouseMoved", x, y, 0)
-        self._mouse("mousePressed", x, y)
+        self._mouse("mouseMoved", x, y, 0, modifiers)
+        self._mouse("mousePressed", x, y, 1, modifiers)
         for dx, dy in legs:
             n = max(1, int(max(abs(dx), abs(dy)) / 4))
             for i in range(n):
                 x += dx / n
                 y += dy / n
-                self._mouse("mouseMoved", x, y)
-        self._mouse("mouseReleased", x, y, 0)
+                self._mouse("mouseMoved", x, y, 1, modifiers)
+        self._mouse("mouseReleased", x, y, 0, modifiers)
         time.sleep(0.3)
 
     def test_moves_follow_the_pointer_on_each_axis_for_every_kind(self):
@@ -3855,6 +3857,361 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(s1["saved"]["Main floor"]["room"], seen, s1)
             self.browser.execute_script("Store.undo()")
             self.assertEqual(self.browser.execute_script(self.FLOORS_JS)["floors"], s0["floors"], "undo didn't put it back")
+
+    # ---- 2.7.0b3 (issue #24, items 31-35) ----
+
+    BOARD_JS = """
+        // What is drawn on the floor, in feet, the way the editor counts it
+        // (rooms, pins, furniture, the wall screen, the trace photo), or the
+        // 40 x 30 ft patch at the origin on an empty floor.
+        const f = Store.floor(), xs = [], ys = [];
+        for (const r of f.rooms || []) for (const p of PlanScene.roomPoints(r)) { xs.push(p[0]); ys.push(p[1]); }
+        for (const it of f.items || []) if (it.at) {
+          xs.push(it.at[0]); ys.push(it.at[1]);
+          if (it.kind === 'furniture' && it.props && it.props.w && it.props.h) { xs.push(it.at[0] + it.props.w); ys.push(it.at[1] + it.props.h); }
+        }
+        const fb = f.bdh || {};
+        if (Array.isArray(fb.wall_screen)) { xs.push(fb.wall_screen[0]); ys.push(fb.wall_screen[1]); }
+        if (fb.background && fb.background.w) { const g = fb.background; xs.push(g.x, g.x + g.w); ys.push(g.y, g.y + g.h); }
+        const box = xs.length ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] : [0, 0, 40, 30];
+        const wrap = document.getElementById('canvasScroll'), wr = wrap.getBoundingClientRect();
+        const a = Canvas.screenOf(box[0], box[1]), c = Canvas.screenOf(box[2], box[3]);
+        // The content's place in the scroller's whole scrollable area.
+        const left = a.x - wr.left - wrap.clientLeft + wrap.scrollLeft, top = a.y - wr.top - wrap.clientTop + wrap.scrollTop;
+        const w = c.x - a.x, h = c.y - a.y;
+        const svg = document.getElementById('canvas').getBoundingClientRect();
+        let grid = null;
+        for (const g of document.querySelectorAll('[id^="fps-grid"]')) {
+          if (!g.querySelector('line')) continue;
+          const r = g.getBoundingClientRect();
+          grid = grid ? [Math.min(grid[0], r.left), Math.min(grid[1], r.top), Math.max(grid[2], r.right), Math.max(grid[3], r.bottom)]
+                      : [r.left, r.top, r.right, r.bottom];
+        }
+        const sx = wrap.scrollWidth - wrap.clientWidth, sy = wrap.scrollHeight - wrap.clientHeight;
+        return {box, margins: {left, right: wrap.scrollWidth - left - w, top, bottom: wrap.scrollHeight - top - h},
+                ratio: [sx > 0 ? wrap.scrollLeft / sx : null, sy > 0 ? wrap.scrollTop / sy : null],
+                scroll: [wrap.scrollWidth, wrap.scrollHeight, wrap.clientWidth, wrap.clientHeight],
+                board: [svg.left, svg.top, svg.right, svg.bottom], grid, zoom: Store.S.view.zoom};
+    """
+
+    def _assert_board(self, b, fitted, label):
+        msg = "%s: %r" % (label, b)
+        m = b["margins"]
+        for one, other in (("left", "right"), ("top", "bottom")):
+            self.assertGreater(m[one], 50, "no margin to scroll into: " + msg)
+            self.assertLessEqual(abs(m[one] - m[other]), 0.05 * max(m[one], m[other]) + 4,
+                                 "%s and %s margins differ: %s" % (one, other, msg))
+        # The grid runs to every edge of the board.
+        self.assertIsNotNone(b["grid"], "no grid: " + msg)
+        gl, gt, gr, gb = b["grid"]
+        bl, bt, br, bb = b["board"]
+        self.assertLessEqual(gl, bl + 1, "the grid stops short of the board's left edge: " + msg)
+        self.assertLessEqual(gt, bt + 1, "the grid stops short of the board's top edge: " + msg)
+        self.assertGreaterEqual(gr, br - 1, "the grid stops short of the board's right edge: " + msg)
+        self.assertGreaterEqual(gb, bb - 1, "the grid stops short of the board's bottom edge: " + msg)
+        if fitted:
+            for r in b["ratio"]:
+                self.assertIsNotNone(r, "nothing to scroll: " + msg)
+                self.assertTrue(0.3 <= r <= 0.7, "the scrollbars aren't near the middle at Fit: " + msg)
+
+    def test_the_board_has_even_margins_and_grid_all_round(self):
+        """Stefan: the scrollbars were weird and the grid was still off to
+        the bottom right. The board is what is drawn (or an empty floor's
+        patch) with the same margin on every side and the grid across all
+        of it; at Fit the scrollbars sit near the middle. Also after a room
+        is dragged past the origin."""
+        for w, h in self.VIEW_SIZES:
+            with self.subTest(width=w, case="new plan"):
+                self._empty_plan()
+                self.open_editor(w, h)
+                self._wait_project()
+                self.browser.execute_script(
+                    "[...document.querySelectorAll('#bdhStart button')].find((b) => /Create floor/.test(b.textContent)).click()")
+                time.sleep(0.6)
+                b = self.browser.execute_script(self.BOARD_JS)
+                self._assert_board(b, True, "new plan at %d" % w)
+                if w == 1440:
+                    self._shot("b3-1440-new-plan-scrollbars.png")
+            with self.subTest(width=w, case="rooms, then one dragged past the origin"):
+                d = store.ensure_draft()
+                store.save_draft(self.drag_doc(), d.revision)
+                self.open_editor(w, h)
+                self._wait_project()
+                self._assert_board(self.browser.execute_script(self.BOARD_JS), True, "rooms at %d" % w)
+                self.browser.execute_script("Store.select(null)")
+                time.sleep(0.2)
+                g = self.browser.execute_script(self.GRAB_JS, "room")
+                self.assertIsNotNone(g["at"], g)
+                self._drag(g["at"], [(-9 * g["px"], -7 * g["px"])])
+                time.sleep(0.4)
+                b = self.browser.execute_script(self.BOARD_JS)
+                self.assertLess(b["box"][0], -5, "the room didn't go past the origin: %r" % b)
+                self.assertLess(b["box"][1], -3, "the room didn't go past the origin: %r" % b)
+                self._assert_board(b, False, "after the drag at %d" % w)
+                if w == 1440:
+                    self._shot("b3-1440-board-after-drag-past-origin.png")
+
+    def _corner_targets(self, room, index, targets, label):
+        """Drag corner `index` of `room` by each (dx, dy) ft, in 4 px steps
+        along a straight line; the corner lands at its start plus the
+        target, on both axes. Undo after each."""
+        w0 = self.browser.execute_script(self.OPS_JS, room)
+        start = w0["pts"][index]
+        for dx, dy in targets:
+            with self.subTest(shape=label, target=(dx, dy)):
+                h = self._corner_handle(room, index)
+                self._drag(h["at"], [(dx * h["px"], dy * h["px"])])
+                w1 = self.browser.execute_script(self.OPS_JS, room)
+                want = [start[0] + dx, start[1] + dy]
+                msg = "%s: corner %r by %r: %r" % (label, start, (dx, dy), w1["pts"])
+                try:
+                    self.assertEqual(w1["undo"], w0["undo"] + 1, msg)
+                    got = min(w1["pts"], key=lambda p: (p[0] - want[0]) ** 2 + (p[1] - want[1]) ** 2)
+                    self.assertLessEqual(abs(got[0] - want[0]), 0.26, msg)
+                    self.assertLessEqual(abs(got[1] - want[1]), 0.26, msg)
+                    yield w1
+                finally:
+                    if w1["undo"] > w0["undo"]:
+                        self.browser.execute_script("Store.undo()")
+                self.assertEqual(self.browser.execute_script(self.OPS_JS, room)["pts"], w0["pts"], "undo: " + msg)
+
+    def test_a_corner_resize_follows_the_pointer_on_both_axes(self):
+        """Stefan: resizing a room diagonally fought him; it went down or
+        left but not both. A corner drag latched onto one axis, or onto the
+        45-degree line, from its first few pixels. A corner now goes where
+        the pointer goes, snapped on each axis on its own: diagonal,
+        sideways and up-down, on a rectangle and on a polygon."""
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15), ("Studio", [(40, 0), (60, 0), (60, 15), (45, 15), (40, 10)])])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        w0 = self.browser.execute_script(self.OPS_JS, "Great room")
+        nw = min(range(4), key=lambda i: sum(w0["pts"][i]))
+        rect = ((-5, -4), (-6, -5.5), (-6, -1.5), (-1.5, -6), (-4, 0), (0, -3), (3, 2))
+        for w1 in self._corner_targets("Great room", nw, rect, "rectangle"):
+            x, y, bw, bh = w1["bbox"]
+            self.assertAlmostEqual(x + bw, 20, 3, "the anchor corner moved: %r" % w1)
+            self.assertAlmostEqual(y + bh, 15, 3, "the anchor corner moved: %r" % w1)
+            if w1["undo"] and abs(x + 5) < 0.01 and abs(y + 4) < 0.01:
+                self._shot("b3-1440-diagonal-corner-resize.png")
+        p0 = self.browser.execute_script(self.OPS_JS, "Studio")
+        ix = [i for i, p in enumerate(p0["pts"]) if abs(p[0] - 60) < 1e-6 and abs(p[1] - 15) < 1e-6]
+        self.assertEqual(len(ix), 1, p0)
+        poly = ((5, 4), (6, 5.5), (6, 1.5), (1.5, 6), (-3, 0), (0, 3))
+        for _ in self._corner_targets("Studio", ix[0], poly, "polygon"):
+            pass
+
+    def test_a_photo_corner_resize_keeps_the_photo_s_shape(self):
+        """Stefan: resizing the trace photo didn't keep its aspect ratio. A
+        corner drag in any direction, from each corner, changes the size but
+        not the shape, and the opposite corner stays put."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 24, "y": 24, "w": 240, "h": 120,
+                                          "rotation": 0, "opacity": 0.4, "locked": False, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self.browser.execute_script("BDHShell.openTrace()")
+        WebDriverWait(self.browser, 10).until(lambda br: br.execute_script(
+            "return document.querySelectorAll('.xh[aria-label=\"Photo corner\"]').length === 4"))
+        time.sleep(0.3)
+        bg_js = "const g = Store.floor().bdh.background; return [g.x, g.y, g.w, g.h];"
+        corners_js = """return [...document.querySelectorAll('.xh[aria-label="Photo corner"]')].map((el) => {
+            const r = el.getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2}; });"""
+        b0 = self.browser.execute_script(bg_js)
+        ratio = b0[2] / b0[3]
+        self.assertAlmostEqual(ratio, 2, 3, b0)
+        # A pull that is not along the diagonal: the photo follows the
+        # pointer's reach and keeps its shape. Outward and inward.
+        pulls = {0: [(-60, -10), (30, 40)], 1: [(70, -10), (-20, 30)], 2: [(20, 80), (-40, -10)], 3: [(-80, 10), (30, -30)]}
+        opposite = lambda b, i: [(b[0] + b[2], b[1] + b[3]), (b[0], b[1] + b[3]), (b[0], b[1]), (b[0] + b[2], b[1])][i]
+        for i in range(4):
+            for pull in pulls[i]:
+                with self.subTest(corner=i, pull=pull):
+                    at = self.browser.execute_script(corners_js)[i]
+                    if i == 2 and pull == pulls[2][0]:
+                        self._shot("b3-photo-resize-before.png")
+                    self._drag(at, [pull])
+                    b1 = self.browser.execute_script(bg_js)
+                    if i == 2 and pull == pulls[2][0]:
+                        self._shot("b3-photo-resize-after.png")
+                    msg = "corner %d by %r: %r -> %r" % (i, pull, b0, b1)
+                    self.assertNotAlmostEqual(b1[2], b0[2], 2, "the photo didn't resize: " + msg)
+                    self.assertLess(abs(b1[2] / b1[3] - ratio), ratio * 0.01, "the photo changed shape: " + msg)
+                    o0, o1 = opposite(b0, i), opposite(b1, i)
+                    self.assertAlmostEqual(o0[0], o1[0], 3, "the opposite corner moved: " + msg)
+                    self.assertAlmostEqual(o0[1], o1[1], 3, "the opposite corner moved: " + msg)
+                    self.assertEqual(self.browser.execute_script(
+                        "return (Store.S.undoStack.slice(-1)[0] || {}).label"), "resize photo", msg)
+                    self.browser.execute_script("Store.undo()")
+                    time.sleep(0.2)
+                    self.assertEqual(self.browser.execute_script(bg_js), b0, "undo: " + msg)
+
+    UNDO_STATE_JS = """
+        const f = Store.floor(), r = f.rooms.find((x) => x.id === arguments[0]);
+        const top = Store.S.undoStack.slice(-1)[0], redo = Store.S.redoStack.slice(-1)[0];
+        let snapRoom = null;
+        if (top && top.snapshot) {
+          const sf = top.snapshot.floors.find((x) => x.id === f.id);
+          const sr = sf && sf.rooms.find((x) => x.id === arguments[0]);
+          snapRoom = sr ? PlanScene.roomPoints(sr)[0] : null;
+        }
+        return {room: PlanScene.roomPoints(r)[0], name: r.name, ws: (f.bdh && f.bdh.wall_screen || []).slice(),
+                busy: Canvas.busy(), undo: Store.S.undoStack.length,
+                labels: Store.S.undoStack.slice(-2).map((e) => e.label || null),
+                redo: redo ? redo.label || null : null, snapRoom};
+    """
+
+    def test_an_undo_or_edit_mid_drag_settles_the_drag_first(self):
+        """Reviewer: an undo or another edit during a drag snapshotted (or
+        replaced) the project with the drag's live positions, and the drag
+        then went on editing. The drag is committed first, as its own undo
+        step, and nothing moves after that: an undo mid-drag takes the move
+        back and redo restores it; a second edit mid-drag lands after the
+        move, and undoing twice takes both back."""
+        d = store.ensure_draft()
+        store.save_draft(self.drag_doc(), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        rid = self.browser.execute_script("return Store.floor().rooms.find((r) => r.name === 'Great room').id")
+        st = lambda: self.browser.execute_script(self.UNDO_STATE_JS, rid)
+
+        def press_and_move(kind):
+            self.browser.execute_script("Store.select(null)")
+            time.sleep(0.2)
+            g = self.browser.execute_script(self.GRAB_JS, kind)
+            self.assertIsNotNone(g["at"], g)
+            x, y = g["at"]["x"], g["at"]["y"]
+            self._mouse("mouseMoved", x, y, 0)
+            self._mouse("mousePressed", x, y)
+            for k in range(1, 9):
+                self._mouse("mouseMoved", x + 11 * k, y + 4 * k)
+            time.sleep(0.2)
+            return x + 88, y + 32
+
+        def keep_moving_and_release(x, y):
+            for k in range(1, 7):
+                self._mouse("mouseMoved", x + 10 * k, y + 6 * k)
+            self._mouse("mouseReleased", x + 60, y + 36, 0)
+            time.sleep(0.3)
+
+        for kind, key in (("room", "room"), ("wall screen", "ws")):
+            with self.subTest(kind=kind, case="undo, then redo, during the drag"):
+                s0 = st()
+                x, y = press_and_move(kind)
+                seen = st()
+                self.assertNotEqual(seen[key], s0[key], "the %s didn't follow: %r" % (kind, seen))
+                self.browser.execute_script("Store.undo()")
+                s1 = st()
+                self.assertFalse(s1["busy"], "the drag is still going after the undo: %r" % s1)
+                self.assertEqual(s1[key], s0[key], "the undo didn't take the move back: %r" % s1)
+                self.assertEqual(s1["undo"], s0["undo"], s1)
+                keep_moving_and_release(x, y)
+                s2 = st()
+                self.assertEqual(s2[key], s0[key], "the drag went on after the undo: %r" % s2)
+                self.assertEqual(s2["redo"], "move " + kind, s2)
+                self.browser.execute_script("Store.redo()")
+                s3 = st()
+                self.assertEqual(s3[key], seen[key], "redo didn't restore the move: %r" % s3)
+                self.browser.execute_script("Store.undo()")
+                self.assertEqual(st()[key], s0[key])
+                self._settled()
+            with self.subTest(kind=kind, case="a second edit during the drag"):
+                s0 = st()
+                x, y = press_and_move(kind)
+                seen = st()
+                self.assertNotEqual(seen[key], s0[key], "the %s didn't follow: %r" % (kind, seen))
+                self.browser.execute_script(
+                    "Store.mutate(() => { Store.floor().rooms.find((r) => r.id === arguments[0]).name = 'Lounge'; }, 'rename room')", rid)
+                s1 = st()
+                self.assertFalse(s1["busy"], "the drag is still going after the edit: %r" % s1)
+                self.assertEqual(s1["undo"], s0["undo"] + 2, s1)
+                self.assertEqual(s1["labels"], ["move " + kind, "rename room"], s1)
+                self.assertEqual(s1[key], seen[key], s1)
+                if kind == "room":
+                    self.assertEqual(s1["snapRoom"], seen["room"], "the edit's snapshot doesn't hold the move: %r" % s1)
+                keep_moving_and_release(x, y)
+                s2 = st()
+                self.assertEqual(s2[key], seen[key], "the drag went on after the edit: %r" % s2)
+                self.assertEqual(s2["undo"], s0["undo"] + 2, s2)
+                self.browser.execute_script("Store.undo()")
+                s3 = st()
+                self.assertEqual((s3["name"], s3[key]), ("Great room", seen[key]), "one undo should take back the rename only: %r" % s3)
+                self.browser.execute_script("Store.undo()")
+                s4 = st()
+                self.assertEqual((s4["name"], s4[key]), ("Great room", s0[key]), s4)
+                self._settled()
+
+    WALL_ORDER_JS = """
+        const f = Store.floor(), r = f.rooms.find((x) => x.name === 'Wedge');
+        const edges = PlanScene.roomEdges(r), e = edges.find((x) => x.index === 0);
+        const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]);
+        const u = [(e.b[0] - e.a[0]) / len, (e.b[1] - e.a[1]) / len];
+        const ops = (f.openings || []).filter((o) => o.room === r.id).map((o) => {
+          let s;
+          if (e.diagonal) s = o.at + o.w / 2;
+          else { const k = e.horizontal ? 0 : 1; s = ((o.at + o.w / 2) - e.a[k]) / u[k]; }
+          return {fromA: s, w: o.w, shade: o.bdh && o.bdh.shade ? o.bdh.shade.entity_id : null};
+        });
+        return {a: e.a, b: e.b, len, diagonal: !!e.diagonal, ops};
+    """
+
+    def test_a_polygon_wall_turned_through_vertical_keeps_its_openings_in_order(self):
+        """Reviewer: a polygon wall dragged through vertical swapped its two
+        windows; their order followed an angle threshold, not the wall's
+        ends. The window nearer the wall's start corner stays nearer it,
+        the gap between them is kept, the shade stays bound, and undo puts
+        it back."""
+        doc = self.rooms_doc([("Wedge", [(10, 0), (20, 10), (20, 20), (40, 20)])],
+                             openings=[(0, 0, 2, 2, "window", "cover.drag_shade"),
+                                       (0, 0, 6, 2, "window", None)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self.browser.execute_script("Canvas.zoomStep(0.6)")
+        time.sleep(0.4)
+        w0 = self.browser.execute_script(self.OPS_JS, "Wedge")
+        self.assertEqual(w0["saved"], {"openings": 2, "shaded": ["cover.drag_shade"]}, w0)
+        o0 = self.browser.execute_script(self.WALL_ORDER_JS)
+        byshade = lambda o: sorted(o["ops"], key=lambda x: x["shade"] is None)
+        sh0, pl0 = byshade(o0)
+        self.assertAlmostEqual(sh0["fromA"], 3, 2, o0)
+        self.assertAlmostEqual(pl0["fromA"] - sh0["fromA"], 4, 2, o0)
+        ia = [i for i, p in enumerate(w0["pts"]) if abs(p[0] - 10) < 1e-6 and abs(p[1]) < 1e-6]
+        self.assertEqual(len(ia), 1, w0)
+        for name, legs, want in (("to vertical", [(10, -5)], (20, -5)),
+                                 ("through vertical and past", [(10, -5), (14, 11)], (34, 6))):
+            with self.subTest(case=name):
+                h = self._corner_handle("Wedge", ia[0])
+                # With Alt, which turns off every latch and neighbour snap, so
+                # the corner goes where the pointer goes on any build and
+                # only the openings' order is being tested.
+                self._drag(h["at"], [(dx * h["px"], dy * h["px"]) for dx, dy in legs], modifiers=1)
+                w1 = self.browser.execute_script(self.OPS_JS, "Wedge")
+                o1 = self.browser.execute_script(self.WALL_ORDER_JS)
+                msg = "%s: %r %r" % (name, o1, w1)
+                self.assertLessEqual(abs(o1["a"][0] - want[0]) + abs(o1["a"][1] - want[1]), 0.6, "the corner didn't go there: " + msg)
+                self.assertIsNone(w1["err"], msg)
+                self.assertEqual(w1["saved"], w0["saved"], "an opening or its shade was dropped: " + msg)
+                sh, pl = byshade(o1)
+                self.assertEqual(sh["shade"], "cover.drag_shade", msg)
+                self.assertLess(sh["fromA"], pl["fromA"], "the windows swapped: " + msg)
+                self.assertAlmostEqual(pl["fromA"] - sh["fromA"], 4, 2, "the gap changed: " + msg)
+                for o in o1["ops"]:
+                    self.assertGreaterEqual(o["fromA"] - o["w"] / 2, -1e-3, "off its wall: " + msg)
+                    self.assertLessEqual(o["fromA"] + o["w"] / 2, o1["len"] + 1e-3, "off its wall: " + msg)
+                self.assertEqual(w1["undo"], w0["undo"] + 1, msg)
+                self.browser.execute_script("Store.undo()")
+                wu = self.browser.execute_script(self.OPS_JS, "Wedge")
+                self.assertEqual((wu["pts"], wu["ops"]), (w0["pts"], w0["ops"]), "undo didn't put it back: " + name)
+
+
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):
     """The guest plan on a 390 px phone, in a real browser."""

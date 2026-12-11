@@ -37,7 +37,8 @@ and that this list and the manifest agree.
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
   Moving a room, item or group follows the pointer on both axes (grid snap
   per axis; Shift constrains to one axis); the upstream axis latch is kept
-  for corner drags only, and its diagonal latch now lets go. A room that
+  for nothing: a corner drag also follows the pointer on both axes unless
+  Shift is held. A room that
   moves (drag, group drag, arrow keys, align) carries its doors and windows
   with it, and the pins and furniture whose centre is inside it; upstream
   left them behind. A corner drag stays on its own side of the opposite corner,
@@ -51,9 +52,17 @@ and that this list and the manifest agree.
   autosave while a drag is in progress; a drag that loses its pointer (lost
   capture, a pointerup elsewhere, a mouse back with no button) is committed
   as one undo step before autosave is let go; so is one whose floor is
-  switched or whose project is replaced mid-drag, on its own floor. When the board grows
-  left or up to take in something moved past the origin, the scroll moves
-  with it so the drawing stays put under the pointer. Fit frames
+  switched or whose project is replaced mid-drag, on its own floor, and so is
+  one in progress when an undo, redo or any other edit reaches the store.
+  Openings keep their order from the wall's start corner, so a wall that
+  turns past vertical doesn't swap them. The board is the content (or the
+  empty floor's patch) with a pane-sized margin on every side and the grid
+  across all of it; it holds still during a drag unless the drawing leaves
+  it. When it moves its origin, the scroll moves with it so the drawing
+  stays put under the pointer, and zooming holds the point under the
+  pointer (or the middle of the pane, with no pointer) in plan feet; Fit
+  rebuilds the board if a cheap resize left too little margin to centre
+  the drawing. Fit frames
   the floor's content, or a 40 by 30 ft patch at the origin on an empty
   floor, at no more than 2x, in the part of the pane the tablet's floating
   palette and inspector leave uncovered (however narrow, at whatever zoom
@@ -64,12 +73,14 @@ and that this list and the manifest agree.
 - `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
   editor, mirrored furniture, BDH device pins in place of FPS markers,
   labels and pins a fixed size on screen, an overlay layer for the
-  wall-screen marker, and a frame (`frameOf`) that grows to take in rooms,
+  wall-screen marker, a frame (`frameOf`) that grows to take in rooms,
   items, the wall screen and the trace photo moved above or left of the
-  origin instead of clipping them.
+  origin instead of clipping them, or takes the editor's board outright
+  (`opts.board`), and a grid over that whole board (`opts.grid.major`).
 - `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
   device in More controls when its last pin or window is deleted
-  (`BDHAdapter.keepMoreControls`).
+  (`BDHAdapter.keepMoreControls`). `beforeChange` hooks run before any
+  mutate, undo, redo or project swap, so a drag in progress settles first.
 
 ## Ours
 
@@ -86,10 +97,12 @@ and that this list and the manifest agree.
   trace photo, wall-screen marker, Snap menu, status bar, item toolbar). Its
   handle drags listen on the window, so a handle rebuilt mid-drag doesn't
   strand them, and hold autosave until they commit. A floor switch, a new
-  project, Preview, Publish or the trace photo commits them first.
+  project, Preview, Publish, the trace photo or any store change commits
+  them first. A photo corner drag keeps the photo's aspect ratio.
 - `css/bdh-editor.css`: the dark restyle and 48 px touch targets. The
   status bar readouts never wrap the bar: a wrap shortened the canvas, which
-  re-fitted and jumped under the pointer.
+  re-fitted and jumped under the pointer. The canvas stack has no margin
+  of its own; the board draws it.
 
 The tests in `device_control/test_plan.py` (`EditorBrowserTests`) cover
 the wall snap and the status bar in a real browser.

@@ -734,14 +734,27 @@
       }
     }
   }
+  /* A photo corner resizes the photo about the opposite corner and keeps
+   * its shape: the corner slides along the photo's own diagonal, to where
+   * the pointer is nearest it, and never past the opposite corner. It used
+   * to set the width and the height on their own, which stretched the
+   * picture out of shape. `corners` are the photo's corners when the drag
+   * began. */
   function cornerDrag(fl, i, corners, ft) {
     const b = fl.bdh.background;
-    const o = corners[(i + 2) % 4];
+    const o = corners[(i + 2) % 4], c0 = corners[i];
     const rad = (Number(b.rotation) || 0) * Math.PI / 180;
-    const dx = ft.x - o[0], dy = ft.y - o[1];
-    const lx = dx * Math.cos(-rad) - dy * Math.sin(-rad), ly = dx * Math.sin(-rad) + dy * Math.cos(-rad);
-    const w = Math.max(2, Math.abs(lx)), hh = Math.max(2, Math.abs(ly));
-    const cx = o[0] + dx / 2, cy = o[1] + dy / 2;
+    const local = (x, y) => [x * Math.cos(-rad) - y * Math.sin(-rad), x * Math.sin(-rad) + y * Math.cos(-rad)];
+    const [w0x, w0y] = local(c0[0] - o[0], c0[1] - o[1]);
+    const w0 = Math.abs(w0x) || 1, h0 = Math.abs(w0y) || 1;
+    const sx = w0x < 0 ? -1 : 1, sy = w0y < 0 ? -1 : 1;
+    const [lx, ly] = local(ft.x - o[0], ft.y - o[1]);
+    let s = (lx * sx * w0 + ly * sy * h0) / (w0 * w0 + h0 * h0);
+    s = Math.max(s, 2 / Math.min(w0, h0));
+    const w = w0 * s, hh = h0 * s;
+    // The new centre: halfway from the opposite corner, in plan axes.
+    const hx = sx * w / 2, hy = sy * hh / 2;
+    const cx = o[0] + hx * Math.cos(rad) - hy * Math.sin(rad), cy = o[1] + hx * Math.sin(rad) + hy * Math.cos(rad);
     b.w = w; b.h = hh; b.x = cx - w / 2; b.y = cy - hh / 2;
   }
   /* Drag a handle: the plan follows live, and one undo step is recorded at
@@ -1053,6 +1066,9 @@
       if (reason === 'project' || reason === 'floor' || reason === 'selection' || reason === 'tool' || reason === 'remote') paintAll();
       else if (reason === 'view') requestAnimationFrame(() => { placeHandles(); placeToolbar(); });
     });
+    /* An edit, an undo or redo, or a new project waits for a handle drag
+     * still going to be committed first, so the snapshot holds it. */
+    if (Store.beforeChange) Store.beforeChange(() => { if (handleDrag) handleDrag.stop(); });
     const scroller = $('canvasScroll');
     let st = null;
     scroller.addEventListener('scroll', () => {

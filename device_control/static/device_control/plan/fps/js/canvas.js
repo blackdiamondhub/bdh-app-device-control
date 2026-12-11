@@ -221,10 +221,53 @@ window.Canvas = (function () {
     return scene.projector;
   }
 
+  /* BDH: the board the floor is drawn on, in feet: what is drawn (or, on an
+   * empty floor, the patch where the first room goes) with the same margin
+   * on every side, one pane wide and one pane high at the current zoom, so
+   * Fit can centre the drawing anywhere in the pane with the scrollbars in
+   * the middle, and the grid runs to every edge. It used to be the floor's
+   * extent from the origin (always 30 ft past the last wall, to the right
+   * and below only) inside a 100vw x 100vh CSS margin with no grid, so a new
+   * plan sat in a lopsided board with the grid off in the bottom right.
+   * While a drag is going on the board holds still (see below); it is
+   * fitted to the drawing again when the drag ends. */
+  const BOARD_MIN_FT = 20, GRID_MIN_PX = 8;
+  let heldBoard = null;
+  function boardFt() {
+    const floor = Store.floor(), c = contentFt();
+    if (!floor || !c) return null;
+    const pf = (Number(S.project && S.project.ppf) || 22) * (S.view.zoom || 1);
+    const mx = Math.max(BOARD_MIN_FT, ((wrap && wrap.clientWidth) || 1200) / pf);
+    const my = Math.max(BOARD_MIN_FT, ((wrap && wrap.clientHeight) || 800) / pf);
+    let b = [c[0] - mx, c[1] - my, c[2] + mx, c[3] + my];
+    if (busy() && heldBoard && heldBoard.floor === floor.id) {
+      /* Held still for the whole drag unless the drawing runs off it: every
+       * change of the board moves its origin and the scroll with it, and the
+       * browser rounds each scroll to a whole pixel, so a board that grew
+       * with every step of a drag left the pointer a few pixels (a snap
+       * step, zoomed out) behind where it was. */
+      const h = heldBoard.b;
+      if (c[0] >= h[0] && c[1] >= h[1] && c[2] <= h[2] && c[3] <= h[3]) return h;
+      b = [Math.min(b[0], h[0]), Math.min(b[1], h[1]), Math.max(b[2], h[2]), Math.max(b[3], h[3])];
+    }
+    heldBoard = { floor: floor.id, b };
+    return b;
+  }
+  /* The grid thins out when zoomed far out (one line every 1, 5, 25 ... ft)
+   * rather than drawing thousands of lines a pixel apart. */
+  function gridOpts() {
+    const base = S.view.gridSize < 1 ? 1 : S.view.gridSize;
+    const pf = (Number(S.project && S.project.ppf) || 22) * (S.view.zoom || 1);
+    let size = base;
+    while (size * pf < GRID_MIN_PX && size < 1e6) size *= 5;
+    return { show: S.view.showGrid, size, major: size === base ? 5 : size * 5 };
+  }
+
   function sceneOpts() {
     return {
       annotations: true, annotationScale: 1 / S.view.zoom,
-      grid: { show: S.view.showGrid, size: S.view.gridSize < 1 ? 1 : S.view.gridSize },
+      grid: gridOpts(),
+      board: boardFt(),
       states: Store.previewStates(S.view.live ? S.states : {}),
       boundaries: S.boundaries,
       flooring: S.flooring,
@@ -1886,7 +1929,11 @@ window.Canvas = (function () {
        * corner's x is what "change the height only" actually means here —
        * pinning the delta's x would be a different and wrong thing. */
       const start = PlanScene.roomPoints(drag.before)[drag.index];
-      const locked = applyLock(drag, ft.x - start[0], ft.y - start[1], ev, start);
+      /* BDH: a corner follows the pointer on both axes, snapped on each on
+       * its own; Shift holds it to one axis. The latch (applyLock's corner
+       * mode) caught whichever way the first few pixels went, so a diagonal
+       * resize went down or left but not both, or was forced onto 45°. */
+      const locked = applyLock(drag, ft.x - start[0], ft.y - start[1], ev, start, true);
       pts[drag.index] = [start[0] + locked.dx, start[1] + locked.dy];
       /* Onto a neighbour's corner or wall, unless Alt says "not quite" — or
        * the drag is locked to an axis, which a snap would pull it off. */
@@ -2079,6 +2126,16 @@ window.Canvas = (function () {
     S.activeFloorId = dragFloor.id;
     try { settle(); } finally { S.activeFloorId = now; }
     if (now !== dragFloor.id) Store.emit('floor');
+  }
+  /* BDH: the Store asks before it snapshots or replaces the project (an
+   * edit from a panel or the keyboard, an undo or redo, a project from
+   * elsewhere) while a drag is going on. The drag is committed first, on
+   * its own floor, as one undo step, exactly as letting go would; the
+   * change then lands on top of it. Afterwards the drag is over: later
+   * pointer moves find no drag and do nothing. */
+  function settleBeforeChange() {
+    if (drag) onStoreChange('remote');
+    else if (gesture) settle();
   }
 
   function endDrag(ev) {
@@ -2457,18 +2514,22 @@ window.Canvas = (function () {
         const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
         c = [e.a[0] + (e.b[0] - e.a[0]) * mid / len, e.a[1] + (e.b[1] - e.a[1]) * mid / len];
       } else c = e.horizontal ? [mid, e.fixed] : [e.fixed, mid];
-      out.push({ op, at: op.at, w, c, d: alongDir(e) });
+      /* BDH: and where it is measured from the wall's first end (the corner
+       * the wall starts at in the room's outline), which is what keeps the
+       * openings' order tied to the wall's ends however the wall turns. */
+      out.push({ op, at: op.at, w, c, s: fromStart(e, c) });
     }
     return out;
   }
-  /* The direction a wall's `at` grows in: a straight wall's runs along its
-   * axis, a diagonal one's from its first end. */
-  function alongDir(e) {
-    if (e.diagonal) {
-      const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
-      return [dx / len, dy / len];
-    }
-    return e.horizontal ? [1, 0] : [0, 1];
+  /* The unit direction from a wall's first end to its second, and how far
+   * along that a point lies from the first end. */
+  function wallDir(e) {
+    const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
+    return [dx / len, dy / len];
+  }
+  function fromStart(e, c) {
+    const u = wallDir(e);
+    return (c[0] - e.a[0]) * u[0] + (c[1] - e.a[1]) * u[1];
   }
   /* The openings on one wall are placed together, as a block: each keeps
    * its place in the house, and if the block no longer fits between the
@@ -2486,29 +2547,28 @@ window.Canvas = (function () {
       walls.get(e.index).list.push(o);
     }
     /* One reference point per wall is projected onto the wall as it is now;
-     * every other opening keeps its distance from it, measured along the
-     * wall as it was. Projected one by one onto a wall that had turned, the
-     * gaps shrank with the angle's cosine and the openings ran into each
-     * other. The wall's direction can only flip if it turns past a right
-     * angle, and then the block keeps its order in the house. */
+     * every other opening keeps its distance from it along the wall.
+     * Projected one by one onto a wall that had turned, the gaps shrank
+     * with the angle's cosine and the openings ran into each other.
+     * Distances run from the wall's first end, so the opening nearer that
+     * corner stays nearer it however far the wall turns: a wall dragged
+     * through vertical used to swap its openings when the turn crossed a
+     * right angle. `at` is then read back the way the wall measures it:
+     * from the first end on an angled wall, as x or y on a straight one. */
     for (const w of walls.values()) {
-      const e = w.e, dn = alongDir(e);
-      let lo, hi, tOf;
-      if (e.diagonal) {
-        lo = 0; hi = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
-        tOf = (c) => (c[0] - e.a[0]) * dn[0] + (c[1] - e.a[1]) * dn[1];
-      } else {
-        lo = e.lo; hi = e.hi;
-        tOf = (c) => (e.horizontal ? c[0] : c[1]);
-      }
+      const e = w.e, u = wallDir(e);
       const ref = w.list[0];
-      const sign = (ref.d[0] * dn[0] + ref.d[1] * dn[1]) < 0 ? -1 : 1;
-      const tRef = tOf(ref.c);
-      w.lo = lo; w.hi = hi;
-      w.ops = w.list.map((o) => {
-        const s = (o.c[0] - ref.c[0]) * ref.d[0] + (o.c[1] - ref.c[1]) * ref.d[1];
-        return { o, t: tRef + sign * s - o.w / 2 };
-      });
+      const sRef = fromStart(e, ref.c);
+      let atOf;
+      if (e.diagonal) {
+        w.lo = 0; w.hi = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
+        atOf = (s, wd) => s - wd / 2;
+      } else {
+        w.lo = e.lo; w.hi = e.hi;
+        const k = e.horizontal ? 0 : 1;
+        atOf = (s, wd) => e.a[k] + u[k] * s - wd / 2;
+      }
+      w.ops = w.list.map((o) => ({ o, t: atOf(sRef + (o.s - ref.s), o.w) }));
     }
     const next = new Map();
     for (const w of walls.values()) {
@@ -2645,9 +2705,20 @@ window.Canvas = (function () {
     fitted = false;
     const next = Math.max(fitting ? FIT_MIN : 0.2, Math.min(6, z));
     if (!scene) { S.view.zoom = next; return; }
+    /* BDH: with no anchor, zoom about the middle of the pane. The plan used
+     * to sit centred in a scroller bigger than itself; on the board (whose
+     * margin follows the zoom) an unanchored zoom left the scroll where it
+     * was and the drawing somewhere off the pane. Fit centres afterwards. */
+    if (!anchor && !fitting) {
+      const r = wrap.getBoundingClientRect();
+      anchor = { x: r.left + wrap.clientWidth / 2, y: r.top + wrap.clientHeight / 2 };
+    }
     const box = anchor ? svg.getBoundingClientRect() : null;
-    const fx = box && box.width ? (anchor.x - box.left) / box.width : 0;
-    const fy = box && box.height ? (anchor.y - box.top) / box.height : 0;
+    /* BDH: the anchor is held in plan feet. The board's margin follows the
+     * zoom (boardFt), so a repaint can move the frame; the fraction of the
+     * old box no longer names the same point of the plan. */
+    const P0 = scene.projector, z0 = S.view.zoom || 1;
+    const fAt = box && box.width ? { x: P0.invX((anchor.x - box.left) / z0), y: P0.invY((anchor.y - box.top) / z0) } : null;
 
     S.view.zoom = next;
     if (light) {
@@ -2655,10 +2726,10 @@ window.Canvas = (function () {
       svg.setAttribute('height', scene.height * next);
     } else paint();
 
-    if (anchor) {
-      const after = svg.getBoundingClientRect();
-      wrap.scrollLeft += (after.left + fx * after.width) - anchor.x;
-      wrap.scrollTop += (after.top + fy * after.height) - anchor.y;
+    if (anchor && fAt) {
+      const after = svg.getBoundingClientRect(), P = scene.projector;
+      wrap.scrollLeft += (after.left + P.X(fAt.x) * next) - anchor.x;
+      wrap.scrollTop += (after.top + P.Y(fAt.y) * next) - anchor.y;
     }
     Store.emit('view');
   }
@@ -2688,16 +2759,16 @@ window.Canvas = (function () {
   /* BDH: Fit frames what is drawn, not the open-ended drawing area around
    * it (the area always runs 30 ft past the last wall). An empty floor
    * frames a house-sized patch at the grid's origin, where the first room
-   * goes: the board has wide margins to scroll into (bdh-editor.css), and
+   * goes: the board has a pane-sized margin all round (boardFt), and
    * fitting the whole board without centring it left a new plan scrolled
    * to its top-left margin with the grid off in the bottom right. */
   const EMPTY_FT = [40, 30];
   /* BDH: Fit goes as far out as the uncovered strip needs; a floor under it
    * clipped a big plan behind the panels. The buttons keep their 20 %. */
   const FIT_MAX = 2, FIT_MIN = 0.0005, MIN_SIDE = 0.5;
-  function drawingBox() {
+  function contentFt() {
     const floor = Store.floor();
-    if (!floor || !scene) return null;
+    if (!floor) return null;
     const xs = [], ys = [];
     for (const r of floor.rooms || []) {
       const pts = r.shape === 'poly' && Array.isArray(r.points) ? r.points
@@ -2713,10 +2784,18 @@ window.Canvas = (function () {
     if (Array.isArray(fb.wall_screen)) { xs.push(fb.wall_screen[0]); ys.push(fb.wall_screen[1]); }
     const bg = fb.background;
     if (bg && bg.w && bg.h) { xs.push(bg.x, bg.x + bg.w); ys.push(bg.y, bg.y + bg.h); }
-    if (!xs.length) { xs.push(0, EMPTY_FT[0]); ys.push(0, EMPTY_FT[1]); }
+    const ok = (v) => Number.isFinite(v);
+    const fx = xs.filter(ok), fy = ys.filter(ok);
+    if (!fx.length || !fy.length) return [0, 0, EMPTY_FT[0], EMPTY_FT[1]];
+    return [Math.min(...fx), Math.min(...fy), Math.max(...fx), Math.max(...fy)];
+  }
+  function drawingBox() {
+    if (!scene) return null;
+    const c = contentFt();
+    if (!c) return null;
     const P = scene.projector;
-    return { x: P.X(Math.min(...xs)), y: P.Y(Math.min(...ys)), w: Math.max(P.S(4), P.X(Math.max(...xs)) - P.X(Math.min(...xs))),
-      h: Math.max(P.S(4), P.Y(Math.max(...ys)) - P.Y(Math.min(...ys))) };
+    return { x: P.X(c[0]), y: P.Y(c[1]), w: Math.max(P.S(4), P.X(c[2]) - P.X(c[0])),
+      h: Math.max(P.S(4), P.Y(c[3]) - P.Y(c[1])) };
   }
   /* BDH: the part of the pane nothing covers. On a tablet (1300 px and
    * narrower) the palette and the inspector float over the canvas instead of
@@ -2749,14 +2828,28 @@ window.Canvas = (function () {
     if (b) return Math.max(FIT_MIN, Math.min(FIT_MAX, (w - m) / (b.w + 60), (h - m) / (b.h + 60)));
     return Math.max(FIT_MIN, Math.min(w / scene.width, h / scene.height));
   }
+  /* BDH: the board's margin follows the zoom, so after a cheap resize (only
+   * the SVG's box rescaled, the board not rebuilt) the margin can be too
+   * small to scroll the drawing to the middle of a narrow strip. If the
+   * scroll couldn't get there, rebuild the board and centre again. */
   function centreDrawing() {
-    const b = drawingBox();
-    if (!b) return;
-    const z = S.view.zoom;
-    const r = svg.getBoundingClientRect(), v = visibleRect();
-    const cx = r.left + (b.x + b.w / 2) * z, cy = r.top + (b.y + b.h / 2) * z;
-    wrap.scrollLeft += cx - (v.left + v.width / 2);
-    wrap.scrollTop += cy - (v.top + v.height / 2);
+    const off = () => {
+      const b = drawingBox();
+      if (!b) return null;
+      const z = S.view.zoom;
+      const r = svg.getBoundingClientRect(), v = visibleRect();
+      return [r.left + (b.x + b.w / 2) * z - (v.left + v.width / 2),
+              r.top + (b.y + b.h / 2) * z - (v.top + v.height / 2)];
+    };
+    for (let i = 0; i < 2; i++) {
+      const d = off();
+      if (!d) return;
+      wrap.scrollLeft += d[0];
+      wrap.scrollTop += d[1];
+      const e = off();
+      if (!e || (Math.abs(e[0]) <= 1 && Math.abs(e[1]) <= 1) || i) return;
+      paint();
+    }
   }
   /* While the view is fitted, a palette or inspector sliding over the
    * canvas changes the space the plan has, just as a docked one resizing
@@ -2843,6 +2936,8 @@ window.Canvas = (function () {
     });
     window.addEventListener('blur', cancelHold);
     Store.on(onStoreChange);
+    /* BDH: and before any edit, undo, redo or new project is snapshotted. */
+    if (Store.beforeChange) Store.beforeChange(settleBeforeChange);
     svg.addEventListener('keydown', ev => { if (ev.target.dataset.annotation && ['Enter',' '].includes(ev.key)) { ev.preventDefault(); ev.stopPropagation(); NotesUI.edit(ev.target.dataset.annotation); } });
 
     /* Hold Space to pan — promised by the Pan tool's own tooltip since the

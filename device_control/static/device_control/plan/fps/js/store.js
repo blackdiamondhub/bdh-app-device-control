@@ -102,9 +102,26 @@ window.Store = (function () {
     return (t && t.ui) || {};
   }
 
+  /* BDH: called before the project is snapshotted or replaced (an edit, an
+   * undo or redo, a project from elsewhere). A drag still in progress is
+   * settled first, so the snapshot never holds positions nobody has let go
+   * of and the drag never goes on editing a project that has gone. The
+   * settle commits through mutate itself; that inner call skips the hooks. */
+  const beforeHooks = [];
+  let inBefore = false;
+  function beforeChange(fn) { beforeHooks.push(fn); }
+  function settleFirst(why) {
+    if (inBefore) return;
+    inBefore = true;
+    try {
+      for (const f of beforeHooks.slice()) { try { f(why); } catch (e) { console.error(e); } }
+    } finally { inBefore = false; }
+  }
+
   /* The one write path. `label` shows up nowhere yet but makes the stack
    * readable in the console while debugging, which is worth the byte. */
   function mutate(fn, label) {
+    settleFirst('mutate');
     preserveDeployment();
     S.undoStack.push({ label, snapshot: clone(S.project) });
     if (S.undoStack.length > MAX_UNDO) S.undoStack.shift();
@@ -129,6 +146,7 @@ window.Store = (function () {
    * at all; it skips the replacement outright while there are unsaved local
    * edits, so a human mid-edit is never overwritten out from under them. */
   function replaceProject(project) {
+    settleFirst('remote');
     preserveDeployment();
     S.project = project;
     setSynced(project);
@@ -149,6 +167,7 @@ window.Store = (function () {
    * undo entry and not `replaceProject`: the result holds unsaved local edits,
    * so it stays dirty and the 'project' event saves it. */
   function adoptMerged(project) {
+    settleFirst('merge');
     preserveDeployment();
     S.project = project;
     preserveDeployment();
@@ -158,6 +177,7 @@ window.Store = (function () {
   }
 
   function undo() {
+    settleFirst('undo');
     preserveDeployment();
     const entry = S.undoStack.pop();
     if (!entry) return false;
@@ -172,6 +192,7 @@ window.Store = (function () {
   }
 
   function redo() {
+    settleFirst('redo');
     preserveDeployment();
     const entry = S.redoStack.pop();
     if (!entry) return false;
@@ -315,7 +336,7 @@ window.Store = (function () {
   return {
     S, on, emit, clone, sunConfig, previewStates,
     floor, theme, uiTheme, setAdvanced, setMultiSelect,
-    mutate, undo, redo, replaceProject, setSynced, adoptMerged,
+    mutate, undo, redo, replaceProject, setSynced, adoptMerged, beforeChange,
     uniqueId, newRoomId, newItemId, renameRoom,
     select, selected, toggleMulti, setMulti, isMulti, setTool, arm, snap,
     canUndo: () => S.undoStack.length > 0,
