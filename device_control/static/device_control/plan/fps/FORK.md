@@ -119,7 +119,8 @@ and that this list and the manifest agree.
   named on `#fpe-root`. Each save has a deadline (`timing`) and a client
   save id; `reconcile` reads the draft back after a deadline or a 409 and
   compares it with every payload whose outcome is unknown (a retry of the
-  same payload is one entry; at most 3 are kept). While any is unknown, a
+  same payload is one entry, and stays in doubt across attempts: a refused
+  retry doesn't clear an earlier attempt that timed out; at most 3 are kept). While any is unknown, a
   save is never a no-op: it goes with `fence`, which moves the server
   revision so the in-doubt one can't land on top.
 - `js/bdh-adapter.js`: converts between the BDH plan document and the

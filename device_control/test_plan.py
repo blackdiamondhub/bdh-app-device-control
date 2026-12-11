@@ -5047,9 +5047,19 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             n.puts.push({mode: 'fail502', names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
             return new Response('{"error": "bad gateway"}', {status: 502, headers: {'Content-Type': 'application/json'}});
           }
-          const mode = n.mode;
+          const mode = (n.queue && n.queue.length) ? n.queue.shift() : n.mode;
           n.puts.push({mode, names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
           n.mode = 'pass';
+          // 'held': hangs for the client; the test commits it later with
+          // __net.release() (a slow server finishing whenever it does).
+          if (mode === 'held') {
+            const held = Object.assign({}, o, {signal: undefined});
+            n.release = () => real(url, held).then((r) => { n.lateStatus = r.status; return r.status; });
+            return hang(o);
+          }
+          if (mode === '429') {
+            return new Response('{"error": "slow down"}', {status: 429, headers: {'Content-Type': 'application/json'}});
+          }
           if (mode === '502') {
             await new Promise((r) => setTimeout(r, n.slowMs));
             return new Response('{"error": "bad gateway"}', {status: 502, headers: {'Content-Type': 'application/json'}});
@@ -5327,6 +5337,50 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(self._draft_names(), ["Den after"], s)
         self.assertFalse(s["unsaved"], s)
         self.assertEqual(s["state"], "clean", s)
+
+    def test_a_refused_retry_keeps_the_earlier_save_in_doubt(self):
+        """Reviewer: PUT A timed out, its identical retry got a 429 and the
+        refusal deleted the shared record while A could still land. Undo
+        then took the no-op path and said Saved; A committed and the server
+        held the undone change. A refusal resolves only its own attempt: A
+        stays in doubt, the undo goes fenced, and A can't land on top."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        self._rename("Den saved")   # the base is the adapter's own output
+        self._settled()
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 300 }")
+        b.execute_script(self.NET_JS, "pass")
+        b.execute_script("window.__net.queue = ['held', '429']")
+        self._rename("Den moved")
+        WebDriverWait(b, 15).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 2)
+        WebDriverWait(b, 5).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "error")
+        s = self._save_state()
+        self.assertEqual([p["mode"] for p in s["puts"]], ["held", "429"], s)
+        self.assertEqual(s["puts"][0]["names"], s["puts"][1]["names"], "the retry wasn't identical: %r" % s)
+        self.assertTrue(s["unsaved"], s)
+        b.execute_script("Store.undo()")
+        self.assertEqual(self._save_state()["names"], ["Den saved"])
+        self.assertTrue(b.execute_script(
+            "return JSON.stringify(BDHAdapter.fromFps(Store.S.project, API.state.doc, {})) === JSON.stringify(API.state.doc)"),
+            "the undo isn't the saved document, so this doesn't test the no-op path")
+        end = time.time() + 15
+        while time.time() < end:
+            s = self._save_state()
+            if not s["unsaved"]:
+                break
+            self.assertEqual(self._draft_names(), ["Den saved"], s)
+            time.sleep(0.05)
+        else:
+            self.fail("never settled: %r" % self._save_state())
+        # A commits only now, after the editor said Saved.
+        status = b.execute_async_script("const done = arguments[0]; window.__net.release().then(done)")
+        time.sleep(0.5)
+        s = self._save_state()
+        self.assertEqual(self._draft_names(), ["Den saved"],
+                         "A landed on top of the undo (it got %s): %r" % (status, s))
+        self.assertEqual(status, 409, "A should have found its base gone: %r" % s)
+        self.assertFalse(s["unsaved"], s)
 
     def test_close_and_leaving_wait_for_the_save_to_be_acknowledged(self):
         """Reviewer: Close didn't warn while a save was in flight (the

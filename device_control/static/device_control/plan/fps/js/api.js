@@ -123,8 +123,15 @@ window.API = (function () {
       e.doc = doc;  // the validator's paths point into this one, not the last saved
       e.saveId = entry.id;
       if (late) e.timeout = true;
-      // A 4xx other than 409 was refused outright: it can't land later.
-      if (e.status && e.status < 500 && e.status !== 409 && unknown.indexOf(entry) >= 0) unknown.splice(unknown.indexOf(entry), 1);
+      /* BDH: uncertainty belongs to the entry, across attempts. An attempt
+       * that timed out, lost its answer or got a 5xx may still land, and
+       * marks the entry in doubt. A definite refusal (a 4xx other than 409)
+       * resolves only its own attempt: the entry goes only if no earlier
+       * attempt of it is in doubt. An entry in doubt stays until a later
+       * save supersedes its base (forget) or a read-back settles it
+       * (reconcile). */
+      if (late || !e.status || e.status >= 500) entry.doubt = true;
+      else if (e.status !== 409 && !entry.doubt && unknown.indexOf(entry) >= 0) unknown.splice(unknown.indexOf(entry), 1);
       throw e;
     } finally {
       clearTimeout(timer);
