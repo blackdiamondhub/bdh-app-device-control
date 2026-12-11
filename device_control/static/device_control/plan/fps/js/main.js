@@ -15,6 +15,18 @@
   const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
   let saveTimer = null;
   let saveHeld = false;
+  let inFlight = false, again = false;
+  /* BDH: save failures. `ackSeq` is the last edit the server acknowledged;
+   * `uncertain` the document of a save that ran past its deadline. */
+  let ackSeq = 0, uncertain = false, failures = 0, retryTimer = null;
+  /* BDH: a real conflict (the draft holds something this editor never sent).
+   * Kept apart from the indicator: edits after it stay local, with no
+   * saves, until the page is reloaded. */
+  let conflict = false;
+  /* BDH: a save of ours whose outcome is unknown (it may still land). The
+   * editor is not clean while one is: the next save goes fenced (api.js)
+   * so that it can't. */
+  const inDoubt = () => !!(API.unknownSaves && API.unknownSaves().length);
   if (window.Canvas && Canvas.onRelease) Canvas.onRelease(() => { if (saveHeld) { saveHeld = false; save(); } });
 
   /* ---------- saving, and saying so ----------
@@ -39,13 +51,15 @@
     saving: { label: 'Saving…', disabled: true, cls: 'primary saving' },
     error: { label: 'Retry save', disabled: false, cls: 'danger' },
     stale: { label: 'Reload', disabled: true, cls: 'danger' },
+    retrying: { label: 'Retrying…', disabled: false, cls: 'danger' },
   };
   let saveState = 'clean';
   let savedAt = null;
 
   function setSaveState(next) {
     saveState = next;
-    S.dirty = next === 'dirty' || next === 'error' || next === 'stale';
+    if (conflict && next !== 'stale') next = 'stale';
+    S.dirty = next === 'dirty' || next === 'error' || next === 'stale' || next === 'retrying';
     /* BDH: the top bar (bdh-editor.js) shows the state in the design's words. */
     if (window.BDHEditor) BDHEditor.saveState(next);
   }
@@ -60,7 +74,7 @@
 
   /* Kept as the old name so every existing caller reads the same. */
   function markSaved(saved) {
-    if (saved) savedAt = new Date();
+    if (saved) { savedAt = new Date(); ackSeq = editSeq; }
     else editSeq++;
     setSaveState(saved ? 'clean' : 'dirty');
   }
@@ -78,44 +92,113 @@
    * made it, which is exactly the anxiety this tool is supposed to remove. */
   function scheduleSave() {
     clearTimeout(saveTimer);
-    if (!autosaveOn() || saveState === 'stale') return;
+    if (!autosaveOn() || conflict || saveState === 'stale') return;
     /* BDH: short, so the status settles to Draft saved about a second after an edit. */
     saveTimer = setTimeout(save, 600);
   }
 
   async function save() {
     clearTimeout(saveTimer);
-    if (saveState === 'stale') return;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (conflict || saveState === 'stale') return;
     /* BDH: not mid-drag (the project holds live, uncommitted positions);
      * Canvas calls back when the drag commits or is dropped. */
     if (window.Canvas && Canvas.busy && Canvas.busy()) { saveHeld = true; return; }
     /* A save already in flight must not be joined by a second one: the two
      * would race to write the same document and the loser's toast would fire
-     * over a state that had already moved on. */
-    if (saveState === 'saving') return;
+     * over a state that had already moved on.
+     * BDH: tracked on its own, not by the indicator: an edit made while a
+     * save is in flight sets the indicator back to dirty, and the guard
+     * went with it (an undo mid-drag sent the move and its reversal
+     * together on the same revision). The next save goes once this one
+     * has answered. */
+    if (inFlight) { again = true; return; }
     const sentAt = editSeq;
+    inFlight = true;
     setSaveState('saving');
     /* A snapshot, not the live object: an edit made while the request is in
      * flight must not be recorded as already on the server. */
     const sent = JSON.parse(JSON.stringify(S.project));
+    let ok = false;
+    /* BDH: whether the server has caught up with the edit made by `upTo`
+     * (a save of ours found on the server); saves again if newer edits
+     * remain. */
+    const caughtUp = (upTo, project, savedAtRev) => {
+      if (project) Store.setSynced(Object.assign(project, { savedAt: savedAtRev }));
+      failures = 0;
+      if (upTo > ackSeq) ackSeq = upTo;
+      ok = true;
+      if (editSeq === ackSeq && !inDoubt()) markSaved(true);
+      else { savedAt = new Date(); setSaveState('dirty'); }
+    };
+    /* BDH: the draft was written since our base. If it holds a payload of
+     * ours (one whose outcome we never heard), it's ours: adopt it and go
+     * on. Only a real mismatch is a conflict. */
+    const settle = async () => {
+      const v = await API.reconcile();
+      if (v.verdict === 'landed') { caughtUp(v.meta ? v.meta.seq : 0, v.meta && v.meta.project, String(API.state.revision)); return true; }
+      if (v.verdict === 'stale') { const e = new Error('The draft was changed elsewhere'); e.status = 409; e.conflict = true; throw e; }
+      return false;   // 'resend': nothing of ours landed (yet)
+    };
     try {
-      const r = await API.saveProject(sent, S.synced && S.synced.savedAt);
-      Store.setSynced(Object.assign(sent, { savedAt: r && r.savedAt }));
-      /* Only clean if nothing changed while the write was in flight. If
-       * something did, the newer edit is still unsaved and says so. */
-      if (editSeq === sentAt) markSaved(true);
-      else { savedAt = new Date(); setSaveState('dirty'); scheduleSave(); }
+      /* BDH: the last save ran past its deadline. Find out whether it
+       * landed before sending anything on top of it. */
+      if (uncertain) {
+        uncertain = false;
+        if (await settle()) return;
+      }
+      let r;
+      try {
+        r = await API.saveProject(sent, S.synced && S.synced.savedAt, { seq: sentAt, project: sent });
+      } catch (e) {
+        if (e.status !== 409 || e.conflict) throw e;
+        // A save of ours that landed late (after a read-back, or with its
+        // answer lost) moved the revision on: check before calling it a conflict.
+        if (await settle()) return;
+        throw Object.assign(new Error('The draft is still at our base after a 409'), { status: 503 });
+      }
+      caughtUp(sentAt, sent, r && r.savedAt);
     } catch (e) {
       /* Written elsewhere since this tab loaded it: merge this tab's edits onto
        * the newer project and save THAT (adoptMerged schedules it), rather than
        * overwriting what an assistant or another tab just did. */
       /* BDH: a draft saved elsewhere since this tab loaded is not merged;
-       * the top bar offers a reload instead (bdh-editor.js). */
-      setSaveState(e.status === 409 ? 'stale' : 'error');
-      if (window.BDHEditor) BDHEditor.saveFailed(e);
-      else Panels.toast('Could not save: ' + e.message, true);
+       * the top bar offers a reload instead (bdh-editor.js). A 409 is first
+       * checked against the payloads this editor sent (above); a real
+       * conflict is never retried and stops autosave until a reload. A
+       * network error, a 5xx or a timeout keeps the work and retries with
+       * backoff; a timeout is checked against the server first. Anything
+       * else (a 4xx the validator gave) waits for the next edit or Retry. */
+      if (e.timeout) uncertain = true;
+      if (e.status === 409) {
+        conflict = true;
+        setSaveState('stale');
+        if (window.BDHEditor) BDHEditor.saveFailed(e);
+      } else if (e.timeout || !e.status || e.status >= 500) {
+        failures++;
+        setSaveState('retrying');
+        const t = API.timing || {};
+        const wait = Math.min((t.retryBaseMs || 1000) * 2 ** (failures - 1), t.retryMaxMs || 30000);
+        retryTimer = setTimeout(save, wait);
+        if (failures === 1 && window.BDHEditor && BDHEditor.saveRetrying) BDHEditor.saveRetrying(e);
+      } else {
+        setSaveState('error');
+        if (window.BDHEditor) BDHEditor.saveFailed(e);
+        else Panels.toast('Could not save: ' + e.message, true);
+      }
+    } finally {
+      inFlight = false;
+      const wanted = again;
+      again = false;
+      if (ok && !conflict && (editSeq !== ackSeq || inDoubt())) { if (wanted) save(); else scheduleSave(); }
     }
   }
+
+  /* BDH: an edit the server hasn't acknowledged yet, whatever the
+   * indicator says (it reads "Saving…", not dirty, while one is in flight).
+   * Close and leaving the page are guarded by this. */
+  function unsaved() { return editSeq !== ackSeq || inDoubt(); }
 
   async function loadStates() {
     try {
@@ -178,7 +261,9 @@
     smaller: () => Canvas.nudgeSize(1 / 1.15),
     bigger: () => Canvas.nudgeSize(1.15),
     duplicate: () => Canvas.duplicateSelected(),
-    delete: () => Canvas.deleteSelected(),
+    /* BDH: while drawing an outline, Backspace (or Delete) takes back its
+     * last corner and is always used up there, even with none left. */
+    delete: () => { if (S.tool === 'poly') { if (Canvas.popPolyPoint) Canvas.popPolyPoint(); } else Canvas.deleteSelected(); },
 
     undo: () => { Store.undo() || Panels.toast('Nothing to undo'); },
     redo: () => { Store.redo() || Panels.toast('Nothing to redo'); },
@@ -445,7 +530,7 @@
     });
 
     window.addEventListener('beforeunload', (ev) => {
-      if (S.dirty || NotesUI.isEditing()) { ev.preventDefault(); ev.returnValue = ''; }
+      if (!S.leaving && (S.dirty || unsaved() || NotesUI.isEditing())) { ev.preventDefault(); ev.returnValue = ''; }
     });
   }
 
@@ -596,6 +681,6 @@
   /* BDH: no live-update stream (api/project/stream); a stale save is
    * reported by the server's 409 instead. */
 
-  window.FPSMain = { runAction, setOverlay };
+  window.FPSMain = { runAction, setOverlay, unsaved };
   boot();
 }());

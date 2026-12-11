@@ -221,10 +221,53 @@ window.Canvas = (function () {
     return scene.projector;
   }
 
+  /* BDH: the board the floor is drawn on, in feet: what is drawn (or, on an
+   * empty floor, the patch where the first room goes) with the same margin
+   * on every side, one pane wide and one pane high at the current zoom, so
+   * Fit can centre the drawing anywhere in the pane with the scrollbars in
+   * the middle, and the grid runs to every edge. It used to be the floor's
+   * extent from the origin (always 30 ft past the last wall, to the right
+   * and below only) inside a 100vw x 100vh CSS margin with no grid, so a new
+   * plan sat in a lopsided board with the grid off in the bottom right.
+   * While a drag is going on the board holds still (see below); it is
+   * fitted to the drawing again when the drag ends. */
+  const BOARD_MIN_FT = 20, GRID_MIN_PX = 8;
+  let heldBoard = null;
+  function boardFt() {
+    const floor = Store.floor(), c = contentFt();
+    if (!floor || !c) return null;
+    const pf = (Number(S.project && S.project.ppf) || 22) * (S.view.zoom || 1);
+    const mx = Math.max(BOARD_MIN_FT, ((wrap && wrap.clientWidth) || 1200) / pf);
+    const my = Math.max(BOARD_MIN_FT, ((wrap && wrap.clientHeight) || 800) / pf);
+    let b = [c[0] - mx, c[1] - my, c[2] + mx, c[3] + my];
+    if (busy() && heldBoard && heldBoard.floor === floor.id) {
+      /* Held still for the whole drag unless the drawing runs off it: every
+       * change of the board moves its origin and the scroll with it, and the
+       * browser rounds each scroll to a whole pixel, so a board that grew
+       * with every step of a drag left the pointer a few pixels (a snap
+       * step, zoomed out) behind where it was. */
+      const h = heldBoard.b;
+      if (c[0] >= h[0] && c[1] >= h[1] && c[2] <= h[2] && c[3] <= h[3]) return h;
+      b = [Math.min(b[0], h[0]), Math.min(b[1], h[1]), Math.max(b[2], h[2]), Math.max(b[3], h[3])];
+    }
+    heldBoard = { floor: floor.id, b };
+    return b;
+  }
+  /* The grid thins out when zoomed far out (one line every 1, 5, 25 ... ft)
+   * rather than drawing thousands of lines a pixel apart. */
+  function gridOpts() {
+    const base = S.view.gridSize < 1 ? 1 : S.view.gridSize;
+    const pf = (Number(S.project && S.project.ppf) || 22) * (S.view.zoom || 1);
+    let size = base;
+    while (size * pf < GRID_MIN_PX && size < 1e6) size *= 5;
+    return { show: S.view.showGrid, size, major: size === base ? 5 : size * 5 };
+  }
+
   function sceneOpts() {
     return {
       annotations: true, annotationScale: 1 / S.view.zoom,
-      grid: { show: S.view.showGrid, size: S.view.gridSize < 1 ? 1 : S.view.gridSize },
+      grid: gridOpts(),
+      board: boardFt(),
       states: Store.previewStates(S.view.live ? S.states : {}),
       boundaries: S.boundaries,
       flooring: S.flooring,
@@ -335,6 +378,8 @@ window.Canvas = (function () {
      * guides and the measure group are drawn into it fresh. */
     painted.overlay.replaceChildren();
     drawSelection();
+    /* BDH: an outline being drawn survives a repaint (a scroll, a zoom). */
+    if (polyPts) drawPolyGhost(polyCursor);
   }
 
   /* Invisible hit targets, as scene nodes so they are patched like the rest.
@@ -616,11 +661,17 @@ window.Canvas = (function () {
       ov.appendChild(el('path', { d, class: 'sel-outline' }));
       // Vertex handles: a rect room exposes its four corners, a polygon every
       // point. Dragging either edits the room in place.
-      const g = el('g', { 'pointer-events': 'all' });
+      /* BDH: squares like the trace photo's corners, 15 px on screen at any
+       * zoom, grabbed by the usual 48 px target (they were 11 px circles
+       * that shrank with the zoom). */
+      const g = el('g', { 'pointer-events': 'all', class: 'vertex-handle' });
+      const vs = 15 / (S.view.zoom || 1);
       pts.forEach((p, i) => {
-        const h = el('circle', { cx: P.X(p[0]), cy: P.Y(p[1]), r: 5.5, class: 'handle' });
-        h.dataset.vertex = i;
-        g.appendChild(h);
+        const x = P.X(p[0]), y = P.Y(p[1]);
+        const hit = hitBox(g, x, y, 'cursor:nwse-resize');
+        hit.dataset.vertex = i;
+        g.appendChild(el('rect', { x: x - vs / 2, y: y - vs / 2, width: vs, height: vs, rx: vs / 5,
+          class: 'handle vertex', 'pointer-events': 'none', 'data-vertex-mark': i }));
       });
       ov.appendChild(g);
     } else {
@@ -1526,12 +1577,7 @@ window.Canvas = (function () {
       return;
     }
 
-    if (S.tool === 'poly') {
-      if (!polyPts) polyPts = [];
-      polyPts.push([ft.x, ft.y]);
-      drawPolyGhost(ft);
-      return;
-    }
+    if (S.tool === 'poly') { polyPress(ev, ft); return; }
 
     if (S.tool === 'aperture') {
       const hit = nearestEdge(raw, 1.5);
@@ -1557,6 +1603,7 @@ window.Canvas = (function () {
       const room = Store.selected();
       drag = { mode: 'vertex', index: +target.dataset.vertex, room: room.id, before: Store.clone(room),
         walls: wallOpenings(Store.floor(), room), lastOk: PlanScene.roomPoints(room)[+target.dataset.vertex].slice() };
+      drag.grab = [drag.lastOk[0] - raw.x, drag.lastOk[1] - raw.y];
       drag.ops = drag.walls;
       try { svg.setPointerCapture(ev.pointerId); } catch {}
       return;
@@ -1688,7 +1735,7 @@ window.Canvas = (function () {
     onStatus({ x: raw.x, y: raw.y, room: room ? room.name : '' });
 
     if (!drag) {
-      if (S.tool === 'poly' && polyPts) drawPolyGhost(feetAt(ev));
+      if (S.tool === 'poly' && polyPts) drawPolyGhost(polyCursorAt(ev));
       else if (S.tool === 'aperture') {
         const hit = nearestEdge(raw, 1.5);
         if (hit) {
@@ -1886,7 +1933,16 @@ window.Canvas = (function () {
        * corner's x is what "change the height only" actually means here —
        * pinning the delta's x would be a different and wrong thing. */
       const start = PlanScene.roomPoints(drag.before)[drag.index];
-      const locked = applyLock(drag, ft.x - start[0], ft.y - start[1], ev, start);
+      /* BDH: a corner follows the pointer on both axes, snapped on each on
+       * its own; Shift holds it to one axis. The latch (applyLock's corner
+       * mode) caught whichever way the first few pixels went, so a diagonal
+       * resize went down or left but not both, or was forced onto 45°. */
+      /* BDH: by how far the pointer went from where it grabbed the handle,
+       * so a press anywhere on the 48 px target doesn't jump the corner to
+       * the pointer; snapped on each axis. */
+      const g = drag.grab || [0, 0];
+      const at = { x: Store.snap(raw.x + g[0]), y: Store.snap(raw.y + g[1]) };
+      const locked = applyLock(drag, at.x - start[0], at.y - start[1], ev, start, true);
       pts[drag.index] = [start[0] + locked.dx, start[1] + locked.dy];
       /* Onto a neighbour's corner or wall, unless Alt says "not quite" — or
        * the drag is locked to an axis, which a snap would pull it off. */
@@ -2027,6 +2083,9 @@ window.Canvas = (function () {
   }
   function released() {
     if (busy()) return;
+    /* BDH: a drag settled by a change the Store is still making (an undo, a
+     * rename) lets go when that change is done (Store.afterChange). */
+    if (Store.changing && Store.changing()) return;
     for (const f of releaseHooks.slice()) { try { f(); } catch (e) { /* a hook must not break the canvas */ } }
   }
   function holdSave(on) {
@@ -2064,6 +2123,7 @@ window.Canvas = (function () {
    * no drag and do nothing. */
   let dragFloor = null;
   function onStoreChange(reason) {
+    if (polyPts && ((reason === 'tool' && S.tool !== 'poly') || ['floor', 'remote', 'project'].includes(reason))) cancelPoly();
     if (!drag || !['floor', 'remote', 'project'].includes(reason)) return;
     const alive = !!dragFloor && !!S.project && (S.project.floors || []).includes(dragFloor);
     if (!alive) {
@@ -2079,6 +2139,16 @@ window.Canvas = (function () {
     S.activeFloorId = dragFloor.id;
     try { settle(); } finally { S.activeFloorId = now; }
     if (now !== dragFloor.id) Store.emit('floor');
+  }
+  /* BDH: the Store asks before it snapshots or replaces the project (an
+   * edit from a panel or the keyboard, an undo or redo, a project from
+   * elsewhere) while a drag is going on. The drag is committed first, on
+   * its own floor, as one undo step, exactly as letting go would; the
+   * change then lands on top of it. Afterwards the drag is over: later
+   * pointer moves find no drag and do nothing. */
+  function settleBeforeChange() {
+    if (drag) onStoreChange('remote');
+    else if (gesture) settle();
   }
 
   function endDrag(ev) {
@@ -2260,36 +2330,150 @@ window.Canvas = (function () {
     }
   }
 
+  /* BDH: finishing an outline. Upstream only finished on a double-click
+   * (whose two presses first added two more corners on top of each other),
+   * Enter or a right-click, and "tap the first corner again" just added a
+   * corner there, so on a tablet an outline could never be closed.
+   *
+   *   - a press within 24 px of the first corner (a 48 px target) closes
+   *     it, once there are three corners; the cursor snaps to that corner
+   *     and it lights up when the pointer is over it;
+   *   - a second press on the last corner within 500 ms (a double-click or
+   *     double-tap) finishes; a lone press there adds nothing;
+   *   - Enter and the coach bar's Finish button finish, Backspace takes
+   *     back the last corner, Esc and Cancel drop the outline;
+   *   - fewer than three corners never finish (and never vanish either).
+   * Leaving the tool, the floor or the project drops the outline. */
+  const POLY_HIT_PX = HIT_PX / 2;
+  /* A double press counts only on the same last corner (a few px of
+   * jitter), not on a new corner placed near it. */
+  const POLY_SAME_PX = 6;
+  let polyCursor = null, polyLastAt = -1e9, polyProblem = null;
+
+  /* Whether a new room with these corners would save, in words, or null.
+   * The outline goes through the adapter's own conversion (corners within
+   * 2 in merged, rounded to the inch, walls split where they meet other
+   * rooms) and the server's outline rule (schema._polygon_ok) on the
+   * result, so the editor can't accept what the save would refuse. */
+  const OUTLINE_WORDS = {
+    duplicate: 'Two corners are in the same place, or too close together to keep apart. Take one back with Backspace.',
+    area: 'The corners are all in a line. Add a corner off the line.',
+    cross: 'The outline crosses itself. Take corners back with Backspace and go round the room in order.',
+    other: 'This outline would cut into the room next to it. Take corners back with Backspace and keep to its walls.',
+  };
+  function outlineProblem(room) {
+    // Its own corners first, for the plainest reason (three in a line also
+    // reuse a wall once converted, which would read as "crosses itself").
+    const own = BDHAdapter.loopProblem(room.points.map((q) => [Math.round(q[0] * 12), Math.round(q[1] * 12)]));
+    if (own) return OUTLINE_WORDS[own];
+    if (!window.API || !API.state || !API.state.doc) return null;
+    const fl = Store.floor();
+    const trial = JSON.parse(JSON.stringify(S.project));
+    const tf = trial.floors.find((f) => f.id === fl.id);
+    if (!tf) return null;
+    tf.rooms = (tf.rooms || []).concat([room]);
+    const res = BDHAdapter.checkRoom(trial, API.state.doc, fl.id, room.id);
+    if (!res) return null;
+    // A problem the plan already had isn't this outline's doing.
+    if (BDHAdapter.checkRoom(S.project, API.state.doc, fl.id, room.id)) return null;
+    if (res.message) return res.message.replace(/^"[^"]*" is too small to save\.$/, OUTLINE_WORDS.duplicate);
+    return res.mine ? OUTLINE_WORDS[res.kind] : OUTLINE_WORDS.other;
+  }
+  function polyPx(ev, p) {
+    const r = svg.getBoundingClientRect(), z = S.view.zoom || 1, P = projector();
+    return Math.hypot(r.left + P.X(p[0]) * z - ev.clientX, r.top + P.Y(p[1]) * z - ev.clientY);
+  }
+  const polyCanClose = () => !!polyPts && polyPts.length >= 3;
+  function polyCursorAt(ev) {
+    const ft = feetAt(ev);
+    polyCursor = polyCanClose() && polyPx(ev, polyPts[0]) <= POLY_HIT_PX
+      ? { x: polyPts[0][0], y: polyPts[0][1], hot: true } : { x: ft.x, y: ft.y, hot: false };
+    return polyCursor;
+  }
+  function polyChanged() {
+    try { window.dispatchEvent(new CustomEvent('fps:poly', { detail: { points: polyPts ? polyPts.length : 0 } })); } catch (e) { /* no window events */ }
+  }
+  function polyPress(ev, ft) {
+    if (!polyPts) polyPts = [];
+    const n = polyPts.length;
+    if (polyCanClose() && polyPx(ev, polyPts[0]) <= POLY_HIT_PX) { finishPoly(); return; }
+    if (n && polyPx(ev, polyPts[n - 1]) <= POLY_SAME_PX) {
+      if (n >= 3 && ev.timeStamp - polyLastAt < 500) { finishPoly(); return; }
+      polyLastAt = ev.timeStamp;
+      return;
+    }
+    // A press that snaps onto the last corner adds nothing either.
+    if (n && polyPts[n - 1][0] === ft.x && polyPts[n - 1][1] === ft.y) { polyLastAt = ev.timeStamp; return; }
+    polyPts.push([ft.x, ft.y]);
+    polyLastAt = ev.timeStamp;
+    polyProblem = null;
+    polyCursor = { x: ft.x, y: ft.y, hot: false };
+    drawPolyGhost(polyCursor);
+    polyChanged();
+  }
+  function popPolyPoint() {
+    if (!polyPts || !polyPts.length) return false;
+    polyPts.pop();
+    polyProblem = null;
+    if (!polyPts.length) { polyPts = null; ghost(null); }
+    else drawPolyGhost(polyCursor);
+    polyChanged();
+    return true;
+  }
+
   function drawPolyGhost(cursor) {
-    if (!polyPts || !polyPts.length) return;
-    const P = scene.projector;
-    const pts = polyPts.concat(cursor ? [[cursor.x, cursor.y]] : []);
-    const d = pts.map((p, i) => `${i ? 'L' : 'M'} ${P.X(p[0])} ${P.Y(p[1])}`).join(' ') + (polyPts.length > 1 ? ' Z' : '');
-    const g = el('g');
+    if (!polyPts || !polyPts.length || !scene) return;
+    const P = scene.projector, z = S.view.zoom || 1;
+    const pts = polyPts.concat(cursor && !cursor.hot ? [[cursor.x, cursor.y]] : []);
+    const d = pts.map((p, i) => `${i ? 'L' : 'M'} ${P.X(p[0])} ${P.Y(p[1])}`).join(' ') + (pts.length > 2 || (cursor && cursor.hot) ? ' Z' : '');
+    const g = el('g', { 'pointer-events': 'none', 'data-poly-ghost': polyPts.length });
     g.appendChild(el('path', { d, class: 'ghost' }));
-    for (const p of polyPts) g.appendChild(el('circle', { cx: P.X(p[0]), cy: P.Y(p[1]), r: 3.5, class: 'handle' }));
+    const hot = !!(cursor && cursor.hot);
+    /* Touch has no hover to light the first corner up, so once the outline
+     * can close its 48 px target shows all the time there. */
+    const ring = hot || (polyCanClose() && touching());
+    polyPts.forEach((p, i) => {
+      const x = P.X(p[0]), y = P.Y(p[1]);
+      if (i === 0) {
+        if (ring) g.appendChild(el('circle', { cx: x, cy: y, r: POLY_HIT_PX / z, class: 'poly-close-ring' }));
+        g.appendChild(el('circle', { cx: x, cy: y, r: (hot ? 9 : 7) / z,
+          class: 'handle poly-first' + (hot ? ' hot' : ''), 'data-poly-first': hot ? 'hot' : '' }));
+      } else g.appendChild(el('circle', { cx: x, cy: y, r: 4 / z, class: 'handle poly-pt' }));
+    });
     ghost(g);
   }
 
   function finishPoly() {
-    if (!polyPts || polyPts.length < 3) { polyPts = null; ghost(null); return; }
+    if (!polyPts) return false;
+    if (polyPts.length < 3) { toast('A room needs at least three corners.', true); return false; }
+    /* BDH: an outline the server would refuse stays open to fix, with the
+     * reason, before anything reaches the store or the undo stack. */
     const name = `Room ${(Store.floor().rooms || []).length + 1}`;
     const id = Store.newRoomId(name);
     const pts = polyPts.map((p) => [round4(p[0]), round4(p[1])]);
+    const room = {
+      id, name, _autoId: true, shape: 'poly', rect: null, points: pts,
+      floor: 'default', outdoor: false, noLabel: false,
+      chip_at: null, chip_rotate: 0, part_of: null,
+    };
+    const problem = outlineProblem(room);
+    if (problem) { polyProblem = problem; toast(problem, true); polyChanged(); return false; }
+    polyProblem = null;
     polyPts = null;
+    polyCursor = null;
     ghost(null);
-    Store.mutate(() => {
-      Store.floor().rooms.push({
-        id, name, _autoId: true, shape: 'poly', rect: null, points: pts,
-        floor: 'default', outdoor: false, noLabel: false,
-        chip_at: null, chip_rotate: 0, part_of: null,
-      });
-    }, 'draw shape');
+    polyChanged();
+    Store.mutate(() => { Store.floor().rooms.push(room); }, 'draw shape');
     Store.select('room', id);
     Store.setTool('select');
+    return true;
   }
 
-  function cancelPoly() { polyPts = null; ghost(null); }
+  function cancelPoly() {
+    const had = !!polyPts;
+    polyPts = null; polyCursor = null; polyProblem = null;
+    if (had) { ghost(null); drawSelection(); polyChanged(); }
+  }
 
   /* The one place an item is actually created from a library type — shared by
    * the click-to-place tool below and by dropping a library button straight
@@ -2457,18 +2641,22 @@ window.Canvas = (function () {
         const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
         c = [e.a[0] + (e.b[0] - e.a[0]) * mid / len, e.a[1] + (e.b[1] - e.a[1]) * mid / len];
       } else c = e.horizontal ? [mid, e.fixed] : [e.fixed, mid];
-      out.push({ op, at: op.at, w, c, d: alongDir(e) });
+      /* BDH: and where it is measured from the wall's first end (the corner
+       * the wall starts at in the room's outline), which is what keeps the
+       * openings' order tied to the wall's ends however the wall turns. */
+      out.push({ op, at: op.at, w, c, s: fromStart(e, c) });
     }
     return out;
   }
-  /* The direction a wall's `at` grows in: a straight wall's runs along its
-   * axis, a diagonal one's from its first end. */
-  function alongDir(e) {
-    if (e.diagonal) {
-      const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
-      return [dx / len, dy / len];
-    }
-    return e.horizontal ? [1, 0] : [0, 1];
+  /* The unit direction from a wall's first end to its second, and how far
+   * along that a point lies from the first end. */
+  function wallDir(e) {
+    const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1], len = Math.hypot(dx, dy) || 1;
+    return [dx / len, dy / len];
+  }
+  function fromStart(e, c) {
+    const u = wallDir(e);
+    return (c[0] - e.a[0]) * u[0] + (c[1] - e.a[1]) * u[1];
   }
   /* The openings on one wall are placed together, as a block: each keeps
    * its place in the house, and if the block no longer fits between the
@@ -2486,29 +2674,28 @@ window.Canvas = (function () {
       walls.get(e.index).list.push(o);
     }
     /* One reference point per wall is projected onto the wall as it is now;
-     * every other opening keeps its distance from it, measured along the
-     * wall as it was. Projected one by one onto a wall that had turned, the
-     * gaps shrank with the angle's cosine and the openings ran into each
-     * other. The wall's direction can only flip if it turns past a right
-     * angle, and then the block keeps its order in the house. */
+     * every other opening keeps its distance from it along the wall.
+     * Projected one by one onto a wall that had turned, the gaps shrank
+     * with the angle's cosine and the openings ran into each other.
+     * Distances run from the wall's first end, so the opening nearer that
+     * corner stays nearer it however far the wall turns: a wall dragged
+     * through vertical used to swap its openings when the turn crossed a
+     * right angle. `at` is then read back the way the wall measures it:
+     * from the first end on an angled wall, as x or y on a straight one. */
     for (const w of walls.values()) {
-      const e = w.e, dn = alongDir(e);
-      let lo, hi, tOf;
-      if (e.diagonal) {
-        lo = 0; hi = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
-        tOf = (c) => (c[0] - e.a[0]) * dn[0] + (c[1] - e.a[1]) * dn[1];
-      } else {
-        lo = e.lo; hi = e.hi;
-        tOf = (c) => (e.horizontal ? c[0] : c[1]);
-      }
+      const e = w.e, u = wallDir(e);
       const ref = w.list[0];
-      const sign = (ref.d[0] * dn[0] + ref.d[1] * dn[1]) < 0 ? -1 : 1;
-      const tRef = tOf(ref.c);
-      w.lo = lo; w.hi = hi;
-      w.ops = w.list.map((o) => {
-        const s = (o.c[0] - ref.c[0]) * ref.d[0] + (o.c[1] - ref.c[1]) * ref.d[1];
-        return { o, t: tRef + sign * s - o.w / 2 };
-      });
+      const sRef = fromStart(e, ref.c);
+      let atOf;
+      if (e.diagonal) {
+        w.lo = 0; w.hi = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) || 1;
+        atOf = (s, wd) => s - wd / 2;
+      } else {
+        w.lo = e.lo; w.hi = e.hi;
+        const k = e.horizontal ? 0 : 1;
+        atOf = (s, wd) => e.a[k] + u[k] * s - wd / 2;
+      }
+      w.ops = w.list.map((o) => ({ o, t: atOf(sRef + (o.s - ref.s), o.w) }));
     }
     const next = new Map();
     for (const w of walls.values()) {
@@ -2586,6 +2773,8 @@ window.Canvas = (function () {
   }
 
   function deleteSelected(options = {}) {
+    /* BDH: never while an outline is being drawn (its keys are its own). */
+    if (S.tool === 'poly') return;
     if (S.selection?.kind === 'annotation') { NotesUI.remove(S.selection.id); return; }
     const attached = options.withNotes ? new Set((Store.floor()?.annotations || [])
       .filter(n => Annotations.anchor(Store.floor(), n.target, S.library)).map(n => n.id)) : null;
@@ -2645,9 +2834,20 @@ window.Canvas = (function () {
     fitted = false;
     const next = Math.max(fitting ? FIT_MIN : 0.2, Math.min(6, z));
     if (!scene) { S.view.zoom = next; return; }
+    /* BDH: with no anchor, zoom about the middle of the pane. The plan used
+     * to sit centred in a scroller bigger than itself; on the board (whose
+     * margin follows the zoom) an unanchored zoom left the scroll where it
+     * was and the drawing somewhere off the pane. Fit centres afterwards. */
+    if (!anchor && !fitting) {
+      const r = wrap.getBoundingClientRect();
+      anchor = { x: r.left + wrap.clientWidth / 2, y: r.top + wrap.clientHeight / 2 };
+    }
     const box = anchor ? svg.getBoundingClientRect() : null;
-    const fx = box && box.width ? (anchor.x - box.left) / box.width : 0;
-    const fy = box && box.height ? (anchor.y - box.top) / box.height : 0;
+    /* BDH: the anchor is held in plan feet. The board's margin follows the
+     * zoom (boardFt), so a repaint can move the frame; the fraction of the
+     * old box no longer names the same point of the plan. */
+    const P0 = scene.projector, z0 = S.view.zoom || 1;
+    const fAt = box && box.width ? { x: P0.invX((anchor.x - box.left) / z0), y: P0.invY((anchor.y - box.top) / z0) } : null;
 
     S.view.zoom = next;
     if (light) {
@@ -2655,10 +2855,10 @@ window.Canvas = (function () {
       svg.setAttribute('height', scene.height * next);
     } else paint();
 
-    if (anchor) {
-      const after = svg.getBoundingClientRect();
-      wrap.scrollLeft += (after.left + fx * after.width) - anchor.x;
-      wrap.scrollTop += (after.top + fy * after.height) - anchor.y;
+    if (anchor && fAt) {
+      const after = svg.getBoundingClientRect(), P = scene.projector;
+      wrap.scrollLeft += (after.left + P.X(fAt.x) * next) - anchor.x;
+      wrap.scrollTop += (after.top + P.Y(fAt.y) * next) - anchor.y;
     }
     Store.emit('view');
   }
@@ -2688,16 +2888,16 @@ window.Canvas = (function () {
   /* BDH: Fit frames what is drawn, not the open-ended drawing area around
    * it (the area always runs 30 ft past the last wall). An empty floor
    * frames a house-sized patch at the grid's origin, where the first room
-   * goes: the board has wide margins to scroll into (bdh-editor.css), and
+   * goes: the board has a pane-sized margin all round (boardFt), and
    * fitting the whole board without centring it left a new plan scrolled
    * to its top-left margin with the grid off in the bottom right. */
   const EMPTY_FT = [40, 30];
   /* BDH: Fit goes as far out as the uncovered strip needs; a floor under it
    * clipped a big plan behind the panels. The buttons keep their 20 %. */
   const FIT_MAX = 2, FIT_MIN = 0.0005, MIN_SIDE = 0.5;
-  function drawingBox() {
+  function contentFt() {
     const floor = Store.floor();
-    if (!floor || !scene) return null;
+    if (!floor) return null;
     const xs = [], ys = [];
     for (const r of floor.rooms || []) {
       const pts = r.shape === 'poly' && Array.isArray(r.points) ? r.points
@@ -2712,11 +2912,28 @@ window.Canvas = (function () {
     const fb = floor.bdh || {};
     if (Array.isArray(fb.wall_screen)) { xs.push(fb.wall_screen[0]); ys.push(fb.wall_screen[1]); }
     const bg = fb.background;
-    if (bg && bg.w && bg.h) { xs.push(bg.x, bg.x + bg.w); ys.push(bg.y, bg.y + bg.h); }
-    if (!xs.length) { xs.push(0, EMPTY_FT[0]); ys.push(0, EMPTY_FT[1]); }
+    if (bg && bg.w && bg.h) {
+      /* BDH: the photo's corners as drawn, turned about its centre: the
+       * unturned rectangle clipped a long photo turned 90°. */
+      const cx = bg.x + bg.w / 2, cy = bg.y + bg.h / 2;
+      const rad = (Number(bg.rotation) || 0) * Math.PI / 180, co = Math.cos(rad), si = Math.sin(rad);
+      for (const [px, py] of [[bg.x, bg.y], [bg.x + bg.w, bg.y], [bg.x + bg.w, bg.y + bg.h], [bg.x, bg.y + bg.h]]) {
+        xs.push(cx + (px - cx) * co - (py - cy) * si);
+        ys.push(cy + (px - cx) * si + (py - cy) * co);
+      }
+    }
+    const ok = (v) => Number.isFinite(v);
+    const fx = xs.filter(ok), fy = ys.filter(ok);
+    if (!fx.length || !fy.length) return [0, 0, EMPTY_FT[0], EMPTY_FT[1]];
+    return [Math.min(...fx), Math.min(...fy), Math.max(...fx), Math.max(...fy)];
+  }
+  function drawingBox() {
+    if (!scene) return null;
+    const c = contentFt();
+    if (!c) return null;
     const P = scene.projector;
-    return { x: P.X(Math.min(...xs)), y: P.Y(Math.min(...ys)), w: Math.max(P.S(4), P.X(Math.max(...xs)) - P.X(Math.min(...xs))),
-      h: Math.max(P.S(4), P.Y(Math.max(...ys)) - P.Y(Math.min(...ys))) };
+    return { x: P.X(c[0]), y: P.Y(c[1]), w: Math.max(P.S(4), P.X(c[2]) - P.X(c[0])),
+      h: Math.max(P.S(4), P.Y(c[3]) - P.Y(c[1])) };
   }
   /* BDH: the part of the pane nothing covers. On a tablet (1300 px and
    * narrower) the palette and the inspector float over the canvas instead of
@@ -2749,14 +2966,28 @@ window.Canvas = (function () {
     if (b) return Math.max(FIT_MIN, Math.min(FIT_MAX, (w - m) / (b.w + 60), (h - m) / (b.h + 60)));
     return Math.max(FIT_MIN, Math.min(w / scene.width, h / scene.height));
   }
+  /* BDH: the board's margin follows the zoom, so after a cheap resize (only
+   * the SVG's box rescaled, the board not rebuilt) the margin can be too
+   * small to scroll the drawing to the middle of a narrow strip. If the
+   * scroll couldn't get there, rebuild the board and centre again. */
   function centreDrawing() {
-    const b = drawingBox();
-    if (!b) return;
-    const z = S.view.zoom;
-    const r = svg.getBoundingClientRect(), v = visibleRect();
-    const cx = r.left + (b.x + b.w / 2) * z, cy = r.top + (b.y + b.h / 2) * z;
-    wrap.scrollLeft += cx - (v.left + v.width / 2);
-    wrap.scrollTop += cy - (v.top + v.height / 2);
+    const off = () => {
+      const b = drawingBox();
+      if (!b) return null;
+      const z = S.view.zoom;
+      const r = svg.getBoundingClientRect(), v = visibleRect();
+      return [r.left + (b.x + b.w / 2) * z - (v.left + v.width / 2),
+              r.top + (b.y + b.h / 2) * z - (v.top + v.height / 2)];
+    };
+    for (let i = 0; i < 2; i++) {
+      const d = off();
+      if (!d) return;
+      wrap.scrollLeft += d[0];
+      wrap.scrollTop += d[1];
+      const e = off();
+      if (!e || (Math.abs(e[0]) <= 1 && Math.abs(e[1]) <= 1) || i) return;
+      paint();
+    }
   }
   /* While the view is fitted, a palette or inspector sliding over the
    * canvas changes the space the plan has, just as a docked one resizing
@@ -2843,6 +3074,9 @@ window.Canvas = (function () {
     });
     window.addEventListener('blur', cancelHold);
     Store.on(onStoreChange);
+    /* BDH: and before any edit, undo, redo or new project is snapshotted. */
+    if (Store.beforeChange) Store.beforeChange(settleBeforeChange);
+    if (Store.afterChange) Store.afterChange(() => released());
     svg.addEventListener('keydown', ev => { if (ev.target.dataset.annotation && ['Enter',' '].includes(ev.key)) { ev.preventDefault(); ev.stopPropagation(); NotesUI.edit(ev.target.dataset.annotation); } });
 
     /* Hold Space to pan — promised by the Pan tool's own tooltip since the
@@ -2924,6 +3158,7 @@ window.Canvas = (function () {
     locate: onScreen(locate), inspect: () => onInspect(),
     init, paint, fit: onScreen(fit), refit: onScreen(refit), zoomTo: onScreen(zoomTo), zoomStep: onScreen(zoomStep), deleteSelected: onScreen(deleteSelected),
     finishPoly, cancelPoly, drawSelection: onScreen(drawSelection), roomEdges,
+    popPolyPoint, polyCount: () => (polyPts ? polyPts.length : 0), polyPoints: () => (polyPts ? polyPts.map((p) => p.slice()) : []), polyProblem: () => polyProblem,
     usingTouch: () => touching(),
     nudgeRotation: onScreen(nudgeRotation), nudgeSize: onScreen(nudgeSize), nudgePosition: onScreen(nudgePosition),
     duplicateSelected: onScreen(duplicateSelected), alignMulti: onScreen(alignMulti), nodeToEl,

@@ -2379,6 +2379,59 @@ class AdapterRoundTripTests(TestCase):
         self.assertIn(lid, store.guest_devices(saved))
         self.assertIn("light.moved_lamp", store.floor_off_targets(saved, p.floor))
         self.assertNotIn("light.moved_lamp", store.floor_off_targets(saved, p.floor2))
+
+    def test_the_outline_check_refuses_what_the_save_would(self):
+        """The editor's outline check (loopProblem, on inches after the
+        adapter's corner merge) names duplicate, zero-area and crossing
+        outlines, and passes an ordinary room."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed")
+        cases = {
+            "square": ([[0, 0], [120, 0], [120, 120], [0, 120]], None),
+            "collinear": ([[0, 0], [60, 0], [120, 0]], "area"),
+            "duplicate": ([[0, 0], [120, 0], [120, 0], [0, 120]], "duplicate"),
+            "bow-tie": ([[0, 0], [120, 120], [120, 0], [0, 120]], "cross"),
+        }
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const out = {};"
+            "for (const k in cases) out[k] = window.BDHAdapter.loopProblem(cases[k][0]);"
+            "console.log(JSON.stringify(out));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS],
+                             input=json.dumps(cases), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(got, {k: v[1] for k, v in cases.items()})
+
+    def test_a_fenced_save_moves_the_revision_even_when_unchanged(self):
+        """The editor fences a save while an earlier one of its own is in
+        doubt: the revision moves even for the same document, so the
+        in-doubt save (on the old base) can no longer land."""
+        doc = Doc().build()
+        d = store.ensure_draft()
+        first = store.save_draft(doc, d.revision)
+        fenced = store.save_draft(copy.deepcopy(doc), first.revision, fence=True)
+        self.assertNotEqual(fenced.revision, first.revision)
+        late = copy.deepcopy(doc)
+        late["rooms"][0]["name"] = "Late"
+        with self.assertRaises(store.Stale):
+            store.save_draft(late, first.revision)
+
+    def test_the_draft_api_passes_fence_through(self):
+        admin_client(self)
+        doc = Doc().build()
+        d = store.ensure_draft()
+        rev = store.save_draft(doc, d.revision).revision
+        for fence, moved in ((False, False), ("yes", False), (True, True)):
+            r = self.client.put(reverse("device_control_plan_draft"), json.dumps(
+                {"base_revision": rev, "doc": doc, "fence": fence}), content_type="application/json")
+            self.assertEqual(r.status_code, 200, r.content)
+            self.assertEqual(r.json()["revision"] != rev, moved, fence)
+            rev = r.json()["revision"]
     def test_unchanged_save_keeps_the_revision(self):
         """The server side of a no-op save: the same document doesn't move
         the draft revision or rewrite the row."""
@@ -2882,22 +2935,24 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         return {pos, at, px, doc, clipped, wsbox, scr: pos ? Canvas.screenOf(pos[0][0], pos[0][1]) : null};
     """
 
-    def _mouse(self, kind, x, y, buttons=1):
+    def _mouse(self, kind, x, y, buttons=1, modifiers=0):
         self.browser.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
+            "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1,
+            "modifiers": modifiers})
 
-    def _drag(self, at, legs):
-        """Press at `at`, then move along each (dx, dy) leg in 4 px steps, then let go."""
+    def _drag(self, at, legs, modifiers=0):
+        """Press at `at`, then move along each (dx, dy) leg in 4 px steps, then
+        let go. `modifiers` is CDP's bit set (1 = Alt)."""
         x, y = at["x"], at["y"]
-        self._mouse("mouseMoved", x, y, 0)
-        self._mouse("mousePressed", x, y)
+        self._mouse("mouseMoved", x, y, 0, modifiers)
+        self._mouse("mousePressed", x, y, 1, modifiers)
         for dx, dy in legs:
             n = max(1, int(max(abs(dx), abs(dy)) / 4))
             for i in range(n):
                 x += dx / n
                 y += dy / n
-                self._mouse("mouseMoved", x, y)
-        self._mouse("mouseReleased", x, y, 0)
+                self._mouse("mouseMoved", x, y, 1, modifiers)
+        self._mouse("mouseReleased", x, y, 0, modifiers)
         time.sleep(0.3)
 
     def test_moves_follow_the_pointer_on_each_axis_for_every_kind(self):
@@ -3855,6 +3910,1501 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(s1["saved"]["Main floor"]["room"], seen, s1)
             self.browser.execute_script("Store.undo()")
             self.assertEqual(self.browser.execute_script(self.FLOORS_JS)["floors"], s0["floors"], "undo didn't put it back")
+
+    # ---- 2.7.0b3 (issue #24, items 31-35) ----
+
+    BOARD_JS = """
+        // What is drawn on the floor, in feet, the way the editor counts it
+        // (rooms, pins, furniture, the wall screen, the trace photo), or the
+        // 40 x 30 ft patch at the origin on an empty floor.
+        const f = Store.floor(), xs = [], ys = [];
+        for (const r of f.rooms || []) for (const p of PlanScene.roomPoints(r)) { xs.push(p[0]); ys.push(p[1]); }
+        for (const it of f.items || []) if (it.at) {
+          xs.push(it.at[0]); ys.push(it.at[1]);
+          if (it.kind === 'furniture' && it.props && it.props.w && it.props.h) { xs.push(it.at[0] + it.props.w); ys.push(it.at[1] + it.props.h); }
+        }
+        const fb = f.bdh || {};
+        if (Array.isArray(fb.wall_screen)) { xs.push(fb.wall_screen[0]); ys.push(fb.wall_screen[1]); }
+        if (fb.background && fb.background.w) { const g = fb.background; xs.push(g.x, g.x + g.w); ys.push(g.y, g.y + g.h); }
+        const box = xs.length ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] : [0, 0, 40, 30];
+        const wrap = document.getElementById('canvasScroll'), wr = wrap.getBoundingClientRect();
+        const a = Canvas.screenOf(box[0], box[1]), c = Canvas.screenOf(box[2], box[3]);
+        // The content's place in the scroller's whole scrollable area.
+        const left = a.x - wr.left - wrap.clientLeft + wrap.scrollLeft, top = a.y - wr.top - wrap.clientTop + wrap.scrollTop;
+        const w = c.x - a.x, h = c.y - a.y;
+        const svg = document.getElementById('canvas').getBoundingClientRect();
+        let grid = null;
+        for (const g of document.querySelectorAll('[id^="fps-grid"]')) {
+          if (!g.querySelector('line')) continue;
+          const r = g.getBoundingClientRect();
+          grid = grid ? [Math.min(grid[0], r.left), Math.min(grid[1], r.top), Math.max(grid[2], r.right), Math.max(grid[3], r.bottom)]
+                      : [r.left, r.top, r.right, r.bottom];
+        }
+        const sx = wrap.scrollWidth - wrap.clientWidth, sy = wrap.scrollHeight - wrap.clientHeight;
+        return {box, margins: {left, right: wrap.scrollWidth - left - w, top, bottom: wrap.scrollHeight - top - h},
+                ratio: [sx > 0 ? wrap.scrollLeft / sx : null, sy > 0 ? wrap.scrollTop / sy : null],
+                scroll: [wrap.scrollWidth, wrap.scrollHeight, wrap.clientWidth, wrap.clientHeight],
+                board: [svg.left, svg.top, svg.right, svg.bottom], grid, zoom: Store.S.view.zoom};
+    """
+
+    def _assert_board(self, b, fitted, label):
+        msg = "%s: %r" % (label, b)
+        m = b["margins"]
+        for one, other in (("left", "right"), ("top", "bottom")):
+            self.assertGreater(m[one], 50, "no margin to scroll into: " + msg)
+            self.assertLessEqual(abs(m[one] - m[other]), 0.05 * max(m[one], m[other]) + 4,
+                                 "%s and %s margins differ: %s" % (one, other, msg))
+        # The grid runs to every edge of the board.
+        self.assertIsNotNone(b["grid"], "no grid: " + msg)
+        gl, gt, gr, gb = b["grid"]
+        bl, bt, br, bb = b["board"]
+        self.assertLessEqual(gl, bl + 1, "the grid stops short of the board's left edge: " + msg)
+        self.assertLessEqual(gt, bt + 1, "the grid stops short of the board's top edge: " + msg)
+        self.assertGreaterEqual(gr, br - 1, "the grid stops short of the board's right edge: " + msg)
+        self.assertGreaterEqual(gb, bb - 1, "the grid stops short of the board's bottom edge: " + msg)
+        if fitted:
+            for r in b["ratio"]:
+                self.assertIsNotNone(r, "nothing to scroll: " + msg)
+                self.assertTrue(0.3 <= r <= 0.7, "the scrollbars aren't near the middle at Fit: " + msg)
+
+    def test_the_board_has_even_margins_and_grid_all_round(self):
+        """Stefan: the scrollbars were weird and the grid was still off to
+        the bottom right. The board is what is drawn (or an empty floor's
+        patch) with the same margin on every side and the grid across all
+        of it; at Fit the scrollbars sit near the middle. Also after a room
+        is dragged past the origin."""
+        for w, h in self.VIEW_SIZES:
+            with self.subTest(width=w, case="new plan"):
+                self._empty_plan()
+                self.open_editor(w, h)
+                self._wait_project()
+                self.browser.execute_script(
+                    "[...document.querySelectorAll('#bdhStart button')].find((b) => /Create floor/.test(b.textContent)).click()")
+                time.sleep(0.6)
+                b = self.browser.execute_script(self.BOARD_JS)
+                self._assert_board(b, True, "new plan at %d" % w)
+                if w == 1440:
+                    self._shot("b3-1440-new-plan-scrollbars.png")
+            with self.subTest(width=w, case="rooms, then one dragged past the origin"):
+                d = store.ensure_draft()
+                store.save_draft(self.drag_doc(), d.revision)
+                self.open_editor(w, h)
+                self._wait_project()
+                self._assert_board(self.browser.execute_script(self.BOARD_JS), True, "rooms at %d" % w)
+                self.browser.execute_script("Store.select(null)")
+                time.sleep(0.2)
+                g = self.browser.execute_script(self.GRAB_JS, "room")
+                self.assertIsNotNone(g["at"], g)
+                self._drag(g["at"], [(-9 * g["px"], -7 * g["px"])])
+                time.sleep(0.4)
+                b = self.browser.execute_script(self.BOARD_JS)
+                self.assertLess(b["box"][0], -5, "the room didn't go past the origin: %r" % b)
+                self.assertLess(b["box"][1], -3, "the room didn't go past the origin: %r" % b)
+                self._assert_board(b, False, "after the drag at %d" % w)
+                if w == 1440:
+                    self._shot("b3-1440-board-after-drag-past-origin.png")
+
+    def _corner_targets(self, room, index, targets, label):
+        """Drag corner `index` of `room` by each (dx, dy) ft, in 4 px steps
+        along a straight line; the corner lands at its start plus the
+        target, on both axes. Undo after each."""
+        w0 = self.browser.execute_script(self.OPS_JS, room)
+        start = w0["pts"][index]
+        for dx, dy in targets:
+            with self.subTest(shape=label, target=(dx, dy)):
+                h = self._corner_handle(room, index)
+                self._drag(h["at"], [(dx * h["px"], dy * h["px"])])
+                w1 = self.browser.execute_script(self.OPS_JS, room)
+                want = [start[0] + dx, start[1] + dy]
+                msg = "%s: corner %r by %r: %r" % (label, start, (dx, dy), w1["pts"])
+                try:
+                    self.assertEqual(w1["undo"], w0["undo"] + 1, msg)
+                    got = min(w1["pts"], key=lambda p: (p[0] - want[0]) ** 2 + (p[1] - want[1]) ** 2)
+                    self.assertLessEqual(abs(got[0] - want[0]), 0.26, msg)
+                    self.assertLessEqual(abs(got[1] - want[1]), 0.26, msg)
+                    yield w1
+                finally:
+                    if w1["undo"] > w0["undo"]:
+                        self.browser.execute_script("Store.undo()")
+                self.assertEqual(self.browser.execute_script(self.OPS_JS, room)["pts"], w0["pts"], "undo: " + msg)
+
+    def test_a_corner_resize_follows_the_pointer_on_both_axes(self):
+        """Stefan: resizing a room diagonally fought him; it went down or
+        left but not both. A corner drag latched onto one axis, or onto the
+        45-degree line, from its first few pixels. A corner now goes where
+        the pointer goes, snapped on each axis on its own: diagonal,
+        sideways and up-down, on a rectangle and on a polygon."""
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15), ("Studio", [(40, 0), (60, 0), (60, 15), (45, 15), (40, 10)])])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        w0 = self.browser.execute_script(self.OPS_JS, "Great room")
+        nw = min(range(4), key=lambda i: sum(w0["pts"][i]))
+        rect = ((-5, -4), (-6, -5.5), (-6, -1.5), (-1.5, -6), (-4, 0), (0, -3), (3, 2))
+        for w1 in self._corner_targets("Great room", nw, rect, "rectangle"):
+            x, y, bw, bh = w1["bbox"]
+            self.assertAlmostEqual(x + bw, 20, 3, "the anchor corner moved: %r" % w1)
+            self.assertAlmostEqual(y + bh, 15, 3, "the anchor corner moved: %r" % w1)
+            if w1["undo"] and abs(x + 5) < 0.01 and abs(y + 4) < 0.01:
+                self._shot("b3-1440-diagonal-corner-resize.png")
+        p0 = self.browser.execute_script(self.OPS_JS, "Studio")
+        ix = [i for i, p in enumerate(p0["pts"]) if abs(p[0] - 60) < 1e-6 and abs(p[1] - 15) < 1e-6]
+        self.assertEqual(len(ix), 1, p0)
+        poly = ((5, 4), (6, 5.5), (6, 1.5), (1.5, 6), (-3, 0), (0, 3))
+        for _ in self._corner_targets("Studio", ix[0], poly, "polygon"):
+            pass
+
+    def test_a_photo_corner_resize_keeps_the_photo_s_shape(self):
+        """Stefan: resizing the trace photo didn't keep its aspect ratio. A
+        corner drag in any direction, from each corner, changes the size but
+        not the shape, and the opposite corner stays put."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 24, "y": 24, "w": 240, "h": 120,
+                                          "rotation": 0, "opacity": 0.4, "locked": False, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self.browser.execute_script("BDHShell.openTrace()")
+        WebDriverWait(self.browser, 10).until(lambda br: br.execute_script(
+            "return document.querySelectorAll('.xh[aria-label=\"Photo corner\"]').length === 4"))
+        time.sleep(0.3)
+        bg_js = "const g = Store.floor().bdh.background; return [g.x, g.y, g.w, g.h];"
+        corners_js = """return [...document.querySelectorAll('.xh[aria-label="Photo corner"]')].map((el) => {
+            const r = el.getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2}; });"""
+        b0 = self.browser.execute_script(bg_js)
+        ratio = b0[2] / b0[3]
+        self.assertAlmostEqual(ratio, 2, 3, b0)
+        # A pull that is not along the diagonal: the photo follows the
+        # pointer's reach and keeps its shape. Outward and inward.
+        pulls = {0: [(-60, -10), (30, 40)], 1: [(70, -10), (-20, 30)], 2: [(20, 80), (-40, -10)], 3: [(-80, 10), (30, -30)]}
+        opposite = lambda b, i: [(b[0] + b[2], b[1] + b[3]), (b[0], b[1] + b[3]), (b[0], b[1]), (b[0] + b[2], b[1])][i]
+        for i in range(4):
+            for pull in pulls[i]:
+                with self.subTest(corner=i, pull=pull):
+                    at = self.browser.execute_script(corners_js)[i]
+                    if i == 2 and pull == pulls[2][0]:
+                        self._shot("b3-photo-resize-before.png")
+                    self._drag(at, [pull])
+                    b1 = self.browser.execute_script(bg_js)
+                    if i == 2 and pull == pulls[2][0]:
+                        self._shot("b3-photo-resize-after.png")
+                    msg = "corner %d by %r: %r -> %r" % (i, pull, b0, b1)
+                    self.assertNotAlmostEqual(b1[2], b0[2], 2, "the photo didn't resize: " + msg)
+                    self.assertLess(abs(b1[2] / b1[3] - ratio), ratio * 0.01, "the photo changed shape: " + msg)
+                    o0, o1 = opposite(b0, i), opposite(b1, i)
+                    self.assertAlmostEqual(o0[0], o1[0], 3, "the opposite corner moved: " + msg)
+                    self.assertAlmostEqual(o0[1], o1[1], 3, "the opposite corner moved: " + msg)
+                    self.assertEqual(self.browser.execute_script(
+                        "return (Store.S.undoStack.slice(-1)[0] || {}).label"), "resize photo", msg)
+                    self.browser.execute_script("Store.undo()")
+                    time.sleep(0.2)
+                    self.assertEqual(self.browser.execute_script(bg_js), b0, "undo: " + msg)
+
+    UNDO_STATE_JS = """
+        const f = Store.floor(), r = f.rooms.find((x) => x.id === arguments[0]);
+        const top = Store.S.undoStack.slice(-1)[0], redo = Store.S.redoStack.slice(-1)[0];
+        let snapRoom = null;
+        if (top && top.snapshot) {
+          const sf = top.snapshot.floors.find((x) => x.id === f.id);
+          const sr = sf && sf.rooms.find((x) => x.id === arguments[0]);
+          snapRoom = sr ? PlanScene.roomPoints(sr)[0] : null;
+        }
+        return {room: PlanScene.roomPoints(r)[0], name: r.name, ws: (f.bdh && f.bdh.wall_screen || []).slice(),
+                busy: Canvas.busy(), undo: Store.S.undoStack.length,
+                labels: Store.S.undoStack.slice(-2).map((e) => e.label || null),
+                redo: redo ? redo.label || null : null, snapRoom};
+    """
+
+    def test_an_undo_or_edit_mid_drag_settles_the_drag_first(self):
+        """Reviewer: an undo or another edit during a drag snapshotted (or
+        replaced) the project with the drag's live positions, and the drag
+        then went on editing. The drag is committed first, as its own undo
+        step, and nothing moves after that: an undo mid-drag takes the move
+        back and redo restores it; a second edit mid-drag lands after the
+        move, and undoing twice takes both back."""
+        d = store.ensure_draft()
+        store.save_draft(self.drag_doc(), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        rid = self.browser.execute_script("return Store.floor().rooms.find((r) => r.name === 'Great room').id")
+        st = lambda: self.browser.execute_script(self.UNDO_STATE_JS, rid)
+
+        def press_and_move(kind):
+            self.browser.execute_script("Store.select(null)")
+            time.sleep(0.2)
+            g = self.browser.execute_script(self.GRAB_JS, kind)
+            self.assertIsNotNone(g["at"], g)
+            x, y = g["at"]["x"], g["at"]["y"]
+            self._mouse("mouseMoved", x, y, 0)
+            self._mouse("mousePressed", x, y)
+            for k in range(1, 9):
+                self._mouse("mouseMoved", x + 11 * k, y + 4 * k)
+            time.sleep(0.2)
+            return x + 88, y + 32
+
+        def keep_moving_and_release(x, y):
+            for k in range(1, 7):
+                self._mouse("mouseMoved", x + 10 * k, y + 6 * k)
+            self._mouse("mouseReleased", x + 60, y + 36, 0)
+            time.sleep(0.3)
+
+        for kind, key in (("room", "room"), ("wall screen", "ws")):
+            with self.subTest(kind=kind, case="undo, then redo, during the drag"):
+                s0 = st()
+                x, y = press_and_move(kind)
+                seen = st()
+                self.assertNotEqual(seen[key], s0[key], "the %s didn't follow: %r" % (kind, seen))
+                self.browser.execute_script("Store.undo()")
+                s1 = st()
+                self.assertFalse(s1["busy"], "the drag is still going after the undo: %r" % s1)
+                self.assertEqual(s1[key], s0[key], "the undo didn't take the move back: %r" % s1)
+                self.assertEqual(s1["undo"], s0["undo"], s1)
+                keep_moving_and_release(x, y)
+                s2 = st()
+                self.assertEqual(s2[key], s0[key], "the drag went on after the undo: %r" % s2)
+                self.assertEqual(s2["redo"], "move " + kind, s2)
+                self.browser.execute_script("Store.redo()")
+                s3 = st()
+                self.assertEqual(s3[key], seen[key], "redo didn't restore the move: %r" % s3)
+                self.browser.execute_script("Store.undo()")
+                self.assertEqual(st()[key], s0[key])
+                self._settled()
+            with self.subTest(kind=kind, case="a second edit during the drag"):
+                s0 = st()
+                x, y = press_and_move(kind)
+                seen = st()
+                self.assertNotEqual(seen[key], s0[key], "the %s didn't follow: %r" % (kind, seen))
+                self.browser.execute_script(
+                    "Store.mutate(() => { Store.floor().rooms.find((r) => r.id === arguments[0]).name = 'Lounge'; }, 'rename room')", rid)
+                s1 = st()
+                self.assertFalse(s1["busy"], "the drag is still going after the edit: %r" % s1)
+                self.assertEqual(s1["undo"], s0["undo"] + 2, s1)
+                self.assertEqual(s1["labels"], ["move " + kind, "rename room"], s1)
+                self.assertEqual(s1[key], seen[key], s1)
+                if kind == "room":
+                    self.assertEqual(s1["snapRoom"], seen["room"], "the edit's snapshot doesn't hold the move: %r" % s1)
+                keep_moving_and_release(x, y)
+                s2 = st()
+                self.assertEqual(s2[key], seen[key], "the drag went on after the edit: %r" % s2)
+                self.assertEqual(s2["undo"], s0["undo"] + 2, s2)
+                self.browser.execute_script("Store.undo()")
+                s3 = st()
+                self.assertEqual((s3["name"], s3[key]), ("Great room", seen[key]), "one undo should take back the rename only: %r" % s3)
+                self.browser.execute_script("Store.undo()")
+                s4 = st()
+                self.assertEqual((s4["name"], s4[key]), ("Great room", s0[key]), s4)
+                self._settled()
+
+    WALL_ORDER_JS = """
+        const f = Store.floor(), r = f.rooms.find((x) => x.name === 'Wedge');
+        const edges = PlanScene.roomEdges(r), e = edges.find((x) => x.index === 0);
+        const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]);
+        const u = [(e.b[0] - e.a[0]) / len, (e.b[1] - e.a[1]) / len];
+        const ops = (f.openings || []).filter((o) => o.room === r.id).map((o) => {
+          let s;
+          if (e.diagonal) s = o.at + o.w / 2;
+          else { const k = e.horizontal ? 0 : 1; s = ((o.at + o.w / 2) - e.a[k]) / u[k]; }
+          return {fromA: s, w: o.w, shade: o.bdh && o.bdh.shade ? o.bdh.shade.entity_id : null};
+        });
+        return {a: e.a, b: e.b, len, diagonal: !!e.diagonal, ops};
+    """
+
+    def test_a_polygon_wall_turned_through_vertical_keeps_its_openings_in_order(self):
+        """Reviewer: a polygon wall dragged through vertical swapped its two
+        windows; their order followed an angle threshold, not the wall's
+        ends. The window nearer the wall's start corner stays nearer it,
+        the gap between them is kept, the shade stays bound, and undo puts
+        it back."""
+        doc = self.rooms_doc([("Wedge", [(10, 0), (20, 10), (20, 20), (40, 20)])],
+                             openings=[(0, 0, 2, 2, "window", "cover.drag_shade"),
+                                       (0, 0, 6, 2, "window", None)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self.browser.execute_script("Canvas.zoomStep(0.6)")
+        time.sleep(0.4)
+        w0 = self.browser.execute_script(self.OPS_JS, "Wedge")
+        self.assertEqual(w0["saved"], {"openings": 2, "shaded": ["cover.drag_shade"]}, w0)
+        o0 = self.browser.execute_script(self.WALL_ORDER_JS)
+        byshade = lambda o: sorted(o["ops"], key=lambda x: x["shade"] is None)
+        sh0, pl0 = byshade(o0)
+        self.assertAlmostEqual(sh0["fromA"], 3, 2, o0)
+        self.assertAlmostEqual(pl0["fromA"] - sh0["fromA"], 4, 2, o0)
+        ia = [i for i, p in enumerate(w0["pts"]) if abs(p[0] - 10) < 1e-6 and abs(p[1]) < 1e-6]
+        self.assertEqual(len(ia), 1, w0)
+        for name, legs, want in (("to vertical", [(10, -5)], (20, -5)),
+                                 ("through vertical and past", [(10, -5), (14, 11)], (34, 6))):
+            with self.subTest(case=name):
+                h = self._corner_handle("Wedge", ia[0])
+                # With Alt, which turns off every latch and neighbour snap, so
+                # the corner goes where the pointer goes on any build and
+                # only the openings' order is being tested.
+                self._drag(h["at"], [(dx * h["px"], dy * h["px"]) for dx, dy in legs], modifiers=1)
+                w1 = self.browser.execute_script(self.OPS_JS, "Wedge")
+                o1 = self.browser.execute_script(self.WALL_ORDER_JS)
+                msg = "%s: %r %r" % (name, o1, w1)
+                self.assertLessEqual(abs(o1["a"][0] - want[0]) + abs(o1["a"][1] - want[1]), 0.6, "the corner didn't go there: " + msg)
+                self.assertIsNone(w1["err"], msg)
+                self.assertEqual(w1["saved"], w0["saved"], "an opening or its shade was dropped: " + msg)
+                sh, pl = byshade(o1)
+                self.assertEqual(sh["shade"], "cover.drag_shade", msg)
+                self.assertLess(sh["fromA"], pl["fromA"], "the windows swapped: " + msg)
+                self.assertAlmostEqual(pl["fromA"] - sh["fromA"], 4, 2, "the gap changed: " + msg)
+                for o in o1["ops"]:
+                    self.assertGreaterEqual(o["fromA"] - o["w"] / 2, -1e-3, "off its wall: " + msg)
+                    self.assertLessEqual(o["fromA"] + o["w"] / 2, o1["len"] + 1e-3, "off its wall: " + msg)
+                self.assertEqual(w1["undo"], w0["undo"] + 1, msg)
+                self.browser.execute_script("Store.undo()")
+                wu = self.browser.execute_script(self.OPS_JS, "Wedge")
+                self.assertEqual((wu["pts"], wu["ops"]), (w0["pts"], w0["ops"]), "undo didn't put it back: " + name)
+
+    @staticmethod
+    def _room_origin(doc, name):
+        """The top-left corner of a room in a saved document, in inches."""
+        vx = {v["id"]: (v["x"], v["y"]) for v in doc["vertices"]}
+        ed = {e["id"]: e for e in doc["edges"]}
+        r = next(r for r in doc["rooms"] if r["name"] == name)
+        pts = [vx[ed[s["edge"]][k]] for s in r["loop"] for k in ("v1", "v2")]
+        return [min(p[0] for p in pts), min(p[1] for p in pts)]
+
+    def test_an_undo_mid_drag_sends_one_save_at_a_time(self):
+        """Reviewer: an undo during a drag committed the drag and let the
+        held save go before the undo had finished, so the move (x=4) went
+        out and then its reversal (x=0) while the first was still pending,
+        both on the same revision. With a save held by the drag and a slow
+        server, there is never more than one save in flight, and the draft
+        ends with the room where it started and the earlier edit kept."""
+        d = store.ensure_draft()
+        doc0 = self.drag_doc()
+        store.save_draft(doc0, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        self.browser.execute_script("Store.select(null)")
+        time.sleep(0.2)
+        g = self.browser.execute_script(self.GRAB_JS, "room")
+        self.assertIsNotNone(g["at"], g)
+        self.browser.set_script_timeout(40)
+        r = self.browser.execute_async_script("""
+            const [at, px, done] = arguments;
+            const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+            // Undo swaps in a snapshot, so look the floor up afresh each time.
+            const f = Store.floor(), room = (n) => Store.floor().rooms.find((x) => x.name === n);
+            const sent = [], real = API.saveProject;
+            let inflight = 0, max = 0;
+            API.saveProject = async (p, ...rest) => {
+              inflight++; max = Math.max(max, inflight);
+              const fl = p.floors.find((x) => x.id === f.id);
+              sent.push({great: PlanScene.roomPoints(fl.rooms.find((x) => x.name === 'Great room'))[0],
+                         den: PlanScene.roomPoints(fl.rooms.find((x) => x.name === 'Den'))[0], inflight});
+              try {
+                const res = await real.call(API, p, ...rest);
+                await sleep(1500);   // a slow server: the answer comes late
+                return res;
+              } finally { inflight--; }
+            };
+            const fire = (type, x, y) => {
+              const el = type === 'pointerdown' ? document.elementFromPoint(x, y) : document.getElementById('canvas');
+              el.dispatchEvent(new PointerEvent(type, {pointerId: 1, isPrimary: true, pointerType: 'mouse', bubbles: true,
+                clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1}));
+            };
+            (async () => {
+              try {
+                const start = PlanScene.roomPoints(room('Great room'))[0];
+                // An edit queues a save (600 ms), then a drag starts at once
+                // and holds it.
+                Store.select('room', room('Den').id);
+                Canvas.nudgePosition(1, 0);
+                Store.select(null);
+                const denAfter = PlanScene.roomPoints(room('Den'))[0];
+                fire('pointerdown', at.x, at.y);
+                for (let k = 1; k <= 4; k++) { fire('pointermove', at.x + k * px, at.y + k * px / 2); await sleep(250); }
+                const mid = PlanScene.roomPoints(room('Great room'))[0];
+                const during = sent.length;
+                Store.undo();
+                for (let k = 5; k <= 7; k++) { fire('pointermove', at.x + k * px, at.y + k * px / 2); await sleep(50); }
+                fire('pointerup', at.x + 7 * px, at.y + 3.5 * px);
+                // Until nothing is in flight or unsaved for 2.5 s.
+                let quiet = 0;
+                for (let i = 0; i < 200 && quiet < 25; i++) {
+                  await sleep(100);
+                  quiet = inflight === 0 && !Store.S.dirty ? quiet + 1 : 0;
+                }
+                API.saveProject = real;
+                done({during, sent, start, mid, denAfter, max, dirty: Store.S.dirty, quiet,
+                      end: PlanScene.roomPoints(room('Great room'))[0]});
+              } catch (e) { API.saveProject = real; done({error: String(e && e.stack || e)}); }
+            })();
+        """, g["at"], g["px"])
+        self.assertNotIn("error", r, r.get("error"))
+        self.assertGreater(r["mid"][0] - r["start"][0], 1, "the room didn't follow the drag: %r" % r)
+        self.assertEqual(r["during"], 0, "a save went out mid-drag: %r" % r)
+        self.assertTrue(r["sent"], "nothing was saved: %r" % r)
+        self.assertEqual(r["max"], 1, "two saves were in flight at once: %r" % r)
+        self.assertGreaterEqual(r["quiet"], 25, "the saves never settled: %r" % r)
+        self.assertFalse(r["dirty"], "the editor ended unsaved (a 409?): %r" % r)
+        self.assertEqual(r["end"], r["start"], r)
+        self.assertEqual(r["sent"][-1]["great"], r["start"], "the last save didn't carry the undone room: %r" % r)
+        self.assertEqual(r["sent"][-1]["den"], r["denAfter"], "the earlier edit was lost: %r" % r)
+        saved = store.draft().doc
+        self.assertEqual(self._room_origin(saved, "Great room"), self._room_origin(doc0, "Great room"),
+                         "the draft doesn't have the room back where it was: %r" % r)
+        self.assertAlmostEqual(self._room_origin(saved, "Den")[0], r["denAfter"][0] * 12, 3, r)
+
+    PHOTO_JS = """
+        const g = Store.floor().bdh.background;
+        const cx = g.x + g.w / 2, cy = g.y + g.h / 2, a = (Number(g.rotation) || 0) * Math.PI / 180;
+        const pts = [[g.x, g.y], [g.x + g.w, g.y], [g.x + g.w, g.y + g.h], [g.x, g.y + g.h]].map(([x, y]) =>
+          [cx + (x - cx) * Math.cos(a) - (y - cy) * Math.sin(a), cy + (x - cx) * Math.sin(a) + (y - cy) * Math.cos(a)]);
+        const b = document.getElementById('canvas').getBoundingClientRect();
+        const w = document.getElementById('canvasScroll'), wr = w.getBoundingClientRect();
+        return {pts, scr: pts.map((p) => Canvas.screenOf(p[0], p[1])), zoom: Store.S.view.zoom,
+                board: [b.left, b.top, b.right, b.bottom],
+                pane: [wr.left + w.clientLeft, wr.top + w.clientTop, wr.left + w.clientLeft + w.clientWidth, wr.top + w.clientTop + w.clientHeight],
+                bg: [g.x, g.y, g.w, g.h, g.rotation]};
+    """
+
+    def _inside(self, s, box, what, msg):
+        self.assertTrue(box[0] - 1 <= s["x"] <= box[2] + 1 and box[1] - 1 <= s["y"] <= box[3] + 1,
+                        "a photo corner is outside the %s: %s" % (what, msg))
+
+    def test_a_turned_photo_is_inside_the_board_and_the_fit(self):
+        """Reviewer: the board used the trace photo's unturned rectangle, so a
+        long photo turned 90 degrees ran off the board and its ends couldn't
+        be scrolled to. A 100 x 10 ft photo turned 90 degrees: at Fit all
+        four corners are in view, and at 100 % and 200 % all four are on the
+        board (reachable by scrolling)."""
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 20))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 0, "y": 0, "w": 1200, "h": 120,
+                                          "rotation": 90, "opacity": 0.4, "locked": False, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        time.sleep(0.4)
+        p = self.browser.execute_script(self.PHOTO_JS)
+        self.assertEqual(p["bg"][4], 90, p)
+        self.assertGreater(max(q[1] for q in p["pts"]) - min(q[1] for q in p["pts"]), 99, "not turned: %r" % p)
+        for s in p["scr"]:
+            self._inside(s, p["pane"], "pane at Fit", "%r" % p)
+            self._inside(s, p["board"], "board at Fit", "%r" % p)
+        for z in (1, 2):
+            with self.subTest(zoom=z):
+                self.browser.execute_script("Canvas.zoomTo(arguments[0])", z)
+                time.sleep(0.4)
+                p = self.browser.execute_script(self.PHOTO_JS)
+                for s in p["scr"]:
+                    self._inside(s, p["board"], "board at %d%%" % (z * 100), "%r" % p)
+
+    def test_pressing_a_photo_corner_without_moving_changes_nothing(self):
+        """Reviewer: pressing a photo corner 0.5 ft off its centre resized
+        the photo (20 x 10 ft to 19.6 x 9.8) with no drag and no undo step,
+        and a queued save then wrote it. A press and release, off centre,
+        with a save queued: the photo is as it was, no save carries a
+        change to it, and there is no undo step."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 24, "y": 24, "w": 240, "h": 120,
+                                          "rotation": 0, "opacity": 0.4, "locked": False, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        self.browser.execute_script("BDHShell.openTrace()")
+        WebDriverWait(self.browser, 10).until(lambda br: br.execute_script(
+            "return document.querySelectorAll('.xh[aria-label=\"Photo corner\"]').length === 4"))
+        time.sleep(0.3)
+        bg_js = "const g = Store.floor().bdh.background; return [g.x, g.y, g.w, g.h];"
+        b0 = self.browser.execute_script(bg_js)
+        for i, (ox, oy) in enumerate(((0.5, 0.5), (-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5))):
+            with self.subTest(corner=i):
+                self.browser.execute_script(self.SAVES_JS)
+                # An edit queues a save, then the press comes at once.
+                self.browser.execute_script(
+                    "Store.mutate(() => { Store.floor().rooms[0].name = arguments[0]; }, 'rename room')", "Room %d" % i)
+                undo0 = self.browser.execute_script("return Store.S.undoStack.length")
+                h = self.browser.execute_script("""
+                    const el = document.querySelectorAll('.xh[aria-label="Photo corner"]')[arguments[0]];
+                    const r = el.getBoundingClientRect(), o = Canvas.screenOf(0, 0);
+                    return {x: r.left + r.width / 2, y: r.top + r.height / 2, px: Canvas.screenOf(1, 0).x - o.x};
+                """, i)
+                x, y = h["x"] + ox * h["px"], h["y"] + oy * h["px"]
+                self._mouse("mouseMoved", x, y, 0)
+                self._mouse("mousePressed", x, y)
+                time.sleep(0.2)
+                self._mouse("mouseReleased", x, y, 0)
+                WebDriverWait(self.browser, 10).until(lambda br: br.execute_script(
+                    "return (window.__saves || []).length > 0 && !Store.S.dirty && !Canvas.busy()"))
+                time.sleep(0.8)
+                r = self.browser.execute_script("""
+                    const g = Store.floor().bdh.background, id = Store.floor().id;
+                    return {bg: [g.x, g.y, g.w, g.h], undo: Store.S.undoStack.length,
+                            label: (Store.S.undoStack.slice(-1)[0] || {}).label,
+                            saved: window.__saves.map((p) => { const b = p.floors.find((f) => f.id === id).bdh.background;
+                                                               return [b.x, b.y, b.w, b.h]; })};
+                """)
+                msg = "corner %d, press %r ft off: %r -> %r" % (i, (ox, oy), b0, r)
+                self.assertEqual(r["bg"], b0, "a press resized the photo: " + msg)
+                self.assertEqual(r["undo"], undo0, "a press left an undo step: " + msg)
+                self.assertEqual(r["label"], "rename room", msg)
+                for s in r["saved"]:
+                    self.assertEqual(s, b0, "a save carried a changed photo: " + msg)
+
+    VERTEX_JS = """
+        const out = [];
+        for (const h of document.querySelectorAll('[data-vertex]')) {
+          const r = h.getBoundingClientRect(), i = h.dataset.vertex;
+          const m = document.querySelector('[data-vertex-mark="' + i + '"]');
+          const mr = m ? m.getBoundingClientRect() : null;
+          const c = {x: r.left + r.width / 2, y: r.top + r.height / 2}, top = document.elementFromPoint(c.x, c.y);
+          out.push({i, hit: [r.width, r.height], mark: mr ? [mr.width, mr.height] : null,
+                    grabs: !!(top && top.dataset && top.dataset.vertex === i)});
+        }
+        return out;
+    """
+    CORNER_AT_JS = """
+        const r = Store.floor().rooms.find((x) => x.name === arguments[0]);
+        const p = PlanScene.roomPoints(r)[arguments[1]];
+        return Canvas.screenOf(p[0], p[1]);
+    """
+
+    def _assert_vertex_handles(self, label):
+        hs = self.browser.execute_script(self.VERTEX_JS)
+        self.assertEqual(len(hs), 4, "%s: %r" % (label, hs))
+        for h in hs:
+            msg = "%s: %r" % (label, h)
+            self.assertGreaterEqual(min(h["hit"]), 47.5, "a corner's hit area is under 48 px: " + msg)
+            self.assertIsNotNone(h["mark"], "no visible corner square: " + msg)
+            self.assertTrue(13.5 <= min(h["mark"]) and max(h["mark"]) <= 16.5, "the corner square isn't 14-16 px: " + msg)
+            self.assertTrue(h["grabs"], "the corner's hit area is covered: " + msg)
+
+    def test_room_corner_handles_are_big_and_stay_under_the_pointer(self):
+        """UX: room corners were 11 px dots. They are 14-16 px squares, like
+        the trace photo's corners, grabbed by a 48 px target, at 1440 with
+        a mouse and at 1180 by touch; and a corner grabbed off centre stays
+        under the pointer, at the same offset, all through a diagonal drag
+        (it used to jump to the pointer on the first move)."""
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        with self.subTest(width=1440):
+            self.open_editor(1440, 900)
+            self._wait_project()
+            w0 = self.browser.execute_script(self.OPS_JS, "Great room")
+            nw = min(range(4), key=lambda i: sum(w0["pts"][i]))
+            h = self._corner_handle("Great room", nw)
+            self._assert_vertex_handles("1440")
+            self._shot("b3-1440-room-handles.png")
+            off = (6, 5)
+            x, y = h["at"]["x"] + off[0], h["at"]["y"] + off[1]
+            self._mouse("mouseMoved", x, y, 0)
+            self._mouse("mousePressed", x, y)
+            try:
+                for frame in range(3):
+                    dx, dy = -3 * h["px"], -2 * h["px"]
+                    n = int(max(abs(dx), abs(dy)) / 4) + 1
+                    for k in range(n):
+                        x += dx / n
+                        y += dy / n
+                        self._mouse("mouseMoved", x, y)
+                    time.sleep(0.15)
+                    c = self.browser.execute_script(self.CORNER_AT_JS, "Great room", nw)
+                    msg = "frame %d: pointer %r, corner %r" % (frame + 1, (x, y), c)
+                    self.assertLessEqual(abs(x - c["x"] - off[0]), 1.5, "the corner left the pointer: " + msg)
+                    self.assertLessEqual(abs(y - c["y"] - off[1]), 1.5, "the corner left the pointer: " + msg)
+            finally:
+                self._mouse("mouseReleased", x, y, 0)
+                time.sleep(0.3)
+            w1 = self.browser.execute_script(self.OPS_JS, "Great room")
+            self.assertAlmostEqual(w1["bbox"][0], -9, 3, w1)
+            self.assertAlmostEqual(w1["bbox"][1], -6, 3, w1)
+            self.assertEqual(w1["undo"], w0["undo"] + 1, w1)
+            self.browser.execute_script("Store.undo()")
+            self._settled()
+        with self.subTest(width="1180 touch"):
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+            try:
+                self.open_editor(1180, 820)
+                self._wait_project()
+                self.browser.execute_script("Store.select(null)")
+                time.sleep(0.3)
+                c = self.browser.execute_script("""
+                    const r = Store.floor().rooms.find((x) => x.name === 'Great room'), b = PlanScene.roomBBox(r);
+                    return Canvas.screenOf(b[0] + b[2] * 0.6, b[1] + b[3] * 0.6);
+                """)
+                self._touch("touchStart", [(0, (c["x"], c["y"]))])
+                self._touch("touchEnd", [])
+                time.sleep(0.5)
+                self.assertEqual(self.browser.execute_script(
+                    "return Store.S.selection && Store.selected() && Store.selected().name"), "Great room")
+                self._assert_vertex_handles("1180 touch")
+                self._shot("b3-1180t-room-handles.png")
+            finally:
+                self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+
+    # ----- item 40: finishing an "Any shape" outline -----
+
+    POLY_JS = """
+        const fin = document.querySelector('.coach.auto [data-poly-finish]');
+        const can = document.querySelector('.coach.auto [data-poly-cancel]');
+        const first = document.querySelector('[data-poly-ghost] .poly-first');
+        const top = Store.S.undoStack.slice(-1)[0];
+        const co = document.querySelector('.coach.auto'), why = co && co.querySelector('.poly-why:not(.bad)');
+        const bad = co && co.querySelector('[data-poly-problem]');
+        const ringEl = document.querySelector('[data-poly-ghost] .poly-close-ring');
+        const box = (e) => e ? e.getBoundingClientRect().toJSON() : null;
+        return {tool: Store.S.tool, n: Canvas.polyCount ? Canvas.polyCount() : null,
+                rooms: Store.floor().rooms.map((r) => ({name: r.name, shape: r.shape, pts: r.points})),
+                undo: Store.S.undoStack.length, label: top ? top.label : null,
+                coach: co ? co.textContent : null,
+                hint: co && co.querySelector('[data-poly-hint]') ? co.querySelector('[data-poly-hint]').textContent : null,
+                coachBox: box(co), paneBox: box(co && co.offsetParent),
+                why: why && why.offsetWidth ? why.textContent : null,
+                problem: bad ? bad.textContent : null,
+                sel: Store.S.selection,
+                finish: fin ? {disabled: fin.disabled, title: fin.title, r: box(fin)} : null,
+                cancel: can ? {r: box(can)} : null,
+                first: first ? first.getAttribute('class') : null,
+                ring: !!ringEl, ringBox: box(ringEl)};
+    """
+    POLY_AT_JS = """
+        const p = Canvas.screenOf(arguments[0], arguments[1]);
+        const e = document.elementFromPoint(p.x, p.y);
+        return {x: p.x, y: p.y, onCanvas: !!(e && e.closest && e.closest('#canvas'))};
+    """
+    SHAPE = [(5, 5), (15, 5), (15, 12), (5, 12)]
+
+    def _poly_state(self):
+        return self.browser.execute_script(self.POLY_JS)
+
+    def _poly_pt(self, x, y):
+        p = self.browser.execute_script(self.POLY_AT_JS, x, y)
+        self.assertTrue(p["onCanvas"], "(%s, %s) ft isn't on the visible plan: %r" % (x, y, p))
+        return p
+
+    def _click(self, x, y, count=1):
+        for kind, b in (("mousePressed", 1), ("mouseReleased", 0)):
+            self.browser.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": kind, "x": x, "y": y, "button": "left", "buttons": b, "clickCount": count})
+
+    def _key(self, key, code, vk):
+        for kind in ("rawKeyDown", "keyUp"):
+            self.browser.execute_cdp_cmd("Input.dispatchKeyEvent", {
+                "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk})
+
+    def _start_poly(self):
+        self.browser.execute_script("Canvas.cancelPoly(); Store.setTool('select'); Store.select(null); Store.setTool('poly')")
+        time.sleep(0.3)
+        s = self._poly_state()
+        self.assertEqual(s["tool"], "poly", s)
+        self.assertIn(s["n"], (0, None), s)
+        return s
+
+    def _click_corners(self, corners):
+        for x, y in corners:
+            p = self._poly_pt(x, y)
+            self._mouse("mouseMoved", p["x"], p["y"], 0)
+            self._click(p["x"], p["y"])
+            time.sleep(0.6)   # past the double-click window
+
+    def _assert_finished(self, s0, corners, how):
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 5).until(lambda br: br.execute_script("return Store.S.tool") == "select")
+        s = self._poly_state()
+        msg = "%s: %r" % (how, s)
+        self.assertEqual(len(s["rooms"]), len(s0["rooms"]) + 1, "no room was added: " + msg)
+        room = s["rooms"][-1]
+        self.assertEqual(room["shape"], "poly", msg)
+        self.assertEqual([tuple(p) for p in room["pts"]], [tuple(map(float, c)) for c in corners],
+                         "the outline isn't the corners pressed (a corner doubled or lost): " + msg)
+        self.assertEqual(s["undo"], s0["undo"] + 1, "finishing took more or less than one undo step: " + msg)
+        self.assertEqual(s["label"], "draw shape", msg)
+        self.assertEqual(s["n"], 0, msg)
+        # Undo takes the room away in one step, leaving the floor as it was.
+        self.browser.execute_script("Store.undo()")
+        self._settled()
+        s2 = self._poly_state()
+        self.assertEqual(len(s2["rooms"]), len(s0["rooms"]), "one undo didn't remove the room: %s: %r" % (how, s2))
+
+    HINT_TOUCH = "Tap the first corner again to close the room."
+    HINT_MOUSE = "Click the first corner again to close the room \u00b7 Enter to finish \u00b7 Esc to cancel."
+
+    @staticmethod
+    def _centre(r):
+        return r["x"] + r["width"] / 2, r["y"] + r["height"] / 2
+
+    def _check_coach(self, s, touch, n):
+        """The coach while drawing: wording for the input in use, Finish and
+        Cancel at every size (48 px), Finish disabled with its reason below
+        three corners, and the whole bar inside the plan pane."""
+        msg = "touch=%s n=%s: %r" % (touch, n, s)
+        self.assertEqual(s["hint"], self.HINT_TOUCH if touch else self.HINT_MOUSE, msg)
+        self.assertIsNotNone(s["finish"], "no Finish button: " + msg)
+        self.assertIsNotNone(s["cancel"], "no Cancel button: " + msg)
+        self.assertEqual(s["finish"]["disabled"], n < 3, msg)
+        if n < 3:
+            self.assertEqual(s["why"], "Add at least 3 corners", "Finish doesn't say why it's off: " + msg)
+            self.assertEqual(s["finish"]["title"], "Add at least 3 corners", msg)
+        else:
+            self.assertIsNone(s["why"], msg)
+        for b in (s["finish"]["r"], s["cancel"]["r"]):
+            self.assertGreaterEqual(b["height"], 47.5, msg)
+        c, p = s["coachBox"], s["paneBox"]
+        self.assertTrue(c["left"] >= p["left"] - 1 and c["right"] <= p["right"] + 1, "the coach runs out of the plan pane: " + msg)
+
+    def test_an_any_shape_outline_can_be_finished_every_way(self):
+        """Stefan: "for 'any shape' I don't know how to end the shape, it just
+        keeps wanting me to add another point". Pressing the first corner
+        again added another corner there. An outline finishes by pressing
+        the first corner (a 48 px target that lights up and pulls the cursor
+        onto it), a double-click on the last corner, Enter, or Finish on
+        touch; each is one undo step. Fewer than three corners don't finish.
+        Esc drops the outline with no room and no undo step, and Backspace
+        takes back the last corner."""
+        doc = self.rooms_doc([])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        tri = self.SHAPE[:3]
+
+        with self.subTest(way="first corner"):
+            s0 = self._start_poly()
+            coach = s0["coach"] or ""
+            self._click_corners(tri)
+            p0 = self._poly_pt(*tri[0])
+            self._mouse("mouseMoved", p0["x"] + 8, p0["y"] + 6, 0)
+            time.sleep(0.3)
+            s = self._poly_state()
+            self._shot("b3-1440-anyshape-drawing.png")
+            # 10 px off the first corner, inside its 24 px radius: closes, on
+            # the corner itself.
+            self._click(p0["x"] + 8, p0["y"] + 6)
+            self._assert_finished(s0, tri, "first corner")
+            self.assertEqual(s["n"], 3, s)
+            self.assertIn("hot", s["first"] or "", "the first corner doesn't light up under the pointer: %r" % s)
+            self.assertTrue(s["ring"], "no 48 px close target is shown: %r" % s)
+            self.assertGreaterEqual(s["ringBox"]["width"], 47, s)
+            self._check_coach(s0, touch=False, n=0)
+            self._check_coach(s, touch=False, n=3)
+
+        with self.subTest(way="Finish and Cancel, mouse"):
+            s0 = self._start_poly()
+            self._click_corners(tri[:2])
+            s = self._poly_state()
+            self._check_coach(s, touch=False, n=2)
+            self._click(*self._centre(s["finish"]["r"]))
+            time.sleep(0.3)
+            self.assertEqual(self._poly_state()["n"], 2, "a disabled Finish did something")
+            self._click_corners(tri[2:])
+            s = self._poly_state()
+            self._check_coach(s, touch=False, n=3)
+            self._click(*self._centre(s["finish"]["r"]))
+            self._assert_finished(s0, tri, "Finish, mouse")
+            s0 = self._start_poly()
+            self._click_corners(tri)
+            self._click(*self._centre(self._poly_state()["cancel"]["r"]))
+            time.sleep(0.4)
+            s = self._poly_state()
+            self.assertEqual((s["n"], len(s["rooms"]), s["undo"]), (0, len(s0["rooms"]), s0["undo"]),
+                             "Cancel left an outline, a room or an undo step: %r" % s)
+            self.assertNotEqual(s["tool"], "poly", s)
+
+        with self.subTest(way="first corner, outside its target"):
+            s0 = self._start_poly()
+            self._click_corners(tri)
+            p0 = self._poly_pt(*tri[0])
+            self._mouse("mouseMoved", p0["x"] + 30, p0["y"], 0)
+            time.sleep(0.3)
+            self.assertNotIn("hot", self._poly_state()["first"] or "")
+            self._key("Escape", "Escape", 27)
+            time.sleep(0.3)
+
+        with self.subTest(way="double-click"):
+            s0 = self._start_poly()
+            self._click_corners(tri[:2])
+            p2 = self._poly_pt(*tri[2])
+            self._mouse("mouseMoved", p2["x"], p2["y"], 0)
+            self._click(p2["x"], p2["y"], 1)
+            self._click(p2["x"] + 2, p2["y"] + 1, 2)
+            self._assert_finished(s0, tri, "double-click")
+
+        with self.subTest(way="Enter"):
+            s0 = self._start_poly()
+            self._click_corners(tri[:2])
+            self._key("Enter", "Enter", 13)
+            time.sleep(0.3)
+            s = self._poly_state()
+            self.assertEqual((s["tool"], s["n"], len(s["rooms"]), s["undo"]),
+                             ("poly", 2, len(s0["rooms"]), s0["undo"]),
+                             "Enter with two corners should do nothing: %r" % s)
+            self._click_corners(self.SHAPE[2:])
+            self._key("Enter", "Enter", 13)
+            self._assert_finished(s0, self.SHAPE, "Enter")
+
+        with self.subTest(way="Backspace"):
+            s0 = self._start_poly()
+            self._click_corners(self.SHAPE)
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.3)
+            s = self._poly_state()
+            self.assertEqual((s["tool"], s["n"]), ("poly", 3), "Backspace didn't take back one corner: %r" % s)
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.3)
+            self.assertEqual(self._poly_state()["n"], 2)
+            self._click_corners([(10, 14)])
+            self._key("Enter", "Enter", 13)
+            self._assert_finished(s0, [self.SHAPE[0], self.SHAPE[1], (10, 14)], "Backspace then Enter")
+
+        with self.subTest(way="Esc"):
+            s0 = self._start_poly()
+            self._click_corners(self.SHAPE)
+            self._key("Escape", "Escape", 27)
+            time.sleep(0.4)
+            s = self._poly_state()
+            self.assertEqual(s["n"], 0, s)
+            self.assertNotEqual(s["tool"], "poly", s)
+            self.assertEqual(len(s["rooms"]), len(s0["rooms"]), "Esc added a room: %r" % s)
+            self.assertEqual(s["undo"], s0["undo"], "Esc added an undo step: %r" % s)
+            self.assertFalse(self.browser.execute_script("return !!document.querySelector('[data-poly-ghost]')"), s)
+
+    def test_an_any_shape_outline_finishes_by_touch(self):
+        """On touch the coach bar has Finish and Cancel. Finish is disabled
+        until there are three corners; it finishes as one undo step. A
+        double-tap on the last corner finishes too, and Cancel drops the
+        outline with no room and no undo step."""
+        doc = self.rooms_doc([])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        try:
+            self.open_editor(1180, 820)
+            self._wait_project()
+            self._settled()
+            tri = self.SHAPE[:3]
+
+            def tap(x, y):
+                self._touch("touchStart", [(0, (x, y))])
+                self._touch("touchEnd", [])
+
+            def tap_corners(corners):
+                for c in corners:
+                    p = self._poly_pt(*c)
+                    tap(p["x"], p["y"])
+                    time.sleep(0.6)
+
+            def centre(r):
+                return r["x"] + r["width"] / 2, r["y"] + r["height"] / 2
+
+            with self.subTest(way="Finish"):
+                s0 = self._start_poly()
+                tap_corners(tri[:2])
+                s = self._poly_state()
+                self.assertIsNotNone(s["finish"], "no Finish button on touch: %r" % s)
+                self.assertIsNotNone(s["cancel"], "no Cancel button on touch: %r" % s)
+                self._check_coach(s, touch=True, n=2)
+                self.assertFalse(s["ring"], "a close target with two corners: %r" % s)
+                tap(*centre(s["finish"]["r"]))
+                time.sleep(0.3)
+                self.assertEqual(self._poly_state()["n"], 2, "a disabled Finish did something")
+                tap_corners(tri[2:])
+                s = self._poly_state()
+                self._check_coach(s, touch=True, n=3)
+                # Item 41: touch has no hover, so the first corner's 48 px
+                # target shows as soon as the outline can close.
+                self.assertTrue(s["ring"], "no close ring on the first corner on touch: %r" % s)
+                self.assertGreaterEqual(s["ringBox"]["width"], 47, s)
+                self._shot("b3-1180t-anyshape-drawing.png")
+                tap(*centre(s["finish"]["r"]))
+                self._assert_finished(s0, tri, "Finish")
+
+            with self.subTest(way="first corner by touch, 20 px off"):
+                s0 = self._start_poly()
+                tap_corners(tri)
+                p0 = self._poly_pt(*tri[0])
+                tap(p0["x"] + 16, p0["y"] + 12)
+                self._assert_finished(s0, tri, "first corner by touch")
+
+            with self.subTest(way="double-tap"):
+                s0 = self._start_poly()
+                tap_corners(tri[:2])
+                p2 = self._poly_pt(*tri[2])
+                tap(p2["x"], p2["y"])
+                time.sleep(0.15)
+                tap(p2["x"] + 3, p2["y"] + 2)
+                self._assert_finished(s0, tri, "double-tap")
+
+            with self.subTest(way="Cancel"):
+                s0 = self._start_poly()
+                tap_corners(tri)
+                s = self._poly_state()
+                tap(*centre(s["cancel"]["r"]))
+                time.sleep(0.4)
+                s = self._poly_state()
+                self.assertEqual((s["n"], len(s["rooms"]), s["undo"]), (0, len(s0["rooms"]), s0["undo"]),
+                                 "Cancel left an outline, a room or an undo step: %r" % s)
+                self.assertNotEqual(s["tool"], "poly", s)
+        finally:
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+
+    def _open_empty_1440(self):
+        doc = self.rooms_doc([])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+
+    def test_an_invalid_outline_stays_open_with_the_reason(self):
+        """Reviewer: three corners in a line made a room and an undo step,
+        which the server then refused. An outline the server would refuse
+        (a corner twice, no area, edges crossing) is checked before the
+        store changes: it stays open, nothing is added, and the coach says
+        why."""
+        self._open_empty_1440()
+        cases = [
+            ("in a line", [(5, 5), (10, 5), (15, 5)], "in a line"),
+            ("a corner twice", [(5, 5), (15, 5), (15, 12), (15, 5)], "same place"),
+            ("bow-tie", [(5, 5), (15, 12), (15, 5), (5, 12)], "crosses itself"),
+        ]
+        for name, corners, words in cases:
+            with self.subTest(outline=name):
+                s0 = self._start_poly()
+                self._click_corners(corners)
+                self._key("Enter", "Enter", 13)
+                time.sleep(0.4)
+                s = self._poly_state()
+                msg = "%s: %r" % (name, s)
+                self.assertEqual(s["tool"], "poly", "the outline was closed: " + msg)
+                self.assertEqual(s["n"], len(corners), "the outline lost its corners: " + msg)
+                self.assertEqual(len(s["rooms"]), len(s0["rooms"]), "a room was added: " + msg)
+                self.assertEqual(s["undo"], s0["undo"], "an undo step was added: " + msg)
+                self.assertIn(words, s["problem"] or "", "the coach doesn't say why: " + msg)
+                if name == "in a line":
+                    # Still editable: one more corner off the line, and it closes.
+                    self._click_corners([(10, 12)])
+                    self.assertIsNone(self._poly_state()["problem"])
+                    self._key("Enter", "Enter", 13)
+                    self._assert_finished(s0, corners + [(10, 12)], "fixed after the line")
+                else:
+                    self._key("Escape", "Escape", 27)
+                    time.sleep(0.3)
+        self._settled()
+        self.assertEqual(store.draft().doc["rooms"], [], "a refused outline reached the draft")
+
+    def test_an_outline_the_adapter_would_merge_is_refused(self):
+        """Reviewer: the editor's check worked on the corners as drawn, but
+        the save merges corners within 2 in first, so the triangle (0,0),
+        (1 in,0), (0,4 ft) made a room and an undo step that then couldn't
+        save. The check runs the adapter's own conversion: it's refused in
+        the editor and stays editable."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_empty_1440()
+        b = self.browser
+        b.execute_script("Store.S.view.snap = false")
+        try:
+            s0 = self._start_poly()
+            a, c = self._poly_pt(5, 5), self._poly_pt(5, 9)
+            for x, y in ((a["x"], a["y"]), (c["x"], c["y"])):
+                self._click(x, y)
+                time.sleep(0.6)
+            # One screen pixel right of the first corner: about an inch at 59%.
+            self._click(a["x"] + 1, a["y"])
+            time.sleep(0.6)
+            pts = b.execute_script("return Canvas.polyPoints ? Canvas.polyPoints() : null")
+            if pts is not None:
+                inches = [(round(x * 12), round(y * 12)) for x, y in pts]
+                self.assertEqual(len(inches), 3, inches)
+                self.assertTrue(0 < inches[2][0] - inches[0][0] <= 2 and inches[2][1] == inches[0][1],
+                                "the third corner isn't 1-2 in from the first: %r" % inches)
+            self._key("Enter", "Enter", 13)
+            time.sleep(0.5)
+            s = self._poly_state()
+            self.assertEqual((s["tool"], s["n"], len(s["rooms"]), s["undo"]), ("poly", 3, len(s0["rooms"]), s0["undo"]),
+                             "an outline the save would refuse was closed: %r" % s)
+            self.assertIn("too close together", s["problem"] or "", s)
+            self._settled()
+            self.assertEqual(store.draft().doc["rooms"], [])
+            # Still editable: take the corner back, put it somewhere sensible.
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.3)
+            self.assertEqual(self._poly_state()["n"], 2)
+            p = self._poly_pt(9, 5)
+            self._click(p["x"], p["y"])
+            time.sleep(0.6)
+            self._key("Enter", "Enter", 13)
+            WebDriverWait(b, 5).until(lambda br: br.execute_script("return Store.S.tool") == "select")
+            s = self._poly_state()
+            self.assertEqual((len(s["rooms"]), s["undo"]), (len(s0["rooms"]) + 1, s0["undo"] + 1), s)
+            self._settled()
+            self.assertEqual(len(store.draft().doc["rooms"]), 1, "the fixed outline didn't save")
+        finally:
+            b.execute_script("Store.S.view.snap = true")
+
+    def test_a_new_corner_near_the_last_one_is_not_a_double_press(self):
+        """Reviewer: a new corner 20 px from the last one, within 500 ms,
+        finished the room. A double press counts only on the same last
+        corner (6 px); a corner nearby is a new corner."""
+        self._open_empty_1440()
+        s0 = self._start_poly()
+        self._click_corners(self.SHAPE[:3])
+        last, near = self._poly_pt(15, 12), self._poly_pt(16, 13)
+        gap = ((near["x"] - last["x"]) ** 2 + (near["y"] - last["y"]) ** 2) ** 0.5
+        self.assertTrue(6 < gap < 24, "the test's corner isn't 6-24 px from the last: %.1f" % gap)
+        self._click(last["x"], last["y"])   # a lone press on the last corner: nothing
+        time.sleep(0.15)
+        self._click(near["x"], near["y"])   # 150 ms later, a new corner nearby
+        time.sleep(0.3)
+        s = self._poly_state()
+        self.assertEqual((s["tool"], s["n"], len(s["rooms"]), s["undo"]), ("poly", 4, len(s0["rooms"]), s0["undo"]),
+                         "a nearby new corner was taken as a double press: %r" % s)
+        self._key("Escape", "Escape", 27)
+
+    def test_backspace_never_deletes_a_room_while_drawing(self):
+        """Reviewer: Backspace on an empty outline deleted the selected room.
+        Starting "Any shape" clears the selection, and Backspace is used up
+        by the outline even with no corners left."""
+        self._open_empty_1440()
+        s0 = self._start_poly()
+        self._click_corners(self.SHAPE[:3])
+        self._key("Enter", "Enter", 13)
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 5).until(lambda br: br.execute_script("return Store.S.tool") == "select")
+        s1 = self._poly_state()
+        self.assertEqual(len(s1["rooms"]), len(s0["rooms"]) + 1, s1)
+        self.assertEqual((s1["sel"] or {}).get("kind"), "room", "the new room isn't selected: %r" % s1)
+        self.browser.execute_script("Store.setTool('poly')")
+        time.sleep(0.3)
+        self.assertIsNone(self._poly_state()["sel"], "starting Any shape kept the selection")
+        # Select the room anyway (e.g. from the list) while drawing.
+        self.browser.execute_script("const r = Store.floor().rooms.slice(-1)[0]; Store.select('room', r.id)")
+        self._click_corners([(20, 5), (25, 5)])
+        for _ in range(4):
+            self._key("Backspace", "Backspace", 8)
+            time.sleep(0.25)
+        s = self._poly_state()
+        self.assertEqual(s["n"], 0, s)
+        self.assertEqual(len(s["rooms"]), len(s1["rooms"]), "Backspace deleted a room while drawing: %r" % s)
+        self.assertEqual(s["undo"], s1["undo"], s)
+        self._key("Escape", "Escape", 27)
+
+    def test_the_placement_coach_buttons_still_work(self):
+        """Reviewer: the outline's button branch broke the coach's Done
+        (placing a device) and Cancel (putting a shade on a window)."""
+        self._open_empty_1440()
+        b = self.browser
+        for kind, entity, label in (("light", "light.fresh_lamp", "Done"), ("shade", "cover.fresh_shade", "Cancel")):
+            with self.subTest(kind=kind):
+                b.execute_script("BDHShell._test.startPlacing({entity_id: arguments[0], name: 'Fresh'}, arguments[1])", entity, kind)
+                time.sleep(0.3)
+                btns = b.execute_script(
+                    "return [...document.querySelectorAll('.coach.auto button')].map((x) => x.textContent.trim())")
+                self.assertEqual(btns, [label], "the coach's buttons for %s: %r" % (kind, btns))
+                text = b.execute_script("return document.querySelector('.coach.auto').textContent")
+                self.assertNotIn("=>", text, "a function was written into the coach: %r" % text)
+                b.execute_script("[...document.querySelectorAll('.coach.auto button')][0].click()")
+                time.sleep(0.3)
+                left = b.execute_script("return {pend: BDHShell.pending(), tool: Store.S.tool,"
+                                        " coach: !!document.querySelector('.coach.auto')}")
+                self.assertIsNone(left["pend"], "%s didn't stop placing: %r" % (label, left))
+                self.assertNotEqual(left["tool"], "place", left)
+                self.assertFalse(left["coach"], left)
+
+    # ----- save failures -----
+
+    NET_JS = """
+        const n = window.__net = {mode: arguments[0] || 'pass', puts: [], gets: 0, slowMs: 0};
+        if (!window.__realFetch) window.__realFetch = window.fetch.bind(window);
+        const real = window.__realFetch;
+        const hang = (o) => new Promise((res, rej) => {
+          if (o.signal) o.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')));
+        });
+        window.fetch = async (url, o) => {
+          o = o || {};
+          const draft = String(url) === API.url('draftUrl');
+          if (draft && (o.method || 'GET') === 'GET') {
+            n.gets++;
+            const res = await real(url, o);
+            // 'late': the held save commits only now, after this read-back.
+            if (n.late) { const l = n.late; n.late = null; n.lateDone = real(url, l).then((r) => { n.lateStatus = r.status; }); }
+            return res;
+          }
+          if (!(draft && o.method === 'PUT')) return real(url, o);
+          if (n.lateDone) await n.lateDone;
+          if (n.fail502 > 0) {
+            n.fail502--;
+            n.puts.push({mode: 'fail502', names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
+            return new Response('{"error": "bad gateway"}', {status: 502, headers: {'Content-Type': 'application/json'}});
+          }
+          const mode = (n.queue && n.queue.length) ? n.queue.shift() : n.mode;
+          n.puts.push({mode, names: JSON.parse(o.body).doc.rooms.map((r) => r.name)});
+          n.mode = 'pass';
+          // 'held': hangs for the client; the test commits it later with
+          // __net.release() (a slow server finishing whenever it does).
+          if (mode === 'held') {
+            const held = Object.assign({}, o, {signal: undefined});
+            n.release = () => real(url, held).then((r) => { n.lateStatus = r.status; return r.status; });
+            return hang(o);
+          }
+          if (mode === '429') {
+            return new Response('{"error": "slow down"}', {status: 429, headers: {'Content-Type': 'application/json'}});
+          }
+          if (mode === '502') {
+            await new Promise((r) => setTimeout(r, n.slowMs));
+            return new Response('{"error": "bad gateway"}', {status: 502, headers: {'Content-Type': 'application/json'}});
+          }
+          if (mode === 'neterr') { await new Promise((r) => setTimeout(r, n.slowMs)); throw new TypeError('Failed to fetch'); }
+          if (mode === 'stall-landed') { await real(url, Object.assign({}, o, {signal: undefined})); return hang(o); }
+          if (mode === 'stall-lost') return hang(o);
+          if (mode === 'late') { n.late = Object.assign({}, o, {signal: undefined}); return hang(o); }
+          if (mode === 'lost-answer') { await real(url, Object.assign({}, o, {signal: undefined})); throw new TypeError('Failed to fetch'); }
+          const res = await real(url, o);
+          n.statuses = (n.statuses || []).concat([res.status]);
+          return res;
+        };
+    """
+    SAVE_JS = """
+        const st = document.getElementById('bdhStatus');
+        return {state: BDHEditor.saveStateNow, dirty: !!Store.S.dirty,
+                unsaved: !!(window.FPSMain && FPSMain.unsaved && FPSMain.unsaved()),
+                status: st ? st.textContent : null, puts: window.__net ? window.__net.puts : [],
+                gets: window.__net ? window.__net.gets : 0,
+                statuses: window.__net ? (window.__net.statuses || []) : [],
+                lateStatus: window.__net ? (window.__net.lateStatus || null) : null,
+                banner: (document.querySelector('#xov .banner') || {}).textContent || null,
+                names: Store.floor().rooms.map((r) => r.name)};
+    """
+
+    def _save_state(self):
+        return self.browser.execute_script(self.SAVE_JS)
+
+    def _rename(self, name):
+        self.browser.execute_script(
+            "Store.mutate(() => { Store.floor().rooms[0].name = arguments[0]; }, 'rename room')", name)
+
+    def _draft_names(self):
+        return [r["name"] for r in store.draft().doc["rooms"]]
+
+    def _open_one_room(self):
+        doc = self.rooms_doc([("Den", 0, 0, 10, 10)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+
+    def test_a_failed_save_keeps_the_work_and_retries(self):
+        """Reviewer: a failed request dropped the queued save. A network
+        error or a 5xx keeps the pending work, says "Draft not saved —
+        retrying" and retries with backoff until the latest edit is saved."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.retryBaseMs = 1500 }")
+        for mode in ("502", "neterr"):
+            with self.subTest(failure=mode):
+                b.execute_script(self.NET_JS, mode)
+                b.execute_script("window.__net.slowMs = 800")
+                first, queued = "Den " + mode + " 1", "Den " + mode + " 2"
+                self._rename(first)
+                WebDriverWait(b, 5).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 1)
+                self._rename(queued)   # made while the failing save is out
+                WebDriverWait(b, 5).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "retrying")
+                s = self._save_state()
+                self.assertIn("Draft not saved \u2014 retrying", s["status"] or "", s)
+                self.assertTrue(s["unsaved"] and s["dirty"], s)
+                self._settled(timeout=15)
+                s = self._save_state()
+                self.assertEqual(self._draft_names(), [queued], "the queued edit wasn't saved: %r" % s)
+                self.assertFalse(s["unsaved"], s)
+                self.assertGreaterEqual(len(s["puts"]), 2, s)
+
+    def test_a_stalled_save_meets_its_deadline_and_recovers(self):
+        """Reviewer: a request that never answered blocked the queue for good.
+        Each save has a deadline; then the draft is read back: if the save
+        landed the editor carries on, if not it sends again. Neither is
+        taken for a conflict."""
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 500 }")
+        with self.subTest(stall="landed"):
+            b.execute_script(self.NET_JS, "stall-landed")
+            self._rename("Den landed")
+            self._settled(timeout=15)
+            s = self._save_state()
+            self.assertEqual(self._draft_names(), ["Den landed"], s)
+            self.assertIsNone(s["banner"], "a save that landed was taken for a conflict: %r" % s)
+            self.assertGreaterEqual(s["gets"], 1, "the draft wasn't read back after the deadline: %r" % s)
+            self.assertFalse(s["unsaved"], s)
+        with self.subTest(stall="lost"):
+            b.execute_script(self.NET_JS, "stall-lost")
+            self._rename("Den lost")
+            self._settled(timeout=15)
+            s = self._save_state()
+            self.assertEqual(self._draft_names(), ["Den lost"], s)
+            self.assertIsNone(s["banner"], s)
+            self.assertEqual([p["mode"] for p in s["puts"]], ["stall-lost", "pass"], s)
+            # Still saving normally afterwards.
+            self._rename("Den after")
+            self._settled(timeout=10)
+            self.assertEqual(self._draft_names(), ["Den after"])
+
+    def _elsewhere(self, name):
+        """Another editor (a second tab, an assistant) writes the draft."""
+        d = store.draft()
+        doc = json.loads(json.dumps(d.doc))
+        doc["rooms"][0]["name"] = name
+        store.save_draft(doc, d.revision)
+
+    def test_a_real_conflict_is_never_retried_and_stops_autosave(self):
+        """A 409 for a draft someone else wrote is a conflict: never retried,
+        the reload banner shows and the local work stays. Reviewer: an edit
+        after it started autosave again. Further edits stay local, with no
+        requests, until a reload."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.retryBaseMs = 300 }")
+        b.execute_script(self.NET_JS, "pass")
+        self._elsewhere("Den elsewhere")
+        self._rename("Den here")
+        WebDriverWait(b, 5).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "stale")
+        time.sleep(3)
+        s = self._save_state()
+        self.assertEqual(len(s["puts"]), 1, "a conflict was sent again: %r" % s)
+        self.assertIn("changed in another window", s["banner"] or "", s)
+        self.assertEqual(s["names"], ["Den here"], "the local work was dropped: %r" % s)
+        self.assertEqual(self._draft_names(), ["Den elsewhere"], s)
+        self.assertTrue(s["unsaved"], s)
+        with self.subTest(after="an edit after the conflict"):
+            self._rename("Den again")
+            time.sleep(2.5)   # well past the 600 ms debounce and the retry base
+            s = self._save_state()
+            self.assertEqual(len(s["puts"]), 1, "an edit after a conflict sent a save: %r" % s)
+            self.assertEqual(s["state"], "stale", s)
+            self.assertEqual(s["names"], ["Den again"], s)
+            self.assertEqual(self._draft_names(), ["Den elsewhere"], s)
+            blocked = b.execute_script(
+                "const ev = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(ev); return ev.defaultPrevented")
+            self.assertTrue(blocked, "leaving after a conflict isn't guarded")
+
+    def test_a_late_commit_of_our_own_save_is_not_a_conflict(self):
+        """Reviewer: save A timed out, the read-back still showed the old
+        revision, then A committed, and the next save got a 409 that was
+        reported as a conflict. A 409 is checked against every payload this
+        editor sent whose outcome it never heard: if the draft holds one,
+        it's ours, and the latest edit is sent on top of it."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 400 }")
+        for mode, how in (("late", "commits after the read-back"), ("lost-answer", "answer lost")):
+            with self.subTest(save=how):
+                b.execute_script(self.NET_JS, mode)
+                first, latest = "Den %s 1" % mode, "Den %s 2" % mode
+                self._rename(first)
+                WebDriverWait(b, 5).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 1)
+                self._rename(latest)   # made while A's outcome is unknown
+                self._settled(timeout=20)
+                s = self._save_state()
+                self.assertIsNone(s["banner"], "our own late save was taken for a conflict: %r" % s)
+                self.assertEqual(self._draft_names(), [latest], "the latest edit wasn't saved on top: %r" % s)
+                self.assertFalse(s["unsaved"], s)
+                self.assertIn(409, s["statuses"], "the case didn't produce the 409 it is about: %r" % s)
+                if mode == "late":
+                    self.assertEqual(s["lateStatus"], 200, "A never committed: %r" % s)
+                # Still saving normally afterwards.
+                self._rename("Den after " + mode)
+                self._settled(timeout=10)
+                self.assertEqual(self._draft_names(), ["Den after " + mode])
+    def test_undo_to_the_saved_plan_waits_for_a_save_in_doubt(self):
+        """Reviewer: save A timed out, the user undid back to the saved plan,
+        the read-back still showed the old revision, then A committed. The
+        editor took the undo for a no-op, said Saved and dropped the leave
+        guard, and the server kept the undone move. While a save of ours is
+        in doubt nothing is a no-op: the server must end on the undone plan,
+        and the guard stays up until it does."""
+        self._open_one_room()
+        b = self.browser
+        # One save first, so the base is the adapter's own output and the
+        # undo below is byte-for-byte the saved document.
+        self._rename("Den saved")
+        self._settled()
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 400 }")
+        b.execute_script(self.NET_JS, "late")
+        self._rename("Den moved")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 5).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 1)
+        b.execute_script("Store.undo()")
+        self.assertEqual(self._save_state()["names"], ["Den saved"])
+        self.assertTrue(b.execute_script(
+            "return JSON.stringify(BDHAdapter.fromFps(Store.S.project, API.state.doc, {})) === JSON.stringify(API.state.doc)"),
+            "the undo isn't the saved document, so this doesn't test the no-op path")
+        end = time.time() + 20
+        while time.time() < end:
+            s = self._save_state()
+            if not s["unsaved"]:
+                self.assertEqual(self._draft_names(), ["Den saved"],
+                                 "the guard dropped while the server held the undone move: %r" % s)
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("never settled: %r" % self._save_state())
+        time.sleep(2)   # anything still in doubt would have landed by now
+        s = self._save_state()
+        self.assertEqual(s["lateStatus"], 200, "A never committed, so the case wasn't exercised: %r" % s)
+        self.assertEqual(self._draft_names(), ["Den saved"], "the server kept the undone move: %r" % s)
+        self.assertFalse(s["unsaved"], s)
+        self.assertEqual(s["state"], "clean", s)
+        self.assertIsNone(s["banner"], s)
+        self.assertEqual(b.execute_script("return API.unknownSaves().length"), 0)
+
+    def test_repeated_failures_keep_a_bounded_record(self):
+        """Reviewer: thirty 502s left thirty copies of the payload. A retry of
+        the same payload is the same entry and at most a few distinct ones
+        are kept; the final save still lands."""
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.retryBaseMs = 20; API.timing.retryMaxMs = 40 }")
+        b.execute_script(self.NET_JS, "pass")
+        b.execute_script("""
+            window.__net.fail502 = 30; window.__maxUnknown = 0;
+            window.__sampler = setInterval(() => {
+              window.__maxUnknown = Math.max(window.__maxUnknown, API.unknownSaves().length);
+            }, 5);""")
+        last = None
+        for k in range(8):
+            last = "Den %d" % k
+            self._rename(last)
+            time.sleep(0.25)
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 20).until(lambda br: br.execute_script("return window.__net.fail502") == 0)
+        self._settled(timeout=20)
+        s = self._save_state()
+        mx = b.execute_script("clearInterval(window.__sampler); return window.__maxUnknown")
+        self.assertGreaterEqual(len([p for p in s["puts"] if p["mode"] == "fail502"]), 30, s)
+        self.assertLessEqual(mx, 3, "%d payloads were kept for retries" % mx)
+        self.assertEqual(b.execute_script("return API.unknownSaves().length"), 0)
+        self.assertEqual(self._draft_names(), [last], s)
+        self.assertFalse(s["unsaved"], s)
+
+    def test_a_save_the_server_refuses_keeps_the_work_and_undo_recovers(self):
+        """A plan the editor lets through but the server refuses (here a
+        room of 210 corners; the limit is 200): a plain message, the work
+        kept and still dirty, and Undo saves again."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        b.execute_script(self.NET_JS, "pass")
+        b.execute_script("""
+            window.__toasts = [];
+            const t = Panels.toast;
+            Panels.toast = (m, e) => { window.__toasts.push(String(m)); return t(m, e); };
+            const pts = [];
+            for (let i = 0; i < 210; i++) {
+              const a = 2 * Math.PI * i / 210;
+              pts.push([Math.round((40 + 30 * Math.cos(a)) * 1000) / 1000, Math.round((40 + 30 * Math.sin(a)) * 1000) / 1000]);
+            }
+            Store.mutate(() => { Store.floor().rooms.push({
+              id: 'round', name: 'Round', shape: 'poly', rect: null, points: pts, floor: 'default',
+              outdoor: false, noLabel: false, chip_at: null, chip_rotate: 0, part_of: null}); }, 'draw shape');""")
+        WebDriverWait(b, 10).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "error")
+        s = self._save_state()
+        self.assertIn(400, s["statuses"], s)
+        toasts = b.execute_script("return window.__toasts")
+        said = [t for t in toasts if t.startswith("Not saved")]
+        self.assertTrue(said, "no message for the refused save: %r" % toasts)
+        self.assertNotRegex(said[-1], r"\$\.|\[object|undefined", said[-1])
+        self.assertEqual(s["names"], ["Den", "Round"], "the local work was dropped: %r" % s)
+        self.assertTrue(s["unsaved"] and s["dirty"], s)
+        self.assertEqual(self._draft_names(), ["Den"])
+        b.execute_script("Store.undo()")
+        self._settled(timeout=10)
+        self._rename("Den after")
+        self._settled(timeout=10)
+        s = self._save_state()
+        self.assertEqual(self._draft_names(), ["Den after"], s)
+        self.assertFalse(s["unsaved"], s)
+        self.assertEqual(s["state"], "clean", s)
+
+    def test_a_refused_retry_keeps_the_earlier_save_in_doubt(self):
+        """Reviewer: PUT A timed out, its identical retry got a 429 and the
+        refusal deleted the shared record while A could still land. Undo
+        then took the no-op path and said Saved; A committed and the server
+        held the undone change. A refusal resolves only its own attempt: A
+        stays in doubt, the undo goes fenced, and A can't land on top."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self._open_one_room()
+        b = self.browser
+        self._rename("Den saved")   # the base is the adapter's own output
+        self._settled()
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 1500; API.timing.retryBaseMs = 300 }")
+        b.execute_script(self.NET_JS, "pass")
+        b.execute_script("window.__net.queue = ['held', '429']")
+        self._rename("Den moved")
+        WebDriverWait(b, 15).until(lambda br: len(br.execute_script(self.SAVE_JS)["puts"]) >= 2)
+        WebDriverWait(b, 5).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "error")
+        s = self._save_state()
+        self.assertEqual([p["mode"] for p in s["puts"]], ["held", "429"], s)
+        self.assertEqual(s["puts"][0]["names"], s["puts"][1]["names"], "the retry wasn't identical: %r" % s)
+        self.assertTrue(s["unsaved"], s)
+        b.execute_script("Store.undo()")
+        self.assertEqual(self._save_state()["names"], ["Den saved"])
+        self.assertTrue(b.execute_script(
+            "return JSON.stringify(BDHAdapter.fromFps(Store.S.project, API.state.doc, {})) === JSON.stringify(API.state.doc)"),
+            "the undo isn't the saved document, so this doesn't test the no-op path")
+        end = time.time() + 15
+        while time.time() < end:
+            s = self._save_state()
+            if not s["unsaved"]:
+                break
+            self.assertEqual(self._draft_names(), ["Den saved"], s)
+            time.sleep(0.05)
+        else:
+            self.fail("never settled: %r" % self._save_state())
+        # A commits only now, after the editor said Saved.
+        status = b.execute_async_script("const done = arguments[0]; window.__net.release().then(done)")
+        time.sleep(0.5)
+        s = self._save_state()
+        self.assertEqual(self._draft_names(), ["Den saved"],
+                         "A landed on top of the undo (it got %s): %r" % (status, s))
+        self.assertEqual(status, 409, "A should have found its base gone: %r" % s)
+        self.assertFalse(s["unsaved"], s)
+
+    def test_close_and_leaving_wait_for_the_save_to_be_acknowledged(self):
+        """Reviewer: Close didn't warn while a save was in flight (the
+        indicator reads Saving…, not dirty). Close and leaving the page are
+        guarded until the latest edit has been acknowledged."""
+        self._open_one_room()
+        b = self.browser
+        b.execute_script("if (API.timing) { API.timing.saveDeadlineMs = 60000 }")
+        b.execute_script(self.NET_JS, "stall-lost")
+        b.execute_script("window.__asked = []; window.bdh = window.bdh || {}; window.bdh.confirm = (m) => { window.__asked.push(m); return Promise.resolve(false); }")
+        self._rename("Den pending")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 5).until(lambda br: br.execute_script(self.SAVE_JS)["state"] == "saving")
+        url = b.current_url
+        b.execute_script("document.getElementById('bdhClose').click()")
+        time.sleep(0.5)
+        self.assertEqual(b.current_url, url, "Close left with a save in flight")
+        asked = b.execute_script("return window.__asked")
+        self.assertEqual(len(asked), 1, "Close didn't ask with a save in flight: %r" % self._save_state())
+        blocked = b.execute_script(
+            "const ev = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(ev); return ev.defaultPrevented")
+        self.assertTrue(blocked, "leaving the page isn't guarded with a save in flight")
+
+
 @tag("selenium")
 class GuestPhoneBrowserTests(StaticLiveServerTestCase):
     """The guest plan on a 390 px phone, in a real browser."""

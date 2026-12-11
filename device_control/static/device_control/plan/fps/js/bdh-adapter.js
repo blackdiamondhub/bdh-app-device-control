@@ -872,7 +872,68 @@ window.BDHAdapter = (function () {
     return kept;
   }
 
+  /* ---------- outlines, checked as the server will ---------- */
+
+  /* The server's polygon check (schema._polygon_ok), on whole inches:
+   * 'duplicate', 'cross' or 'area' (in that order: a symmetric bow-tie
+   * also sums to no area), or null. */
+  function loopProblem(p) {
+    const n = p.length;
+    if (new Set(p.map((q) => q[0] + ',' + q[1])).size !== n) return 'duplicate';
+    const orient = (a, b, c) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+    const onSeg = (a, b, c) => Math.min(a[0], b[0]) <= c[0] && c[0] <= Math.max(a[0], b[0]) && Math.min(a[1], b[1]) <= c[1] && c[1] <= Math.max(a[1], b[1]);
+    const cross = (p1, p2, p3, p4) => {
+      const o1 = orient(p1, p2, p3), o2 = orient(p1, p2, p4), o3 = orient(p3, p4, p1), o4 = orient(p3, p4, p2);
+      if (o1 !== o2 && o3 !== o4) return true;
+      return (o1 === 0 && onSeg(p1, p2, p3)) || (o2 === 0 && onSeg(p1, p2, p4)) || (o3 === 0 && onSeg(p3, p4, p1)) || (o4 === 0 && onSeg(p3, p4, p2));
+    };
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        if ((j + 1) % n === i || (i + 1) % n === j) continue;
+        if (cross(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n])) return 'cross';
+      }
+    }
+    let area = 0;
+    for (let i = 0; i < n; i++) area += p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1];
+    return area === 0 ? 'area' : null;
+  }
+
+  /* Every room's outline in a BDH document, walked like the server walks
+   * it (the loop's edges, corner by corner), with what's wrong with it. */
+  function roomLoops(doc) {
+    const vs = new Map(doc.vertices.map((v) => [v.id, v]));
+    const es = new Map(doc.edges.map((e) => [e.id, e]));
+    return doc.rooms.map((r) => {
+      const chain = r.loop.map((s) => { const e = es.get(s.edge); return e ? (s.reversed ? [e.v2, e.v1] : [e.v1, e.v2]) : null; });
+      const ids = new Set(r.loop.map((s) => s.edge));
+      const closed = chain.every((c, j) => c && vs.get(c[0]) && c[1] === (chain[(j + 1) % chain.length] || [])[0]);
+      if (!closed || ids.size !== r.loop.length || chain.length < 3) return { id: r.id, floor: r.floor, points: null, problem: 'cross' };
+      const points = chain.map((c) => [vs.get(c[0]).x, vs.get(c[0]).y]);
+      return { id: r.id, floor: r.floor, points, problem: loopProblem(points) };
+    });
+  }
+
+  /* Would `project` save with its room `roomId` (on `floorId`) as drawn?
+   * Runs this adapter's own conversion (corners merged, rounded to the
+   * inch, walls split) and the server's outline check on the result, so
+   * the editor and the save can't disagree. null if it would; else
+   * { kind: 'duplicate' | 'cross' | 'area', mine } or { message } for a
+   * conversion that refused outright. */
+  function checkRoom(project, prev, floorId, roomId) {
+    let doc;
+    try { doc = fromFps(project, prev, {}); } catch (e) {
+      if (e instanceof Problem) return { message: e.message };
+      throw e;
+    }
+    const rid = idFor(roomId, idFor(floorId, 'floor') + ':room');
+    const bad = roomLoops(doc).filter((l) => l.problem);
+    if (!bad.length) return null;
+    const mine = bad.find((l) => l.id === rid);
+    return { kind: (mine || bad[0]).problem, mine: !!mine };
+  }
+
   return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff, keepMoreControls,
     sideBoundaries, sharedSides, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
+    loopProblem, roomLoops, checkRoom,
     _test: { dropCollinear, fpsEdges, signedArea } };
 }());

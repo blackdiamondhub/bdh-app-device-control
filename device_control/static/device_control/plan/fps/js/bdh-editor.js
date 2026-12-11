@@ -311,6 +311,7 @@
   }
   function statusInfo() {
     const st = (API.state && API.state.status) || boot.status || {};
+    if (saveState === 'retrying') return { cls: 'bad', long: 'Draft not saved \u2014 retrying', short: 'Retrying' };
     if (saveState === 'stale' || saveState === 'error') return { cls: 'bad', long: 'Not saved', short: 'Not saved' };
     if (saveState === 'saving' || saveState === 'dirty') return { cls: 'saving', long: 'Saving\u2026', short: 'Saving\u2026' };
     if (planEmpty() && !st.published) return { cls: 'none', long: 'Nothing to publish yet', short: 'Nothing yet' };
@@ -346,7 +347,7 @@
     ov.append(h('div', { class: 'banner', role: 'alert' },
       h('span', { html: ic('warn') }),
       h('span', null, 'This plan was changed in another window. Reload to get the latest version. Your last change here wasn\u2019t saved.'),
-      btn('pbtn pri', 'reload', 'Reload', () => { S().dirty = false; window.location.reload(); })));
+      btn('pbtn pri', 'reload', 'Reload', () => { leave(); })));
   }
 
   /* Validator answers in plain words: the server names the field by a JSON
@@ -365,6 +366,23 @@
     toast('Not saved: ' + e.message, true);
   }
 
+  /* A save the network or the hub dropped: main.js keeps the work and
+   * retries with backoff; say so once per run of failures. */
+  function saveRetrying() {
+    toast('Draft not saved \u2014 retrying', true);
+  }
+
+  /* Anything the server hasn't acknowledged, including a save in flight
+   * (the indicator reads "Saving…", not dirty, then). */
+  function unsavedWork() {
+    return !!(S().dirty || (window.FPSMain && FPSMain.unsaved && FPSMain.unsaved()));
+  }
+  function leave(href) {
+    S().dirty = false;
+    S().leaving = true;
+    if (href) window.location.href = href; else window.location.reload();
+  }
+
   async function refreshStatus() {
     try {
       const r = await API.req(API.url('statusUrl'));
@@ -379,20 +397,18 @@
     try {
       await API.req(API.url('discardUrl'), { method: 'POST', body: JSON.stringify({ base_revision: API.state.revision }) });
       if (afterClose) afterClose();
-      S().dirty = false;
-      window.location.reload();
+      leave();
     } catch (e) {
       if (e.status === 409) { if (afterClose) afterClose(); staleBanner(); } else toast('Couldn\u2019t discard: ' + e.message, true);
     }
   }
 
   async function close() {
-    if (S().dirty) {
+    if (unsavedWork()) {
       const yes = await dialog('Your last change isn\u2019t saved yet. Close anyway?', { ok: 'Close', danger: true });
       if (!yes) return;
-      S().dirty = false;
     }
-    window.location.href = API.url('closeUrl');
+    leave(API.url('closeUrl'));
   }
 
   /* ---------- Publish check ---------- */
@@ -473,7 +489,7 @@
         box.append(chk('bad', '!', 'The draft changed after you opened the check, so nothing was published.',
           'Someone may be editing in another window. Reload to see the latest draft, then publish again.'));
         box.append(h('div', { class: 'row' }, h('span', { class: 'grow' }), btn('pbtn', null, 'Not now', done),
-          btn('pbtn pri', 'reload', 'Reload', () => { S().dirty = false; window.location.reload(); })));
+          btn('pbtn pri', 'reload', 'Reload', () => { leave(); })));
       }, { width: 640 });
       return;
     }
@@ -1054,6 +1070,7 @@
     ready,
     inspector,
     saveFailed,
+    saveRetrying,
     pinNodes,
     pinRadius,
     backdropNodes,

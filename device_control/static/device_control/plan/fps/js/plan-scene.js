@@ -3152,6 +3152,14 @@
 
   function frameOf(project, floor, theme, opts) {
     let P = makeProjector(project);
+    /* BDH: the editor names its board outright (canvas.js boardFt): the
+     * drawing with an even margin all round, which already holds every
+     * swing and note. */
+    if (Array.isArray(opts.board) && opts.board.length === 4 && opts.board.every(Number.isFinite)) {
+      const [x0, y0, x1, y1] = opts.board;
+      P = makeProjector({ ...project, origin: [-x0 * P.ppf, -y0 * P.ppf] });
+      return { projector: P, width: Math.max(1, P.S(x1 - x0)), height: Math.max(1, P.S(y1 - y0)) };
+    }
     const bDoc = opts.boundaries || { types: {}, openingTypes: {}, defaults: {} };
     const ext = floor.extent || { w: 40, h: 40 };
     let width = P.X(ext.w) + ((project.origin && project.origin[0]) || 0);
@@ -4811,11 +4819,22 @@
           'stroke-dasharray': major ? '2 6' : '1.5 6.5',
         }, attrs) });
       };
-      for (let gx = 0; gx <= ext.w + 1e-6; gx += step) {
-        line(Math.abs(gx % 5) < 1e-6, { x1: P.X(gx), y1: P.Y(0), x2: P.X(gx), y2: P.Y(ext.h) });
+      /* BDH: across the editor's whole board when it names one, from the
+       * nearest line left of and above it; major lines every `major` ft. */
+      const major = num(opts.grid.major, 5);
+      const isMajor = (g) => Math.abs(g - Math.round(g / major) * major) < 1e-6;
+      const bd = Array.isArray(opts.board) && opts.board.length === 4 && opts.board.every(Number.isFinite) ? opts.board : null;
+      const gx0 = bd ? Math.floor(bd[0] / step) : 0, gx1 = bd ? Math.ceil(bd[2] / step) : Math.floor(ext.w / step + 1e-6);
+      const gy0 = bd ? Math.floor(bd[1] / step) : 0, gy1 = bd ? Math.ceil(bd[3] / step) : Math.floor(ext.h / step + 1e-6);
+      const top = bd ? gy0 * step : 0, bottom = bd ? gy1 * step : ext.h;
+      const left = bd ? gx0 * step : 0, right = bd ? gx1 * step : ext.w;
+      for (let i = gx0; i <= gx1; i++) {
+        const gx = i * step;
+        line(isMajor(gx), { x1: P.X(gx), y1: P.Y(top), x2: P.X(gx), y2: P.Y(bottom) });
       }
-      for (let gy = 0; gy <= ext.h + 1e-6; gy += step) {
-        line(Math.abs(gy % 5) < 1e-6, { x1: P.X(0), y1: P.Y(gy), x2: P.X(ext.w), y2: P.Y(gy) });
+      for (let i = gy0; i <= gy1; i++) {
+        const gy = i * step;
+        line(isMajor(gy), { x1: P.X(left), y1: P.Y(gy), x2: P.X(right), y2: P.Y(gy) });
       }
     }
 

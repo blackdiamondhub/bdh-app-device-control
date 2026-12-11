@@ -700,7 +700,14 @@
         const s = at(p[0], p[1]);
         if (!s) return;
         const el = h('div', { class: 'xh', style: `left:${s.x}px;top:${s.y}px`, 'aria-label': 'Photo corner', role: 'button' });
-        dragEl(el, (ft) => cornerDrag(fl, i, corners, ft), 'resize photo');
+        /* BDH: a press doesn't resize: the grab offset is kept, and the
+         * photo changes only once the pointer moves (a press 0.5 ft off a
+         * corner used to snap the photo to the pointer with no undo step). */
+        let off = null;
+        dragEl(el, (ft, first) => {
+          if (first) { off = [corners[i][0] - ft.x, corners[i][1] - ft.y]; return; }
+          cornerDrag(fl, i, corners, { x: ft.x + off[0], y: ft.y + off[1] });
+        }, 'resize photo');
         handles.push(el);
       });
       const m = at(c[0], c[1]);
@@ -734,14 +741,27 @@
       }
     }
   }
+  /* A photo corner resizes the photo about the opposite corner and keeps
+   * its shape: the corner slides along the photo's own diagonal, to where
+   * the pointer is nearest it, and never past the opposite corner. It used
+   * to set the width and the height on their own, which stretched the
+   * picture out of shape. `corners` are the photo's corners when the drag
+   * began. */
   function cornerDrag(fl, i, corners, ft) {
     const b = fl.bdh.background;
-    const o = corners[(i + 2) % 4];
+    const o = corners[(i + 2) % 4], c0 = corners[i];
     const rad = (Number(b.rotation) || 0) * Math.PI / 180;
-    const dx = ft.x - o[0], dy = ft.y - o[1];
-    const lx = dx * Math.cos(-rad) - dy * Math.sin(-rad), ly = dx * Math.sin(-rad) + dy * Math.cos(-rad);
-    const w = Math.max(2, Math.abs(lx)), hh = Math.max(2, Math.abs(ly));
-    const cx = o[0] + dx / 2, cy = o[1] + dy / 2;
+    const local = (x, y) => [x * Math.cos(-rad) - y * Math.sin(-rad), x * Math.sin(-rad) + y * Math.cos(-rad)];
+    const [w0x, w0y] = local(c0[0] - o[0], c0[1] - o[1]);
+    const w0 = Math.abs(w0x) || 1, h0 = Math.abs(w0y) || 1;
+    const sx = w0x < 0 ? -1 : 1, sy = w0y < 0 ? -1 : 1;
+    const [lx, ly] = local(ft.x - o[0], ft.y - o[1]);
+    let s = (lx * sx * w0 + ly * sy * h0) / (w0 * w0 + h0 * h0);
+    s = Math.max(s, 2 / Math.min(w0, h0));
+    const w = w0 * s, hh = h0 * s;
+    // The new centre: halfway from the opposite corner, in plan axes.
+    const hx = sx * w / 2, hy = sy * hh / 2;
+    const cx = o[0] + hx * Math.cos(rad) - hy * Math.sin(rad), cy = o[1] + hx * Math.sin(rad) + hy * Math.cos(rad);
     b.w = w; b.h = hh; b.x = cx - w / 2; b.y = cy - hh / 2;
   }
   /* Drag a handle: the plan follows live, and one undo step is recorded at
@@ -896,17 +916,38 @@
     if (old) old.remove();
     if (preview || !started) return;
     const { h, btn, ic, esc } = UI();
-    let html = null, act = null;
+    let html = null, act = null, polyAct = null;
     if (pend && pend.shade) { html = ic('window') + '<span>Tap the window this shade covers.</span>'; act = ['Cancel', () => stopPlacing()]; }
     else if (pend) { html = ic('pin') + '<span>Placing <b>' + esc(pend.name) + '</b>. Tap where ' + (pend.kind === 'light' ? 'the light' : 'it') + ' is.</span>'; act = ['Done', () => stopPlacing()]; }
     else if (trace && bgOf(floor())) html = ic('picture') + '<span>Drag the corners until the photo\u2019s walls sit on yours.</span>';
     else if (S().tool === 'rect') html = ic('room') + '<span>Drag on the grid to draw a room.</span>';
-    else if (S().tool === 'poly') html = ic('shape') + '<span>Tap each corner. Tap the first corner again to close the room.</span>';
+    else if (S().tool === 'poly') {
+      /* BDH: how to finish, in the words of the input in use, and as
+       * Finish and Cancel buttons at every size. Finish is live from the
+       * third corner and says why it isn't before then. */
+      const touch = Canvas.usingTouch();
+      html = ic('shape') + '<span data-poly-hint>' + (touch
+        ? 'Tap the first corner again to close the room.'
+        : 'Click the first corner again to close the room \u00b7 Enter to finish \u00b7 Esc to cancel.') + '</span>';
+      const n = Canvas.polyCount ? Canvas.polyCount() : 0;
+      const why = 'Add at least 3 corners';
+      const problem = Canvas.polyProblem ? Canvas.polyProblem() : null;
+      const fin = btn('pbtn pri', null, 'Finish', () => { Canvas.finishPoly(); });
+      fin.disabled = n < 3;
+      fin.dataset.polyFinish = '1';
+      if (n < 3) { fin.title = why; fin.setAttribute('aria-describedby', 'poly-why'); }
+      const can = btn('pbtn', null, 'Cancel', () => { Canvas.cancelPoly(); Store.setTool('select'); paintAll(); });
+      can.dataset.polyCancel = '1';
+      polyAct = n < 3 ? [h('span', { class: 'poly-why', id: 'poly-why', html: esc(why) }), fin, can] : [fin, can];
+      if (problem) polyAct.unshift(h('span', { class: 'poly-why bad', role: 'alert', 'data-poly-problem': '', html: esc(problem) }));
+    }
     else if (S().tool === 'aperture') html = ic(stairs ? 'layers' : 'door') + '<span>Tap a wall to add ' + (stairs ? 'stairs' : 'it') + '.</span>';
     else if (S().tool === 'place' && S().armed && S().armed.kind === 'furniture') html = ic('sofa') + '<span>Tap the plan to put it there. Tap again for another.</span>';
     if (!html) return;
     const c = h('div', { class: 'coach auto', html });
-    if (act) c.append(btn('pbtn pri', null, act[0], act[1]));
+    /* BDH: an outline's own Finish and Cancel; `act` stays a [label, action] pair. */
+    if (polyAct) { c.classList.add('poly-coach'); c.append(...polyAct); }
+    else if (act) c.append(btn('pbtn pri', null, act[0], act[1]));
     else if (S().tool !== 'select') c.append(btn('pbtn', null, 'Done', () => { stairs = false; Store.setTool('select'); paintAll(); }));
     // Centre the bubble in the part of the plan a tablet drawer leaves visible.
     const padL = tablet() && palOpen ? 320 : 0;
@@ -1053,6 +1094,9 @@
       if (reason === 'project' || reason === 'floor' || reason === 'selection' || reason === 'tool' || reason === 'remote') paintAll();
       else if (reason === 'view') requestAnimationFrame(() => { placeHandles(); placeToolbar(); });
     });
+    /* An edit, an undo or redo, or a new project waits for a handle drag
+     * still going to be committed first, so the snapshot holds it. */
+    if (Store.beforeChange) Store.beforeChange(() => { if (handleDrag) handleDrag.stop(); });
     const scroller = $('canvasScroll');
     let st = null;
     scroller.addEventListener('scroll', () => {
@@ -1064,6 +1108,8 @@
     svg.addEventListener('pointerdown', () => { dragging = true; if (tbEl) tbEl.style.visibility = 'hidden'; });
     window.addEventListener('pointerup', () => { if (dragging) { dragging = false; requestAnimationFrame(placeToolbar); } });
     window.addEventListener('resize', () => { paintAll(); });
+    // BDH: the outline's corner count enables Finish in the coach bar.
+    window.addEventListener('fps:poly', () => paintCoach());
     paintAll();
     requestAnimationFrame(() => Canvas.fit());
     if (started) refreshLosing();
