@@ -96,10 +96,13 @@ and that this list and the manifest agree.
   floor, at no more than 2x, in the part of the pane the tablet's floating
   palette and inspector leave uncovered (however narrow, at whatever zoom
   that takes), and every floor
-  switch fits.
+  switch fits. A rectangle shows its width and depth next to the pointer
+  while it is dragged out. A new door or window takes the type's default
+  width from `filterBoundaries` (real sizes, whole inches).
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
-- `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
+- `js/plan-scene.js`: the trace photo in a layer of its own over the room
+  floors and under the walls, so rooms drawn on it don't hide it, no daylight fill in the
   editor, mirrored furniture, BDH device pins in place of FPS markers,
   labels and pins a fixed size on screen, an overlay layer for the
   wall-screen marker, a frame (`frameOf`) that grows to take in rooms,
@@ -128,7 +131,12 @@ and that this list and the manifest agree.
   the doors and windows a BDH plan can hold (`filterLibrary`,
   `filterBoundaries`). A door or window it can't place on a wall is
   refused with a message, never dropped. `checkRoom` runs the conversion
-  and the server's outline rule for the editor.
+  and the server's outline rule for the editor. A room side's wall kind is
+  one value (`bdh.sides`) or, when it is in pieces of different kinds,
+  `bdh.parts` along it; `sidePieces` cuts a side where each neighbour's
+  shared stretch starts and ends, and `setSideKind` sets a stretch on both
+  rooms. New ids carry a per-session salt, so ids reused by the editor in
+  a later session never collide with saved ones.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
   progress is finished first), device fields, icon picker, the "retrying"
   save status, and a Close that asks while any edit is unacknowledged.
