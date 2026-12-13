@@ -5108,6 +5108,110 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertEqual(len(saved["rooms"]), 3, saved["rooms"])
                 self.assertEqual(len(saved["openings"]), 2 * session, saved["openings"])
 
+    HA_DECK = [
+        {"entity_id": "cover.deck_screen", "state": "open", "attributes": {"friendly_name": "Deck screen"}},
+        {"entity_id": "light.porch", "state": "off", "attributes": {"friendly_name": "Porch"}},
+        {"entity_id": "light.living", "state": "off", "attributes": {"friendly_name": "Living"}},
+        {"entity_id": "switch.deck_heaters", "state": "off", "attributes": {"friendly_name": "Deck heaters"}},
+    ]
+
+    def _open_with_ha(self, doc, states, width=1920, height=1080):
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        p = patch("device_control.plan_views.get_all_states", return_value=states)
+        p.start()
+        self.addCleanup(p.stop)
+        self.open_editor(width, height)
+        self._wait_project()
+        self._settled()
+
+    def test_outdoor_shades_and_pins_count_as_outside(self):
+        """#36: a shade put on an outdoor room's window, and a light pinned
+        outside every room, counted as Inside (so the floor's "turn
+        everything off" took the deck screen and the porch light), and a
+        shade had no Counts as control to fix it. Both now count as Outside,
+        a pin in an indoor room still counts as Inside, and the window's
+        Shade block has a working Counts as control."""
+        doc = self.rooms_doc([("Deck", 0, 0, 12, 8), ("Living", 0, 8, 12, 10)],
+                             openings=[(0, "top", 3, 3, "window", None)])
+        doc["rooms"][0]["outdoor"] = True
+        self._open_with_ha(doc, self.HA_DECK)
+        b = self.browser
+        b.execute_script("""
+            const f = Store.floor(), op = f.openings[0];
+            BDHShell._test.startPlacing({entity_id: 'cover.deck_screen', name: 'Deck screen'}, 'shade');
+            Store.select('opening', op.id);
+            for (const [eid, x, y] of [['light.porch', 6, -3], ['light.living', 6, 12]]) {
+              BDHShell._test.startPlacing({entity_id: eid, name: eid}, 'light');
+              Canvas.placeType(Store.S.armed.typeKey, {x, y});
+              BDHShell.stopPlacing();
+            }
+            Store.select('opening', op.id);""")
+        time.sleep(0.4)
+        got = b.execute_script("""
+            const f = Store.floor(), op = f.openings[0];
+            const ca = (eid) => { const it = f.items.find((i) => i.entity === eid); return it && it.props.bdh.counts_as; };
+            const g = document.querySelector('[aria-label="Shade counts as"]');
+            return {shade: op.bdh.shade.counts_as, porch: ca('light.porch'), living: ca('light.living'),
+                    control: g ? [...g.querySelectorAll('button')].map((x) => [x.textContent, x.getAttribute('aria-pressed')]) : null};""")
+        self.assertEqual((got["shade"], got["porch"], got["living"]), ("outside", "outside", "inside"), got)
+        self.assertEqual(got["control"], [["Inside", "false"], ["Outside", "true"]], got)
+        self._shot("b4-1920-shade-counts-as.png")
+        b.execute_script("[...document.querySelectorAll('[aria-label=\"Shade counts as\"] button')][0].click()")
+        time.sleep(0.3)
+        self._settled_or_why()
+        saved = store.draft().doc
+        by_ent = {x["entity_id"]: x["counts_as"] for x in saved["devices"]}
+        self.assertEqual(by_ent, {"cover.deck_screen": "inside", "light.porch": "outside", "light.living": "inside"}, saved["devices"])
+
+    def test_a_searched_switch_is_linked_as_soon_as_it_is_placed(self):
+        """#37: switches come only from a search, not the preloaded list the
+        editor checks links against, so a just-placed switch was drawn as
+        missing (red "!") and counted under Attention until a reload. Every
+        way an entity is picked (place, put on a window, change a link) adds
+        it to that list."""
+        self._open_with_ha(self.rooms_doc([("Deck", 0, 0, 12, 8)], openings=[(0, "top", 3, 3, "window", None)]),
+                           self.HA_DECK + [{"entity_id": "switch.pump", "state": "off",
+                                            "attributes": {"friendly_name": "Pump"}}])
+        b = self.browser
+        self.assertFalse(b.execute_script("return Store.S.entities.some((e) => e.entity_id === 'switch.deck_heaters')"),
+                         "the switch was preloaded, so this test proves nothing")
+        b.set_script_timeout(20)
+        got = b.execute_async_script("""
+            const done = arguments[0];
+            (async () => {
+              const [e] = await BDHEditor.searchEntities('deck heaters');
+              BDHShell._test.startPlacing(e, 'switch');
+              Canvas.placeType(Store.S.armed.typeKey, {x: 6, y: 4});
+              BDHShell.stopPlacing();
+              const d = BDHEditor.allDevices().find((x) => x.entity === 'switch.deck_heaters');
+              done({found: e && e.entity_id, status: d && BDHEditor.deviceStatus(d.entity), ha: API.state.haOk,
+                    missing: BDHEditor.allDevices().filter((x) => BDHEditor.deviceStatus(x.entity) === 'missing').map((x) => x.entity)});
+            })().catch((err) => done({error: String(err && err.stack || err)}));""")
+        self.assertNotIn("error", got, got.get("error"))
+        self.assertEqual(got["found"], "switch.deck_heaters", got)
+        self.assertTrue(got["ha"], got)
+        self.assertEqual(got["status"], "ok", got)
+        self.assertEqual(got["missing"], [], got)
+        # The entity picker (a pin's Change entity, a window's shade) goes
+        # through the same door: pick a searched-only switch there.
+        got = b.execute_async_script("""
+            const done = arguments[0];
+            (async () => {
+              let picked = null;
+              BDHEditor.entityPicker('Entity', ['switch'], (e) => { picked = e.entity_id; });
+              const inp = document.querySelector('.xmodal input');
+              inp.value = 'pump'; inp.dispatchEvent(new Event('input'));
+              for (let i = 0; i < 40 && !picked; i++) {
+                await new Promise((ok) => setTimeout(ok, 100));
+                const row = [...document.querySelectorAll('.xmodal .list > *')].find((r) => /switch\\.pump/.test(r.textContent));
+                if (row) row.click();
+              }
+              done({picked, known: Store.S.entities.some((x) => x.entity_id === 'switch.pump')});
+            })().catch((err) => done({error: String(err && err.stack || err)}));""")
+        self.assertNotIn("error", got, got.get("error"))
+        self.assertEqual(got, {"picked": "switch.pump", "known": True})
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""

@@ -378,6 +378,7 @@
 
   function addLoose(e, kind, flags) {
     const f = floor();
+    E().rememberEntity(e);
     Store.mutate((P) => {
       P.bdhLoose = P.bdhLoose || [];
       P.bdhLoose.push(Object.assign({ id: E().newDeviceId(), kind, entity_id: e.entity_id, label: e.name || e.entity_id, icon: null,
@@ -392,6 +393,7 @@
   function startPlacing(e, kind) {
     closeMenu();
     stopPlacing(true);
+    E().rememberEntity(e);
     if (kind === 'shade') {
       pend = { shade: true, entity: e.entity_id, name: e.name || e.entity_id };
       Store.setTool('select');

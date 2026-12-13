@@ -685,7 +685,9 @@ window.BDHAdapter = (function () {
         devicesSeen.add(did);
         const old = prevDevice.get(did) || {};
         const room = roomOut.find((x) => inPoly(it.at, fpsPoints(x.r)));
-        const outside = floor.kind === 'outside' || (room && room.room.outdoor);
+        // A pin outside every room of a floor that has rooms is outdoors
+        // too: a porch light past the front wall (#36).
+        const outside = floor.kind === 'outside' || (room ? !!room.room.outdoor : roomOut.length > 0);
         const pick = (k, dflt) => (bdh[k] !== undefined ? bdh[k] : (old[k] !== undefined ? old[k] : dflt));
         let icon = pick('icon', null);
         if (icon && !ICON_NAMES.includes(icon)) icon = null;

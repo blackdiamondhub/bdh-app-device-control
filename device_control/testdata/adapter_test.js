@@ -498,7 +498,26 @@ function adapterTests(A, doc) {
       const ys = e ? [e.v1, e.v2].map((v) => d.vertices.find((x) => x.id === v).y) : [];
       check('L door: on the long south wall', ys.length === 2 && ys.every((y) => y === 42.5 * 12), canon(ys));
     }
-  }  // 13. Property-style: varied valid documents come back unchanged from a
+  }
+  // 18. A pin outside every room of a floor that has rooms counts as
+  //     outside by default (#36); one inside an indoor room stays inside.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Of'), name: 'O', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    const f = p.floors[0];
+    f.rooms.push({ id: 'liv', name: 'Living', shape: 'rect', rect: [0, 0, 10, 10], points: null, flooring: 'plain', outdoor: false });
+    f.items.push({ id: 'l1', kind: 'fixture', type: 'spot', at: [5, 5], room: null, entity: 'light.in', name: 'In', props: {} });
+    f.items.push({ id: 'l2', kind: 'fixture', type: 'spot', at: [5, -3], room: null, entity: 'light.porch', name: 'Porch', props: {} });
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('outside pin threw: ' + e.message); }
+    if (d) {
+      const ca = (eid) => (d.devices.find((x) => x.entity_id === eid) || {}).counts_as;
+      check('outside pin: past the walls counts as outside', ca('light.porch') === 'outside', String(ca('light.porch')));
+      check('outside pin: in an indoor room counts as inside', ca('light.in') === 'inside', String(ca('light.in')));
+    }
+  }
+  // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {
     let seed = 7;

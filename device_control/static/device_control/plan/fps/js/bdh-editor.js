@@ -181,6 +181,14 @@
     if (e.state === 'unavailable' || e.state === 'unknown') return 'unavailable';
     return 'ok';
   }
+  /* The preloaded entity list holds lights, shades and fans only; a switch
+   * found by searching wasn't in it, so its pin read "missing" until the
+   * page reloaded (#37). Whatever the admin picks joins the list. */
+  function rememberEntity(e) {
+    if (!e || !e.entity_id) return;
+    const list = S().entities = S().entities || [];
+    if (!list.some((x) => x.entity_id === e.entity_id)) list.push(Object.assign({}, e));
+  }
   function suggestedIcon(eid, kind) {
     const e = eid && entity(eid);
     const g = e && e.icon;
@@ -575,7 +583,7 @@
         if (domains) rows = rows.filter((e) => domains.includes(e.entity_id.split('.')[0]));
         if (q && !rows.length) { list.replaceChildren(note('Nothing matches \u201c' + q + '\u201d.')); return; }
         list.replaceChildren(...rows.slice(0, 60).map((e) => devRow({ kind: kindForEntity(e), entity: e.entity_id, name: e.name, icon: e.icon || 'switch' },
-          e.entity_id + (e.area ? ' \u00b7 ' + e.area : ''), e.bound ? h('span', { class: 'tag dim' }, 'On the plan') : null, '', () => { done(); onpick(e); })));
+          e.entity_id + (e.area ? ' \u00b7 ' + e.area : ''), e.bound ? h('span', { class: 'tag dim' }, 'On the plan') : null, '', () => { done(); rememberEntity(e); onpick(e); })));
       };
       let t = null;
       inp.addEventListener('input', () => { clearTimeout(t); t = setTimeout(paint, 200); });
@@ -697,6 +705,13 @@
     return f + ' ft' + (i ? ' ' + i + ' in' : '');
   }
   function openingRoom(floor, op) { return (floor.rooms || []).find((r) => r.id === op.room) || null; }
+  /* Outdoors: an outside floor, an outdoor room, or (on a floor with rooms)
+   * past every room's walls, like a porch light by the front door (#36). */
+  function outsideAt(floor, room) {
+    if (!floor) return false;
+    if (fbdh(floor).kind === 'outside') return true;
+    return room ? !!room.outdoor : (floor.rooms || []).length > 0;
+  }
   function otherSide(floor, op) {
     const r = openingRoom(floor, op);
     return r ? BDHAdapter.facingRoom(floor, r, op) : null;
@@ -755,6 +770,8 @@
     bd.append(h('div', { class: 'row' },
       btn('pbtn', 'link', 'Change', () => entityPicker('Shade for this ' + (opKind(op) === 'window' ? 'window' : 'door'), ['cover'], (e) => bindShade(op, e)), { style: 'flex:1;min-width:0' }),
       btn('pbtn', 'unlink', 'Remove', () => Store.mutate(() => { op.bdh.shade = null; }, 'remove shade'), { style: 'flex:1;min-width:0', 'aria-label': 'Remove shade' })));
+    bd.append(lbl('Counts as'), seg([['inside', 'Inside'], ['outside', 'Outside']], sh.counts_as === 'outside' ? 'outside' : 'inside',
+      (v) => Store.mutate(() => { sh.counts_as = v; }, 'counts as'), 'Shade counts as'));
     bd.append(trow('Also list in More controls', 'For guests, beside the plan', !!sh.in_more_controls,
       (on) => Store.mutate(() => { sh.in_more_controls = on; }, 'more controls')));
   }
@@ -763,8 +780,11 @@
       op.bdh = op.bdh || { kind: opKind(op) };
       const was = op.bdh.shade || {};
       const here = (S().project.floors || []).find((f) => (f.openings || []).includes(op));
+      // A shade on an outdoor room's window (a deck screen) counts as
+      // outside, like a light pinned in that room (#36).
+      const outside = here ? outsideAt(here, openingRoom(here, op)) : false;
       op.bdh.shade = { device: was.device || newDeviceId(), entity_id: e.entity_id, label: e.name || e.entity_id, icon: was.icon == null ? null : was.icon,
-        hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || 'inside', in_floor_off: false,
+        hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || (outside ? 'outside' : 'inside'), in_floor_off: false,
         floor: was.floor || (here && here.id) || null };
     }, 'bind shade');
   }
@@ -1000,7 +1020,7 @@
     if (pend.addPin) {
       return { entity: pend.entity, name: pend.name, bdh: Object.assign({}, pend.b) };
     }
-    const outside = fbdh(floor).kind === 'outside' || (room && room.outdoor);
+    const outside = outsideAt(floor, room);
     const icon = pend.icon || suggestedIcon(pend.entity, pend.kind);
     // The first pin makes the device; later taps add pins to it.
     if (!pend.device) pend.device = newDeviceId();
@@ -1088,6 +1108,7 @@
     allDevices,
     deviceById,
     deviceStatus,
+    rememberEntity,
     setDevice,
     removeDevice,
     suggestedIcon,
