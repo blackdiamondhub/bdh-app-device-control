@@ -267,24 +267,27 @@ window.BDHAdapter = (function () {
           return best && best.d * IN <= SNAP_IN ? best.v.id : null;
         }) };
         // The wall kind of each side (wall, open, half; null when a side is
-        // mixed), so the editor can show and change it. sidesWas is what
-        // was loaded, so a side the admin changed wins over a neighbour's
-        // unchanged side when both cover one shared wall.
+        // in pieces of different kinds, each kept in bdh.parts as
+        // { from, to, kind } along the side, #34), so the editor can show
+        // and change it. sidesWas/partsWas are what was loaded, so a piece
+        // the admin changed wins over a neighbour's unchanged piece when
+        // both cover one shared wall.
         const segs = r.loop.map((s) => { const e = E.get(s.edge); const a = V.get(e.v1), b = V.get(e.v2);
           return { kind: e.kind || 'wall', a: [ft(a.x), ft(a.y)], b: [ft(b.x), ft(b.y)] }; });
         const fes = fpsEdges(fpsPoints(room));   // FPS's own side order
+        room.bdh.parts = fes.map(() => null);
         room.bdh.sides = fes.map((fe) => {
           const on = segs.filter((s) => onSide(fe, s.a) && onSide(fe, s.b));
           const kinds = new Set(on.map((s) => s.kind));
-          if (kinds.size === 1) return on[0].kind;
-          // Mixed: draw each open or half piece on its own.
-          for (const s of on) if (s.kind !== 'wall') {
+          if (kinds.size <= 1) return on.length ? on[0].kind : 'wall';
+          room.bdh.parts[fe.index] = on.map((s) => {
             const t1 = fpsParam(fe, s.a), t2 = fpsParam(fe, s.b);
-            boundaries.push({ room: r.id, edge: fe.index, from: Math.min(t1, t2), to: Math.max(t1, t2), type: SIDE_TYPE[s.kind] });
-          }
+            return { from: Math.min(t1, t2), to: Math.max(t1, t2), kind: s.kind };
+          }).sort((p, q) => p.from - q.from);
           return null;
         });
         room.bdh.sidesWas = room.bdh.sides.slice();
+        room.bdh.partsWas = JSON.parse(JSON.stringify(room.bdh.parts));
         // Corners in the middle of a straight side (FPS has no such corner:
         // dropCollinear removed them) split it into walls of their own, for
         // example a half wall along part of a side. Kept with their ids and
@@ -297,7 +300,7 @@ window.BDHAdapter = (function () {
           const fe = fes.find((s) => onSide(s, p));
           if (fe) room.bdh.splits.push({ id: v.id, x: v.x, y: v.y, side: fe.index, t: projT(fe, p), of: fes.length });
         }
-        room.bdh.sides.forEach((k, i) => { if (k && k !== 'wall') boundaries.push({ room: r.id, edge: i, type: SIDE_TYPE[k] }); });
+        boundaries.push(...roomBoundaries(room));
         rooms.push(room);
       }
       for (const o of doc.openings) {
@@ -559,15 +562,21 @@ window.BDHAdapter = (function () {
         out.rooms.push(room);
         roomOut.push({ r, room, sides });
       }
-      // Wall kinds set per side in the editor. Unchanged sides first, then
-      // changed ones, so a side the admin changed wins on a shared wall.
+      // Wall kinds set per side, or per piece of a side (#34), in the
+      // editor. Each wall takes the kind at its middle. Unchanged first,
+      // then changed, so a piece the admin changed wins on a shared wall.
       const sideKind = (ro, i, pass) => {
         const b = ro.r.bdh || {};
-        const k = Array.isArray(b.sides) ? b.sides[i] : null;
-        if (!EDGE_KINDS.includes(k)) return;
-        const changed = !Array.isArray(b.sidesWas) || b.sidesWas[i] !== k;
-        if (changed !== (pass === 1)) return;
-        for (const s of ro.sides[i] || []) s.e.kind = k;
+        if (!Array.isArray(b.sides)) return;
+        const fe = fpsEdges(fpsPoints(ro.r))[i];
+        if (!fe) return;
+        for (const s of ro.sides[i] || []) {
+          const p = fpsParam(fe, [ft((s.from.x + s.to.x) / 2), ft((s.from.y + s.to.y) / 2)]);
+          const k = sideKindAt(b, i, p);
+          if (!k) continue;
+          const changed = !Array.isArray(b.sidesWas) || sideKindAt(b, i, p, true) !== k;
+          if (changed === (pass === 1)) s.e.kind = k;
+        }
       };
       for (const pass of [0, 1]) for (const ro of roomOut) ro.sides.forEach((_, i) => sideKind(ro, i, pass));
       const usedVerts = new Set();
@@ -782,16 +791,109 @@ window.BDHAdapter = (function () {
   }
 
   /* The boundary overrides for one FPS floor, rebuilt from each room's
-   * bdh.sides after the admin changes a side. Partial pieces of mixed sides
-   * (from/to) are kept as they were. */
+   * bdh.sides and bdh.parts after the admin changes a side. */
   function sideBoundaries(pf) {
-    const out = (pf.boundaries || []).filter((b) => b.from !== undefined || b.to !== undefined);
-    for (const r of pf.rooms || []) {
-      const sides = r.bdh && r.bdh.sides;
-      if (!Array.isArray(sides)) continue;
-      sides.forEach((k, i) => { if (SIDE_TYPE[k]) out.push({ room: r.id, edge: i, type: SIDE_TYPE[k] }); });
+    const out = [];
+    for (const r of pf.rooms || []) out.push(...roomBoundaries(r));
+    return out;
+  }
+  /* One room's overrides: a whole side, or each open or half piece of a
+   * side split into pieces (bdh.parts, #34). */
+  function roomBoundaries(r) {
+    const out = [];
+    const b = r.bdh || {};
+    const sides = Array.isArray(b.sides) ? b.sides : [];
+    sides.forEach((k, i) => {
+      const parts = Array.isArray(b.parts) && k == null ? b.parts[i] : null;
+      if (Array.isArray(parts) && parts.length) {
+        for (const q of parts) if (SIDE_TYPE[q.kind]) out.push({ room: r.id, edge: i, from: q.from, to: q.to, type: SIDE_TYPE[q.kind] });
+      } else if (SIDE_TYPE[k]) out.push({ room: r.id, edge: i, type: SIDE_TYPE[k] });
+    });
+    return out;
+  }
+  /* The wall kind of side i at plan distance p along it (FPS's own measure,
+   * fpsParam): its piece's kind when the side is in pieces, else the
+   * side's. `was` reads what was loaded instead. null: not known. */
+  function sideKindAt(bdh, i, p, was) {
+    const b = bdh || {};
+    const parts = was ? b.partsWas : b.parts, sides = was ? b.sidesWas : b.sides;
+    const list = Array.isArray(parts) && Array.isArray(sides) && sides[i] == null ? parts[i] : null;
+    if (Array.isArray(list)) {
+      const hit = list.find((q) => p >= q.from - 1e-6 && p <= q.to + 1e-6);
+      if (hit) return EDGE_KINDS.includes(hit.kind) ? hit.kind : null;
+    }
+    const k = Array.isArray(sides) ? sides[i] : null;
+    return EDGE_KINDS.includes(k) ? k : null;
+  }
+  /* The pieces of side i of room r a kind can be set on (#34): cut where
+   * each neighbour's shared stretch starts and ends, and where a saved
+   * piece does. Each is { from, to, len, kind, rooms } in FPS's measure,
+   * `rooms` the neighbours across it (none: outside). */
+  function sidePieces(pf, r, i) {
+    const fe = fpsEdges(fpsPoints(r))[i];
+    if (!fe) return [];
+    const lo = Math.min(fpsParam(fe, fe.a), fpsParam(fe, fe.b)), hi = Math.max(fpsParam(fe, fe.a), fpsParam(fe, fe.b));
+    const at = (t) => fpsParam(fe, [fe.a[0] + (fe.b[0] - fe.a[0]) * t, fe.a[1] + (fe.b[1] - fe.a[1]) * t]);
+    const shared = sharedSides(pf, r, i).map((s) => {
+      const p0 = at(Math.max(0, s.t0)), p1 = at(Math.min(1, s.t1));
+      return { room: s.room, from: Math.min(p0, p1), to: Math.max(p0, p1) };
+    });
+    const cuts = [lo, hi];
+    for (const s of shared) cuts.push(s.from, s.to);
+    const parts = r.bdh && Array.isArray(r.bdh.parts) && Array.isArray(r.bdh.sides) && r.bdh.sides[i] == null ? r.bdh.parts[i] : null;
+    if (Array.isArray(parts)) for (const q of parts) cuts.push(q.from, q.to);
+    const xs = [...new Set(cuts.map((c) => Math.round(Math.max(lo, Math.min(hi, c)) * 1000) / 1000))].sort((a, b) => a - b);
+    const out = [];
+    for (let k = 0; k < xs.length - 1; k++) {
+      const from = xs[k], to = xs[k + 1];
+      if (to - from < 0.25) {   // slivers join the piece before
+        if (out.length) out[out.length - 1].to = to;
+        else if (k + 1 < xs.length - 1) xs[k + 1] = from;
+        continue;
+      }
+      out.push({ from, to });
+    }
+    if (!out.length) out.push({ from: lo, to: hi });
+    for (const q of out) {
+      const mid = (q.from + q.to) / 2;
+      q.len = q.to - q.from;
+      q.kind = sideKindAt(r.bdh, i, mid);
+      q.rooms = shared.filter((s) => s.from <= mid + 1e-6 && s.to >= mid - 1e-6).map((s) => s.room);
     }
     return out;
+  }
+  /* Set the kind of side i of room r from `from` to `to` (FPS's measure),
+   * and of the same stretch of every neighbour's side, which is the same
+   * wall. A side whose pieces all match goes back to one kind. */
+  function setSideKind(pf, r, i, from, to, kind) {
+    const one = (room, idx, a, b) => {
+      room.bdh = room.bdh || {};
+      const n = fpsEdges(fpsPoints(room)).length;
+      if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== n) { room.bdh.sides = new Array(n).fill('wall'); room.bdh.parts = null; }
+      const pieces = sidePieces(pf, room, idx);
+      const kinds = pieces.map((q) => {
+        const mid = (q.from + q.to) / 2;
+        return mid >= a - 1e-6 && mid <= b + 1e-6 ? kind : (q.kind || 'wall');
+      });
+      if (!Array.isArray(room.bdh.parts) || room.bdh.parts.length !== n) room.bdh.parts = new Array(n).fill(null);
+      if (kinds.every((k) => k === kinds[0])) { room.bdh.sides[idx] = kinds[0]; room.bdh.parts[idx] = null; }
+      else {
+        room.bdh.sides[idx] = null;
+        room.bdh.parts[idx] = pieces.map((q, k) => ({ from: q.from, to: q.to, kind: kinds[k] }));
+      }
+    };
+    one(r, i, from, to);
+    const fe = fpsEdges(fpsPoints(r))[i];
+    if (!fe) { pf.boundaries = sideBoundaries(pf); return; }
+    const lo = Math.min(fpsParam(fe, fe.a), fpsParam(fe, fe.b)), hi = Math.max(fpsParam(fe, fe.a), fpsParam(fe, fe.b));
+    from = Math.max(lo, from); to = Math.min(hi, to);
+    const ptAt = (p) => (fe.diagonal ? fpsPointOn(fe, p) : fe.horizontal ? [p, fe.a[1]] : [fe.a[0], p]);
+    for (const s of sharedSides(pf, r, i)) {
+      const oe = fpsEdges(fpsPoints(s.room))[s.index];
+      const p0 = fpsParam(oe, ptAt(from)), p1 = fpsParam(oe, ptAt(to));
+      one(s.room, s.index, Math.min(p0, p1), Math.max(p0, p1));
+    }
+    pf.boundaries = sideBoundaries(pf);
   }
 
   /* Rooms on the floor with a side lying along side i of room r (shared or
@@ -972,7 +1074,7 @@ window.BDHAdapter = (function () {
   }
 
   return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff, keepMoreControls,
-    sideBoundaries, sharedSides, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
+    sideBoundaries, sharedSides, sidePieces, setSideKind, sideKindAt, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
     loopProblem, roomLoops, checkRoom,
     _test: { dropCollinear, fpsEdges, signedArea, newSession: () => { SALT = randomSalt(); } } };
 }());

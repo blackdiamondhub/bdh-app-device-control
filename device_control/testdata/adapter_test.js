@@ -561,6 +561,59 @@ function adapterTests(A, doc) {
     const o = d && d.openings.find((x) => !oldIds.has(x.id));
     check('widths: a 2 ft 8 in door saves as 32 in', !!o && o.width === 32, canon(o));
   }
+  // 21. A side shared with two rooms is in two pieces, each its own kind
+  //     (#34): the hall is open to the entry and has a railing (half wall)
+  //     above the stairs. Both stick after saving and reopening.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Fs'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    const pf = p.floors[0];
+    const rect = (id, name, x, y, w, hh) => ({ id, name, shape: 'rect', rect: [x, y, w, hh], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    const hall = rect('room_h', 'Hall', 30.5, 31, 25, 4.5), entry = rect('room_e', 'Entry', 26, 35.5, 14, 7), stairs = rect('room_s', 'Stairs', 40, 35.5, 15.5, 7);
+    pf.rooms.push(hall, entry, stairs);
+    const sideOf = (r, w) => A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === w).index;
+    const hs = sideOf(hall, 's'), es = sideOf(entry, 'n'), ss = sideOf(stairs, 'n');
+    const hp = A.sidePieces(pf, hall, hs);
+    check('split sides: the hall\'s south side is in two pieces', hp.length === 2 &&
+      hp.map((q) => q.rooms.map((r) => r.name).join()).join('|') === 'Entry|Stairs', canon(hp.map((q) => [q.from, q.to, q.rooms.map((r) => r.name)])));
+    const ep = A.sidePieces(pf, entry, es);
+    check('split sides: the entry\'s north side is outside, then the hall', ep.length === 2 && !ep[0].rooms.length && ep[1].rooms[0] === hall,
+      canon(ep.map((q) => [q.from, q.to])));
+    // The order of the report: hall all open, then the stairs' railing, then
+    // the entry's stretch open again.
+    A.setSideKind(pf, hall, hs, -Infinity, Infinity, 'open');
+    A.setSideKind(pf, stairs, ss, -Infinity, Infinity, 'half');
+    const eHall = A.sidePieces(pf, entry, es).find((q) => q.rooms.length);
+    A.setSideKind(pf, entry, es, eHall.from, eHall.to, 'open');
+    check('split sides: the hall reads open then half', canon(A.sidePieces(pf, hall, hs).map((q) => q.kind)) === canon(['open', 'half']),
+      canon(hall.bdh));
+    check('split sides: the entry\'s outside stretch stays a wall', A.sidePieces(pf, entry, es)[0].kind === 'wall', canon(entry.bdh));
+    check('split sides: drawn as two pieces', pf.boundaries.some((b) => b.room === 'room_h' && b.from === 30.5 && b.to === 40 && b.type === 'threshold') &&
+      pf.boundaries.some((b) => b.room === 'room_h' && b.from === 40 && b.to === 55.5 && b.type === 'wall_half'), canon(pf.boundaries));
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('split sides: save threw: ' + e.message); }
+    if (d) {
+      const vx = new Map(d.vertices.map((v) => [v.id, v]));
+      const at = (x0, x1, y) => d.edges.find((e) => { const a = vx.get(e.v1), b = vx.get(e.v2);
+        return a.y === y && b.y === y && Math.min(a.x, b.x) === x0 && Math.max(a.x, b.x) === x1; });
+      const k = (x0, x1) => { const e = at(x0 * 12, x1 * 12, 426); return e ? e.kind : 'missing'; };
+      check('split sides: hall-entry saved open', k(30.5, 40) === 'open', k(30.5, 40));
+      check('split sides: hall-stairs saved half', k(40, 55.5) === 'half', k(40, 55.5));
+      check('split sides: entry\'s outside stretch saved a wall', k(26, 30.5) === 'wall', k(26, 30.5));
+      // Reopen: the pieces come back, and an untouched save changes nothing.
+      if (A._test.newSession) A._test.newSession();
+      const p2 = A.toFps(clone(d));
+      const h2 = p2.floors[0].rooms.find((r) => r.name === 'Hall');
+      check('split sides: reopened pieces', canon(A.sidePieces(p2.floors[0], h2, sideOf(h2, 's')).map((q) => q.kind)) === canon(['open', 'half']),
+        canon(h2.bdh));
+      const again = save(p2, clone(d));
+      check('split sides: a reopened save is unchanged', canon(again) === canon(d), firstDiff(again, d));
+      // Pick one kind for the whole side again: the pieces go.
+      A.setSideKind(p2.floors[0], h2, sideOf(h2, 's'), -Infinity, Infinity, 'wall');
+      check('split sides: one kind again', h2.bdh.sides[sideOf(h2, 's')] === 'wall' && !h2.bdh.parts[sideOf(h2, 's')], canon(h2.bdh));
+    }
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {

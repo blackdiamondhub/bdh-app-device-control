@@ -685,30 +685,36 @@
     // Its size, so a plan can be drawn to an architect's numbers (#29).
     const size = roomSize(pts);
     if (size) bd.append(h('div', { class: 'lbl', 'data-room-size': '' }, (size.rect ? 'Size ' : 'Fits in ') + size.text));
-    if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== edges.length) room.bdh.sides = edges.map(() => 'wall');
+    if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== edges.length) { room.bdh.sides = edges.map(() => 'wall'); room.bdh.parts = null; }
     bd.append(hr());
     const letters = edges.map((e) => e.wall);
+    const KINDS = [['wall', 'Wall'], ['open', 'Open'], ['half', 'Half wall']];
     edges.forEach((e, i) => {
-      const shared = BDHAdapter.sharedSides(floor, room, i);
       // An L-shaped room has two walls facing each way: their lengths tell
       // them apart (#27).
       const twin = e.wall && letters.filter((x) => x === e.wall).length > 1;
       const label = (WALL_NAME[e.wall] || 'Side ' + (i + 1)) + ' wall' +
         (twin ? ' \u00b7 ' + fmtFt(Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1])) : '');
-      const l = h('div', { class: 'lbl' }, label);
-      if (shared.length) l.append(' \u00b7 shared with ', h('b', { style: 'color:var(--text);font-weight:normal' }, shared.map((s) => s.room.name).join(', ')));
-      const cur = room.bdh.sides[i];
-      bd.append(l, seg([['wall', 'Wall'], ['open', 'Open'], ['half', 'Half wall']], cur, (k) => Store.mutate(() => {
-        room.bdh.sides[i] = k;
-        for (const s of shared) {
-          s.room.bdh = s.room.bdh || {};
-          const n = BDHAdapter.fpsEdges(BDHAdapter.fpsPoints(s.room)).length;
-          if (!Array.isArray(s.room.bdh.sides) || s.room.bdh.sides.length !== n) s.room.bdh.sides = new Array(n).fill('wall');
-          s.room.bdh.sides[s.index] = k;
-        }
-        floor.boundaries = BDHAdapter.sideBoundaries(floor);
-      }, 'wall kind'), label));
-      if (cur == null) bd.append(note('Part of this wall is open. Pick one to make the whole wall the same.'));
+      const set = (from, to) => (k) => Store.mutate(() => BDHAdapter.setSideKind(floor, room, i, from, to, k), 'wall kind');
+      // A side shared with more than one neighbour, or with one along only
+      // part of it, is in pieces, each with its own kind (#34): the open
+      // arch into the entry and the railing above the stairs.
+      const pieces = BDHAdapter.sidePieces(floor, room, i);
+      const withWho = (rs) => rs.length ? rs.map((x) => x.name).join(', ') : 'outside';
+      if (pieces.length <= 1) {
+        const shared = BDHAdapter.sharedSides(floor, room, i);
+        const l = h('div', { class: 'lbl' }, label);
+        if (shared.length) l.append(' \u00b7 shared with ', h('b', { style: 'color:var(--text);font-weight:normal' }, shared.map((s) => s.room.name).join(', ')));
+        const p = pieces[0];
+        bd.append(l, seg(KINDS, p ? p.kind : room.bdh.sides[i], set(-Infinity, Infinity), label));
+        return;
+      }
+      bd.append(h('div', { class: 'lbl', 'data-side-pieces': String(pieces.length) }, label + ' \u00b7 in ' + pieces.length + ' parts'));
+      for (const p of pieces) {
+        const plabel = label + ', ' + fmtFt(p.len) + ' ' + (p.rooms.length ? 'with ' : '') + withWho(p.rooms);
+        bd.append(h('div', { class: 'lbl sub', 'data-side-piece': '' }, fmtFt(p.len) + ' \u00b7 ', h('b', { style: 'color:var(--text);font-weight:normal' }, withWho(p.rooms))),
+          seg(KINDS, p.kind, set(p.from, p.to), plabel));
+      }
     });
     bd.append(note('A shared wall is a single wall. Change it here and the neighbouring room changes too.'));
     bd.append(hr(), btn('pbtn dng', 'trash', 'Delete room', () => Canvas.deleteSelected()));

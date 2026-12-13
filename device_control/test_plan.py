@@ -5164,6 +5164,119 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertEqual(len(saved["rooms"]), 3, saved["rooms"])
                 self.assertEqual(len(saved["openings"]), 2 * session, saved["openings"])
 
+    def _saved_opening_walls(self):
+        """The saved draft's openings as {kind, wall: ((x1, y1), (x2, y2))}
+        in feet, the wall sorted, plus the document."""
+        saved = store.draft().doc
+        schema.validate(saved, lambda _m: True)
+        vx = {v["id"]: (v["x"] / 12, v["y"] / 12) for v in saved["vertices"]}
+        ed = {e["id"]: tuple(sorted((vx[e["v1"]], vx[e["v2"]]))) for e in saved["edges"]}
+        return [{"kind": o["kind"], "wall": ed[o["edge"]], "id": o["id"]} for o in saved["openings"]], saved
+
+    def test_an_l_shaped_room_takes_a_door_on_every_wall_after_reopening(self):
+        """#30/#27/#33 together, as the Sun Peaks plan is drawn: an
+        L-shaped entry with a door on each of its six walls (the long wall
+        and both notch walls among them) saves, opens again with every
+        door where it was, and saves again after another door is added."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        doors = [((28.25, 35.5), ((26, 35.5), (30.5, 35.5))), ((30.5, 33.25), ((30.5, 31), (30.5, 35.5))),
+                 ((35, 31), ((30.5, 31), (40, 31))), ((40, 37), ((40, 31), (40, 42.5))),
+                 ((33, 42.5), ((26, 42.5), (40, 42.5))), ((26, 39), ((26, 35.5), (26, 42.5)))]
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        for (x, y), _wall in doors:
+            self._place_opening(x, y, "door")
+        self.assertEqual(self.browser.execute_script("return Store.floor().openings.length"), 6)
+        self._settled_or_why()
+        self._shot("b4-1920-l-room-six-doors.png")
+        ops, _ = self._saved_opening_walls()
+        self.assertEqual(sorted(o["wall"] for o in ops), sorted(w for _p, w in doors), ops)
+        first_ids = {o["id"] for o in ops}
+        # Close and open the editor again: the same six doors, then one more.
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        back = b.execute_script("""
+            const r = Store.floor().rooms[0];
+            return Store.floor().openings.map((o) => { const e = PlanScene.openingEdgeOf(r, o); return e && [e.a, e.b].sort(); });""")
+        self.assertEqual(len(back), 6, back)
+        self.assertTrue(all(back), "a door came back off its wall: %r" % back)
+        self._place_opening(29, 42.5, "window")
+        self._settled_or_why()
+        ops, saved = self._saved_opening_walls()
+        self.assertEqual(len(ops), 7, ops)
+        self.assertTrue(first_ids <= {o["id"] for o in ops}, "a door changed id after reopening")
+        ids = [x["id"] for k in ("vertices", "edges", "rooms", "openings") for x in saved[k]]
+        self.assertEqual(len(ids), len(set(ids)), "an id is used twice")
+        self.assertIn({"kind": "window", "wall": ((26, 42.5), (40, 42.5))}, [{"kind": o["kind"], "wall": o["wall"]} for o in ops])
+
+    HALL_ROOMS = [("Hall", 30.5, 31, 25, 4.5), ("Entry", 26, 35.5, 14, 7), ("Stairs", 40, 35.5, 15.5, 7)]
+
+    def _side_kinds(self, room):
+        """The wall-kind controls in `room`'s inspector: {aria-label: pressed}."""
+        b = self.browser
+        b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === arguments[0]).id)", room)
+        time.sleep(0.3)
+        return b.execute_script("""
+            const out = {};
+            for (const g of document.querySelectorAll('.seg[aria-label]')) {
+              if (!/ wall/.test(g.getAttribute('aria-label'))) continue;
+              const on = g.querySelector('button[aria-pressed="true"]');
+              out[g.getAttribute('aria-label')] = on ? on.textContent : null;
+            }
+            return out;""")
+
+    def _pick_side(self, room, label, kind):
+        self._side_kinds(room)
+        self.browser.execute_script("""
+            const g = [...document.querySelectorAll('.seg[aria-label]')].find((x) => x.getAttribute('aria-label') === arguments[0]);
+            [...g.querySelectorAll('button')].find((x) => x.textContent === arguments[1]).click();""", label, kind)
+        time.sleep(0.3)
+
+    def test_one_side_shared_with_two_rooms_takes_two_wall_kinds(self):
+        """#34: the hall's south side is shared with the entry (open
+        archway) and the stairs (a railing), but the inspector had one
+        control for the whole side, so both stretches saved as one kind. A
+        side shared with several rooms, or with one along part of it, gets
+        a control per stretch, and each keeps its own kind after saving and
+        reopening."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        hall = self._side_kinds("Hall")
+        self.assertIn("South wall, 9 ft 6 in with Entry", hall, hall)
+        self.assertIn("South wall, 15 ft 6 in with Stairs", hall, hall)
+        # The report's order: the hall's side open, the stairs' railing,
+        # then the entry's stretch open.
+        self._pick_side("Hall", "South wall, 9 ft 6 in with Entry", "Open")
+        self._pick_side("Hall", "South wall, 15 ft 6 in with Stairs", "Open")
+        self._pick_side("Stairs", "North wall", "Half wall")
+        entry = self._side_kinds("Entry")
+        self.assertEqual(entry.get("North wall, 4 ft 6 in outside"), "Wall", entry)
+        self._pick_side("Entry", "North wall, 9 ft 6 in with Hall", "Open")
+        hall = self._side_kinds("Hall")
+        self.assertEqual((hall["South wall, 9 ft 6 in with Entry"], hall["South wall, 15 ft 6 in with Stairs"]), ("Open", "Half wall"), hall)
+        self._shot("b4-1920-split-side.png")
+        self._settled_or_why()
+        saved = store.draft().doc
+        schema.validate(saved, lambda _m: True)
+        vx = {v["id"]: (v["x"] / 12, v["y"] / 12) for v in saved["vertices"]}
+        kinds = {tuple(sorted((vx[e["v1"]], vx[e["v2"]]))): e["kind"] for e in saved["edges"]}
+        self.assertEqual(kinds[((30.5, 35.5), (40, 35.5))], "open", kinds)
+        self.assertEqual(kinds[((40, 35.5), (55.5, 35.5))], "half", kinds)
+        self.assertEqual(kinds[((26, 35.5), (30.5, 35.5))], "wall", kinds)
+        # Reopen: each stretch keeps its kind.
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        hall = self._side_kinds("Hall")
+        self.assertEqual((hall["South wall, 9 ft 6 in with Entry"], hall["South wall, 15 ft 6 in with Stairs"]), ("Open", "Half wall"), hall)
+
     HA_DECK = [
         {"entity_id": "cover.deck_screen", "state": "open", "attributes": {"friendly_name": "Deck screen"}},
         {"entity_id": "light.porch", "state": "off", "attributes": {"friendly_name": "Porch"}},

@@ -101,6 +101,7 @@ body.insp-on .xinsp { display: flex; }
 
 /* ---------- shared controls ---------- */
 .lbl { font-size: 15px; color: var(--muted); margin-bottom: -6px; }
+.lbl.sub { font-size: 14px; padding-left: 14px; }
 .fld, .bd input[type=text] { height: 52px; border-radius: 10px; border: 1px solid #3b4b63; background: #0e141d; color: var(--text); font-size: 19px; padding: 0 14px; display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box; font-family: inherit; }
 .bd input[type=text]:focus { outline: none; border-color: var(--accent2); box-shadow: 0 0 0 3px rgba(124,196,255,.25); }
 .fld small { color: var(--muted); font-size: 15px; margin-left: auto; }
