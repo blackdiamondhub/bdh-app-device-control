@@ -1617,9 +1617,9 @@ class WallScreenTests(PlanTestBase):
                     schema.validate(doc, lambda m: False)
 
 
-def make_image(fmt, size, noise=False):
+def make_image(fmt, size, noise=False, color=(40, 80, 120)):
     from PIL import Image
-    im = Image.new("RGB", size, (40, 80, 120))
+    im = Image.new("RGB", size, color)
     if noise:
         im = Image.effect_noise(size, 60).convert("RGB")
     out = io.BytesIO()
@@ -2786,6 +2786,28 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         WebDriverWait(self.browser, 15).until(
             lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length && Canvas.screenOf(0, 0))"))
         time.sleep(0.4)  # the rAF fit and any ResizeObserver refit
+
+    def _until(self, js, *args, timeout=10, msg=None):
+        """Wait until the script returns something truthy, and return it.
+        Tests wait on the state they assert, not on a fixed sleep."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+        try:
+            return WebDriverWait(self.browser, timeout, poll_frequency=0.05).until(
+                lambda br: br.execute_script(js, *args))
+        except TimeoutException:
+            self.fail(msg or "timed out waiting for: %s" % js.strip()[:200])
+
+    def _stable(self, js, *args, timeout=5):
+        """The script's result once two reads 100 ms apart agree (a layout
+        that has finished moving)."""
+        end, last = time.monotonic() + timeout, None
+        while True:
+            got = self.browser.execute_script(js, *args)
+            if got == last or time.monotonic() > end:
+                return got
+            last = got
+            time.sleep(0.1)
 
     def _assert_in_view(self, v, centred=False, label=""):
         l, t, r, btm = v["wrap"]
@@ -5014,12 +5036,15 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     def _place_opening(self, x, y, kind="door"):
         """Arm a door or window from the palette's state and tap the wall at
         (x, y) ft."""
-        self.browser.execute_script("Store.select(null); Store.S.openingType = arguments[0]; Store.setTool('aperture')", kind)
-        time.sleep(0.2)
+        n0 = self.browser.execute_script(
+            "Store.select(null); Store.S.openingType = arguments[0]; Store.setTool('aperture');"
+            "return (Store.floor().openings || []).length", kind)
+        self._until("return Store.S.tool === 'aperture'")
         p = self._poly_pt(x, y)
         self._mouse("mouseMoved", p["x"], p["y"], 0)
         self._click(p["x"], p["y"])
-        time.sleep(0.4)
+        self._until("return (Store.floor().openings || []).length > arguments[0]", n0,
+                    msg="no %s was added at (%s, %s)" % (kind, x, y))
         self.browser.execute_script("Store.setTool('select')")
 
     def test_wall_letters_and_doors_on_an_l_shaped_room(self):
@@ -5088,31 +5113,25 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             "const o = Store.floor().openings[0]; return o && Math.round(o.w * 12 * 1000) / 1000")
         self.assertEqual(inches(), 32, "a new door isn't 32 in")
         b.execute_script("Store.select('opening', Store.floor().openings[0].id)")
-        time.sleep(0.3)
-
-        def typed(text):
-            from selenium.webdriver.common.keys import Keys
-            f = b.find_element("css selector", 'input[aria-label="Width"]')
-            f.click()
-            f.send_keys(Keys.CONTROL, "a")
-            f.send_keys(text, Keys.ENTER)
-            time.sleep(0.3)
-            return inches()
-
-        def press(label):
-            b.execute_script("""
-                const bs = [...document.querySelectorAll('button')].filter((x) => x.offsetParent
-                  && (x.getAttribute('aria-label') === arguments[0] || x.textContent.trim() === arguments[0]));
-                bs[bs.length - 1].click();""", label)
-            time.sleep(0.3)
-            return inches()
+        self._until("return document.querySelector('input[aria-label=\"Width\"]')")
+        typed, press = self._width_tools(inches)
 
         self.assertEqual(typed("2' 10\""), 34)
         self.assertEqual(typed("30 in"), 30)
         self.assertEqual(typed("3"), 36)
         self.assertEqual(typed("81 cm"), 32)
+        self.assertFalse(self._width_hint()["shown"], "a width that was understood shows a hint")
+        # UX: a width that isn't understood keeps the last good one and says
+        # so under the field, with examples, and doesn't raise a red toast.
         self.assertEqual(typed("nonsense"), 32, "a bad width changed the door")
+        hint = self._width_hint()
+        self.assertTrue(hint["shown"], hint)
+        self.assertEqual(hint["text"], "Kept 2 ft 8 in. Try 2\u2032 8\u2033, 32 in or 81 cm.", hint)
+        self.assertEqual(hint["value"], "2 ft 8 in", hint)
+        self.assertFalse(hint["errToast"], "a width that wasn't understood raised a red toast: %r" % hint)
+        self._shot("b4-1920-width-hint.png")
         self.assertEqual(press("Wider"), 34)
+        self.assertFalse(self._width_hint()["shown"], "the hint stayed after the width changed")
         self.assertEqual(press("Wider"), 36)
         self.assertEqual(press("Narrower"), 34)
         self.assertEqual(press("2\u20328\u2033"), 32, "the 2'8\" preset")
@@ -5125,6 +5144,81 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self._settled_or_why()
         saved = store.draft().doc
         self.assertEqual([o["width"] for o in saved["openings"]], [32], saved["openings"])
+
+    def _width_tools(self, inches):
+        """typed(text) and press(label) for the selected opening's width,
+        each waiting for the door and the inspector to settle."""
+        from selenium.webdriver.common.keys import Keys
+        b = self.browser
+
+        def settle():
+            return self._stable("const o = Store.floor().openings.find((x) => x.id === (Store.S.selection || {}).id);"
+                                " const f = document.querySelector('input[aria-label=\"Width\"]');"
+                                " return [o && o.w, o && o.at, f && f.value]")
+
+        def typed(text):
+            f = b.find_element("css selector", 'input[aria-label="Width"]')
+            f.click()
+            f.send_keys(Keys.CONTROL, "a")
+            f.send_keys(text, Keys.ENTER)
+            settle()
+            return inches()
+
+        def press(label):
+            b.execute_script("""
+                const bs = [...document.querySelectorAll('button')].filter((x) => x.offsetParent
+                  && (x.getAttribute('aria-label') === arguments[0] || x.textContent.trim() === arguments[0]));
+                bs[bs.length - 1].click();""", label)
+            settle()
+            return inches()
+        return typed, press
+
+    def _width_hint(self):
+        return self.browser.execute_script("""
+            const n = document.querySelector('.wnote'), f = document.querySelector('input[aria-label="Width"]');
+            const t = document.getElementById('toast');
+            return {shown: !!(n && !n.hidden && n.offsetParent), text: n && n.textContent, value: f && f.value,
+                    errToast: !!(t && !t.hidden && t.classList.contains('err') && /width/i.test(t.textContent)), toast: t && t.textContent};""")
+
+    def test_a_door_is_no_wider_than_its_stretch_of_a_shared_side(self):
+        """Reviewer on #32: the width was held to the room's whole side, but
+        a side shared with two rooms is saved as one wall per stretch and a
+        door must fit on one. A door on the hall's 9 ft 6 in stretch with
+        the entry could be typed out to 12 ft; the save was refused and
+        every later edit was stuck. Typed widths, Wider and the presets are
+        all held to the stretch, and it saves."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        self._place_opening(38, 35.5, "door")
+        oid = b.execute_script("const o = Store.floor().openings[0]; Store.select('opening', o.id); return o.id")
+        self._until("return document.querySelector('input[aria-label=\"Width\"]')")
+        inches = lambda: b.execute_script(
+            "const o = Store.floor().openings.find((x) => x.id === arguments[0]); return Math.round(o.w * 12 * 1000) / 1000", oid)
+        span = lambda: b.execute_script(
+            "const o = Store.floor().openings.find((x) => x.id === arguments[0]); return [o.at, o.at + o.w]", oid)
+        typed, press = self._width_tools(inches)
+        self.assertEqual(typed("12 ft"), 114, "a door wider than its 9 ft 6 in stretch")
+        a, z = span()
+        self.assertGreaterEqual(a, 30.5 - 1e-6, (a, z))
+        self.assertLessEqual(z, 40 + 1e-6, "the door runs past the entry onto the stairs' stretch: %r" % ((a, z),))
+        self._settled_or_why()
+        typed("2'8\"")
+        for _ in range(12):
+            press("Wider")
+        self.assertLessEqual(inches(), 114)
+        a, z = span()
+        self.assertLessEqual(z, 40 + 1e-6, (a, z))
+        presets = b.execute_script("""return [...document.querySelectorAll('button')].filter((x) => x.offsetParent
+            && /^\\d+\\u2032/.test(x.textContent.trim())).map((x) => x.textContent.trim())""")
+        self.assertTrue(presets, "no width presets")
+        self._shot("b4-1920-door-on-stretch.png")
+        self._settled_or_why()
+        ops, _ = self._saved_opening_walls()
+        self.assertEqual([o["wall"] for o in ops], [((30.5, 35.5), (40, 35.5))], ops)
 
     def test_rooms_and_doors_added_after_reopening_save(self):
         """#33: new rooms, doors and windows got ids that were unique only
@@ -5219,8 +5313,10 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         """The wall-kind controls in `room`'s inspector: {aria-label: pressed}."""
         b = self.browser
         b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === arguments[0]).id)", room)
-        time.sleep(0.3)
-        return b.execute_script("""
+        self._until("""const r = Store.floor().rooms.find((x) => x.name === arguments[0]);
+            return Store.S.selection && Store.S.selection.id === r.id
+              && [...document.querySelectorAll('.seg[aria-label]')].some((g) => / wall/.test(g.getAttribute('aria-label')))""", room)
+        return self._stable("""
             const out = {};
             for (const g of document.querySelectorAll('.seg[aria-label]')) {
               if (!/ wall/.test(g.getAttribute('aria-label'))) continue;
@@ -5234,7 +5330,10 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.browser.execute_script("""
             const g = [...document.querySelectorAll('.seg[aria-label]')].find((x) => x.getAttribute('aria-label') === arguments[0]);
             [...g.querySelectorAll('button')].find((x) => x.textContent === arguments[1]).click();""", label, kind)
-        time.sleep(0.3)
+        self._until("""
+            const g = [...document.querySelectorAll('.seg[aria-label]')].find((x) => x.getAttribute('aria-label') === arguments[0]);
+            const on = g && g.querySelector('button[aria-pressed="true"]');
+            return on && on.textContent === arguments[1];""", label, kind, msg="%s's %s didn't turn %s" % (room, label, kind))
 
     def test_one_side_shared_with_two_rooms_takes_two_wall_kinds(self):
         """#34: the hall's south side is shared with the entry (open
@@ -5277,6 +5376,140 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         hall = self._side_kinds("Hall")
         self.assertEqual((hall["South wall, 9 ft 6 in with Entry"], hall["South wall, 15 ft 6 in with Stairs"]), ("Open", "Half wall"), hall)
 
+    def _saved_kinds_at(self, y):
+        saved = store.draft().doc
+        schema.validate(saved, lambda _m: True)
+        vx = {v["id"]: (v["x"] / 12, v["y"] / 12) for v in saved["vertices"]}
+        out = {}
+        for e in saved["edges"]:
+            a, c = vx[e["v1"]], vx[e["v2"]]
+            if a[1] == y and c[1] == y:
+                out.setdefault((min(a[0], c[0]), max(a[0], c[0])), set()).add(e["kind"])
+        return out
+
+    def test_split_wall_kinds_stay_on_their_stretches_when_the_rooms_move(self):
+        """Reviewer on #34: the split side's kinds were kept at plan
+        positions, so moving the hall, entry and stairs together 10 ft put
+        the railing on the hall-entry stretch and the opening on the
+        entry's outside wall. The kinds belong to the stretch between the
+        same two rooms and move with them, and a save puts them on the
+        walls where the rooms are now."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        self._pick_side("Hall", "South wall, 9 ft 6 in with Entry", "Open")
+        self._pick_side("Hall", "South wall, 15 ft 6 in with Stairs", "Half wall")
+        self._settled_or_why()
+        # One move of all three rooms, as the end of a drag applies it.
+        b.execute_script("Store.select(null); Store.mutate(() => { for (const r of Store.floor().rooms) r.rect[0] += 10; }, 'move')")
+        self._until("return Store.floor().rooms[0].rect[0] === 40.5")
+        hall = self._side_kinds("Hall")
+        self.assertEqual((hall.get("South wall, 9 ft 6 in with Entry"), hall.get("South wall, 15 ft 6 in with Stairs")), ("Open", "Half wall"), hall)
+        entry = self._side_kinds("Entry")
+        self.assertEqual((entry.get("North wall, 4 ft 6 in outside"), entry.get("North wall, 9 ft 6 in with Hall")), ("Wall", "Open"), entry)
+        self._shot("b4-1920-split-side-moved.png")
+        self._settled_or_why()
+        kinds = self._saved_kinds_at(35.5)
+        self.assertEqual(kinds, {(36, 40.5): {"wall"}, (40.5, 50): {"open"}, (50, 65.5): {"half"}}, kinds)
+        # Reopened, the same.
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        hall = self._side_kinds("Hall")
+        self.assertEqual((hall.get("South wall, 9 ft 6 in with Entry"), hall.get("South wall, 15 ft 6 in with Stairs")), ("Open", "Half wall"), hall)
+
+    def test_a_new_floor_never_takes_a_deleted_floor_s_place(self):
+        """Reviewer on #33: a new floor's id was made from its name, so a
+        floor deleted and added again (in the same page, or after reopening
+        the editor) came back with the deleted floor's id, and a More
+        controls entry left on the deleted floor moved onto the unrelated
+        new one. Every new floor has its own id; the entry goes to the
+        first floor."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc([("Den", 0, 0, 10, 10)]), d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        add = "BDHShell._test.addFloor(null, 'indoor', 'below'); return Store.S.project.floors.length"
+        delete = """Store.mutate((P) => { P.floors = P.floors.filter((x) => x.name !== 'Floor 2'); }, 'delete floor');
+            Store.S.activeFloorId = Store.S.project.floors[0].id; Store.select(null); Store.emit('floor');"""
+        self.assertEqual(b.execute_script(add), 2)
+        self._settled_or_why()
+        saved = store.draft().doc
+        main, first = [f["id"] for f in saved["floors"]]
+        # A More controls entry (no pin) on the new floor.
+        d = store.draft()
+        doc = d.doc
+        doc["devices"].append({"id": U(), "entity_id": "light.loose", "label": "Loose", "icon": "ceiling", "kind": "light", "floor": first,
+                               "counts_as": "inside", "in_floor_off": True, "hidden": False, "in_more_controls": True})
+        store.save_draft(doc, d.revision)
+        seen = {main, first}
+        for session in (1, 2):
+            with self.subTest(session=session):
+                self.open_editor(1440, 900)
+                self._wait_project()
+                self._settled()
+                ids = b.execute_script("return Store.S.project.floors.map((f) => f.id)")
+                self.assertEqual(len(ids), 2, ids)
+                # Delete Floor 2 and add one again, twice in this page.
+                for _ in range(2):
+                    b.execute_script(delete)
+                    self.assertEqual(b.execute_script(add), 2)
+                    self._settled_or_why()
+                    saved = store.draft().doc
+                    now = [f["id"] for f in saved["floors"]]
+                    self.assertEqual(now[0], main, now)
+                    self.assertNotIn(now[1], seen, "the new floor took a deleted floor's id")
+                    seen.add(now[1])
+                    loose = next(x for x in saved["devices"] if x["entity_id"] == "light.loose")
+                    self.assertEqual(loose["floor"], main, "the deleted floor's More controls entry moved to the new floor")
+
+    def test_door_and_window_marks_have_an_outline_over_a_trace_photo(self):
+        """UX on #28: over a light trace photo the doors' leaves and swings
+        and the windows' glass, thin light lines, all but vanished. Each has
+        a dark outline under it while a photo is traced; the live room size
+        has one too."""
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100), color=(236, 233, 226))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)], openings=[(0, "bottom", 4, 3, "door", None), (0, "top", 8, 4, "window", None)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": -24, "y": -24, "w": 288, "h": 228,
+                                          "rotation": 0, "opacity": 0.9, "locked": True, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        b = self.browser
+        got = self._until("""
+            const marks = [...document.querySelectorAll('#fps-openings line, #fps-openings path')];
+            const halos = marks.filter((x) => x.classList.contains('bdh-mark-halo'));
+            if (!marks.length) return null;
+            return {marks: marks.length, halos: halos.length,
+                    dark: halos.every((x) => x.getAttribute('stroke') === '#0b1018'),
+                    under: halos.every((x) => { const nx = x.nextElementSibling; return nx && !nx.classList.contains('bdh-mark-halo'); }),
+                    wider: halos.every((x) => Number(x.getAttribute('stroke-width')) > Number(x.nextElementSibling.getAttribute('stroke-width'))),
+                    pe: halos.every((x) => getComputedStyle(x).pointerEvents === 'none')};""")
+        self._shot("b4-1440-marks-over-trace.png")
+        self.assertGreaterEqual(got["halos"], 2, "no outline under the door and window marks: %r" % got)
+        self.assertTrue(got["dark"] and got["under"] and got["wider"] and got["pe"], got)
+        # The live size label while a room is dragged out.
+        b.execute_script("Store.select(null); Store.setTool('rect')")
+        self._until("return Store.S.tool === 'rect'")
+        p = self._poly_pt(3, 3)  # over the photo, clear of the guidance bubble
+        px = b.execute_script("return Canvas.screenOf(1, 0).x - Canvas.screenOf(0, 0).x")
+        self._mouse("mouseMoved", p["x"], p["y"], 0)
+        self._mouse("mousePressed", p["x"], p["y"], 1)
+        for i in range(1, 11):
+            self._mouse("mouseMoved", p["x"] + 10 * px * i / 10, p["y"] + 6 * px * i / 10, 1)
+        lab = self._until("""const t = document.querySelector('[data-rect-size]');
+            return t && {stroke: t.getAttribute('stroke'), sw: Number(t.getAttribute('stroke-width')), order: t.getAttribute('paint-order'), fill: t.getAttribute('fill')}""")
+        self._shot("b4-1440-size-over-trace.png")
+        self._mouse("mouseReleased", p["x"] + 10 * px, p["y"] + 6 * px, 0)
+        self.assertEqual((lab["stroke"], lab["order"]), ("#0b1018", "stroke"), lab)
+        self.assertGreater(lab["sw"], 0, lab)
+
     HA_DECK = [
         {"entity_id": "cover.deck_screen", "state": "open", "attributes": {"friendly_name": "Deck screen"}},
         {"entity_id": "light.porch", "state": "off", "attributes": {"friendly_name": "Porch"}},
@@ -5316,7 +5549,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
               BDHShell.stopPlacing();
             }
             Store.select('opening', op.id);""")
-        time.sleep(0.4)
+        self._until("return document.querySelector('[aria-label=\"Shade counts as\"]')")
         got = b.execute_script("""
             const f = Store.floor(), op = f.openings[0];
             const ca = (eid) => { const it = f.items.find((i) => i.entity === eid); return it && it.props.bdh.counts_as; };
@@ -5327,11 +5560,51 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(got["control"], [["Inside", "false"], ["Outside", "true"]], got)
         self._shot("b4-1920-shade-counts-as.png")
         b.execute_script("[...document.querySelectorAll('[aria-label=\"Shade counts as\"] button')][0].click()")
-        time.sleep(0.3)
+        self._until("return Store.floor().openings[0].bdh.shade.counts_as === 'inside'")
         self._settled_or_why()
         saved = store.draft().doc
         by_ent = {x["entity_id"]: x["counts_as"] for x in saved["devices"]}
         self.assertEqual(by_ent, {"cover.deck_screen": "inside", "light.porch": "outside", "light.living": "inside"}, saved["devices"])
+        # Reviewer: the outdoor light was labelled Outside but still saved
+        # with Floor off on (from the floor's kind), so Floor off took it.
+        off = {x["entity_id"]: x["in_floor_off"] for x in saved["devices"] if x["kind"] == "light"}
+        self.assertEqual(off, {"light.porch": False, "light.living": True}, saved["devices"])
+        self.assertEqual(store.floor_off_targets(saved, saved["floors"][0]["id"]), ["light.living"])
+
+    def test_a_shared_shade_counts_as_the_same_on_every_window(self):
+        """Reviewer on #36: a shade on two windows kept a copy of its
+        settings on each, and Counts as changed only the selected window's
+        copy, so a later save of anything else (a room renamed) put the
+        other copy's value back. One shade has one setting, wherever it is
+        changed, and it survives the next save."""
+        doc = self.rooms_doc([("Deck", 0, 0, 12, 8)], openings=[(0, "top", 2, 3, "window", "cover.deck_screen"),
+                                                                (0, "bottom", 7, 3, "window", None)])
+        doc["openings"][1]["device"] = doc["openings"][0]["device"]
+        self._open_with_ha(doc, self.HA_DECK)
+        b = self.browser
+        self.assertEqual(b.execute_script("return Store.floor().openings.map((o) => o.bdh.shade && o.bdh.shade.entity_id)"),
+                         ["cover.deck_screen", "cover.deck_screen"])
+        b.execute_script("Store.select('opening', Store.floor().openings[1].id)")
+        self._until("return document.querySelector('[aria-label=\"Shade counts as\"]')")
+        b.execute_script("[...document.querySelectorAll('[aria-label=\"Shade counts as\"] button')].find((x) => x.textContent === 'Outside').click()")
+        got = self._until("const c = Store.floor().openings.map((o) => o.bdh.shade.counts_as);"
+                          " return c.every((x) => x === 'outside') && c", msg="only one window's copy of the shade changed")
+        self.assertEqual(got, ["outside", "outside"])
+        self._settled_or_why()
+        dev = lambda: [x["counts_as"] for x in store.draft().doc["devices"] if x["entity_id"] == "cover.deck_screen"]
+        self.assertEqual(dev(), ["outside"])
+        rev = store.draft().revision
+        b.execute_script("Store.mutate(() => { Store.floor().rooms[0].name = 'Back deck'; }, 'rename')")
+        self._settled_or_why()
+        self.assertGreater(store.draft().revision, rev, "the rename didn't save")
+        self.assertEqual([r["name"] for r in store.draft().doc["rooms"]], ["Back deck"])
+        self.assertEqual(dev(), ["outside"], "the next save put the shade back inside")
+        # The other window shows the same setting.
+        b.execute_script("Store.select('opening', Store.floor().openings[0].id)")
+        self._until("return document.querySelector('[aria-label=\"Shade counts as\"]')")
+        self.assertEqual(b.execute_script(
+            "return [...document.querySelectorAll('[aria-label=\"Shade counts as\"] button')].map((x) => x.getAttribute('aria-pressed'))"),
+            ["false", "true"])
 
     def test_a_searched_switch_is_linked_as_soon_as_it_is_placed(self):
         """#37: switches come only from a search, not the preloaded list the
@@ -5541,7 +5814,8 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self._wait_project()
                 b.execute_script("Store.select(null); Store.setTool('rect');"
                                  "Panels.toast('Entity list unavailable (Home Assistant didn\\'t answer) — you can still type entity ids.', true)")
-                time.sleep(0.4)
+                self._until("const t = document.getElementById('toast'); return document.querySelector('.coach.auto button') && t && !t.hidden"
+                            " && document.body.classList.contains('toast-on')")
                 got = b.execute_script("""
                     const c = document.querySelector('.coach.auto'), t = document.getElementById('toast');
                     const r = c.getBoundingClientRect(), q = t.getBoundingClientRect();
@@ -5557,20 +5831,102 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertTrue(got["done"], "the bubble's Done button is covered at %d px: %r" % (w, got))
                 b.execute_script("Store.setTool('select')")
 
-    def test_the_top_bar_and_preview_banner_fit_a_phone(self):
-        """#38: at phone width the top bar ran off the screen (Close, Publish
-        and the save state out of reach) and the Preview banner cut off its
-        Back to editing button. Every control is on screen, at least 48 px,
-        and nothing overlaps."""
-        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+    LONG_TOAST = "Panels.toast('Entity list unavailable (Home Assistant didn\\'t answer) — you can still type entity ids.', true)"
+    BOXES_JS = """
+        const box = (el) => { if (!el || el.hidden || !el.offsetParent) return null;
+          const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+        const insp = document.body.classList.contains('insp-on') ? box(document.querySelector('.xinsp')) : null;
+        return {W: window.innerWidth, toast: box(document.getElementById('toast')), coach: box(document.querySelector('.coach.auto')),
+                tb: box(document.querySelector('.xtb')), plan: box(document.querySelector('.canvas-wrap')), insp,
+                inspOn: document.body.classList.contains('insp-on')};"""
+
+    @staticmethod
+    def _overlap(a, c):
+        return bool(a and c and a[0] < c[2] - 0.5 and c[0] < a[2] - 0.5 and a[1] < c[3] - 0.5 and c[1] < a[3] - 0.5)
+
+    def test_a_long_toast_stays_on_the_plan_beside_the_inspector(self):
+        """UX on #31: between ~900 and 1400 px the inspector floats over the
+        right of the plan, and a long toast was centred on the window, so it
+        slid under the inspector. It is centred on the plan the inspector
+        leaves showing. With a door selected on the bottom wall after Fit and
+        the door tool's bubble up, the bubble, the toast and the door's
+        toolbar never overlap."""
+        doc = self.rooms_doc([("Deck", 0, 0, 28, 10)], openings=[(0, "bottom", 12, 3, "door", None)])
         d = store.ensure_draft()
         store.save_draft(doc, d.revision)
         b = self.browser
-        for w, h in ((390, 844), (600, 900), (760, 900), (761, 900), (1024, 768), (1280, 800)):
+        for w, h in ((900, 900), (1280, 800), (1400, 900), (1920, 1080)):
             with self.subTest(width=w):
                 self.open_editor(w, h)
                 self._wait_project()
                 self._settled()
+                b.execute_script("Store.select('opening', Store.floor().openings[0].id);")
+                self._until("return document.body.classList.contains('insp-on') && document.querySelector('.xtb')",
+                            msg="the inspector didn't open for the door at %d px" % w)
+                b.execute_script(self.LONG_TOAST)
+                got = self._until("const t = document.getElementById('toast'); return t && !t.hidden"
+                                  " && document.body.classList.contains('toast-on') && (() => {%s})()" % self.BOXES_JS)
+                self._shot("b4-toast-beside-inspector-%d.png" % w)
+                t, ins, plan = got["toast"], got["insp"], got["plan"]
+                self.assertIsNotNone(t, got)
+                self.assertGreaterEqual(t[0], plan[0] - 0.5, "the toast runs off the plan at %d px: %r" % (w, got))
+                if ins and ins[0] < plan[2] - 1:
+                    self.assertLessEqual(t[2], ins[0] + 0.5, "the toast is under the inspector at %d px: %r" % (w, got))
+                    mid, want = (t[0] + t[2]) / 2, (plan[0] + ins[0]) / 2
+                    self.assertLess(abs(mid - want), 2, "the toast isn't centred on the plan at %d px: %r" % (w, got))
+                # The door tool's bubble, the toast and the door's toolbar,
+                # with the door on the bottom wall and the plan fitted.
+                b.execute_script("Store.S.openingType = 'door'; Store.setTool('aperture');"
+                                 "Store.select('opening', Store.floor().openings[0].id); Canvas.fit();" + self.LONG_TOAST)
+                got = self._until("const t = document.getElementById('toast'); return t && !t.hidden"
+                                  " && document.querySelector('.coach.auto') && document.querySelector('.xtb') && (() => {%s})()" % self.BOXES_JS,
+                                  msg="the door tool's bubble or the door's toolbar didn't show at %d px" % w)
+                got = self._stable(self.BOXES_JS)  # the bubble rises over the toast
+                self._shot("b4-bubble-toast-toolbar-%d.png" % w)
+                for x, y in (("coach", "toast"), ("coach", "tb"), ("toast", "tb")):
+                    self.assertFalse(self._overlap(got[x], got[y]), "the %s and the %s overlap at %d px: %r" % (x, y, w, got))
+                if got["insp"]:
+                    for x in ("coach", "toast", "tb"):
+                        self.assertFalse(self._overlap(got[x], got["insp"]), "the %s is under the inspector at %d px: %r" % (x, w, got))
+                b.execute_script("Store.setTool('select'); Store.select(null)")
+
+    def test_the_top_bar_and_preview_banner_fit_a_phone(self):
+        """#38: at phone width the top bar ran off the screen (Close, Publish
+        and the save state out of reach) and the Preview banner cut off its
+        Back to editing button. Every control is on screen, at least 48 px,
+        and nothing overlaps. UX follow-up: between 761 and ~900 px the
+        one-row bar cut the floor tab to "M" and pushed + out of sight. The
+        bar measures itself and takes two rows when one doesn't fit, with
+        one floor or three."""
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        three = json.loads(json.dumps(doc))
+        three["floors"] += [{"id": U(), "name": "Upper floor", "order": 2, "kind": "indoor", "wall_screen": None},
+                            {"id": U(), "name": "Lower level", "order": 3, "kind": "indoor", "wall_screen": None}]
+        b = self.browser
+        cases = [(1, w, h) for w, h in ((390, 844), (600, 900), (760, 900), (761, 900), (768, 900), (900, 900), (1024, 768), (1280, 800))]
+        cases += [(3, w, h) for w, h in ((761, 900), (768, 900), (900, 900), (1024, 768), (1280, 800))]
+        for floors, w, h in cases:
+            with self.subTest(width=w, floors=floors):
+                d = store.ensure_draft()
+                store.save_draft(three if floors == 3 else doc, d.revision)
+                self.open_editor(w, h)
+                self._wait_project()
+                self._settled()
+                tabs = b.execute_script("""
+                    const nav = document.getElementById('xfloors'), r = nav.getBoundingClientRect();
+                    return {n: nav.querySelectorAll('button:not(.add)').length, nav: [r.left, r.right], W: window.innerWidth,
+                            buttons: [...nav.querySelectorAll('button')].map((x) => { const q = x.getBoundingClientRect();
+                              return {text: x.textContent, add: x.classList.contains('add'), l: q.left, r: q.right, w: q.width,
+                                      clipped: x.scrollWidth > x.clientWidth + 1}; })};""")
+                self.assertEqual(tabs["n"], floors, tabs)
+                if w > 760:
+                    for t in tabs["buttons"]:
+                        what = "+" if t["add"] else t["text"]
+                        self.assertGreaterEqual(t["l"], tabs["nav"][0] - 0.5, "%s is cut off at %d px: %r" % (what, w, tabs))
+                        self.assertLessEqual(t["r"], tabs["nav"][1] + 0.5, "%s is cut off at %d px: %r" % (what, w, tabs))
+                        self.assertLessEqual(t["r"], tabs["W"] + 0.5, "%s is off the screen at %d px: %r" % (what, w, tabs))
+                        self.assertFalse(t["clipped"], "%s is clipped at %d px: %r" % (what, w, tabs))
+                    self.assertTrue(any(t["add"] for t in tabs["buttons"]), tabs)
                 got = b.execute_script("""
                     const W = window.innerWidth, nav = document.querySelector('.xnav');
                     const ids = ['bdhUndo', 'bdhRedo', 'bdhModeEdit', 'bdhModePreview', 'bdhPublish', 'bdhStatus'];
@@ -5593,23 +5949,22 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertEqual(got["over"], [], got)
                 self.assertLessEqual(got["navOverflow"], 0, got)
                 self.assertLessEqual(got["navBottom"], got["wsTop"] + 0.5, "the top bar covers the plan: %r" % got)
-                self._shot("b4-topbar-%d.png" % w)
+                self._shot("b4-topbar-%d-%dfl.png" % (w, floors))
                 b.execute_script("document.getElementById('bdhModePreview').click()")
-                time.sleep(0.5)
-                pv = b.execute_script("""
-                    const bar = document.querySelector('.pvbar'); if (!bar) return null;
+                pv = self._until("""
+                    const bar = document.querySelector('.pvbar'); if (!bar || !bar.offsetParent) return null;
                     const r = bar.getBoundingClientRect(), btn = bar.querySelector('button').getBoundingClientRect();
                     return {W: window.innerWidth, l: r.left, r: r.right, bl: btn.left, br: btn.right, bw: btn.width, bh: btn.height,
                             text: bar.textContent};""")
                 self.assertIsNotNone(pv, "Preview didn't open")
-                self._shot("b4-preview-banner-%d.png" % w)
+                self._shot("b4-preview-banner-%d-%dfl.png" % (w, floors))
                 self.assertGreaterEqual(pv["l"], 0, pv)
                 self.assertLessEqual(pv["r"], pv["W"] + 0.5, pv)
                 self.assertGreaterEqual(pv["bl"], 0, pv)
                 self.assertLessEqual(pv["br"], pv["W"] + 0.5, "Back to editing is cut off: %r" % pv)
                 self.assertGreaterEqual(pv["bh"], 47.5, pv)
                 b.execute_script("[...document.querySelectorAll('.pvbar button')][0].click()")
-                time.sleep(0.2)
+                self._until("return !document.querySelector('.pvbar') || !document.querySelector('.pvbar').offsetParent")
 
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
