@@ -682,6 +682,9 @@
     room.bdh = room.bdh || {};
     const pts = BDHAdapter.fpsPoints(room);
     const edges = BDHAdapter.fpsEdges(pts);
+    // Its size, so a plan can be drawn to an architect's numbers (#29).
+    const size = roomSize(pts);
+    if (size) bd.append(h('div', { class: 'lbl', 'data-room-size': '' }, (size.rect ? 'Size ' : 'Fits in ') + size.text));
     if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== edges.length) room.bdh.sides = edges.map(() => 'wall');
     bd.append(hr());
     const letters = edges.map((e) => e.wall);
@@ -717,6 +720,18 @@
     const inch = Math.round(ft * 12);
     const f = Math.floor(inch / 12), i = inch % 12;
     return f + ' ft' + (i ? ' ' + i + ' in' : '');
+  }
+  /* A room's width x depth and floor area. `rect` is false for any other
+   * shape, whose width x depth is the box it fits in. */
+  function roomSize(pts) {
+    if (!pts || pts.length < 3) return null;
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    const w = Math.max(...xs) - Math.min(...xs), d = Math.max(...ys) - Math.min(...ys);
+    let a = 0;
+    for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p[0] * q[1] - q[0] * p[1]; }
+    a = Math.abs(a) / 2;
+    const rect = Math.abs(a - w * d) < 0.01;
+    return { w, d, area: a, rect, text: fmtFt(w) + ' \u00d7 ' + fmtFt(d) + ' \u00b7 ' + Math.round(a) + ' sq ft' };
   }
   function openingRoom(floor, op) { return (floor.rooms || []).find((r) => r.id === op.room) || null; }
   /* Outdoors: an outside floor, an outdoor room, or (on a floor with rooms)
@@ -1123,6 +1138,8 @@
     deviceById,
     deviceStatus,
     rememberEntity,
+    fmtFt,
+    roomSize,
     setDevice,
     removeDevice,
     suggestedIcon,

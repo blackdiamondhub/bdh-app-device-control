@@ -5287,6 +5287,128 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(got["pe"], "none", got)
         self._shot("b4-trace-over-rooms-1440.png")
 
+    def test_a_room_s_size_shows_while_drawing_and_in_the_inspector(self):
+        """#29: there was no way to see a room's size, so a plan couldn't be
+        drawn to an architect's numbers. A rectangle shows its W x D live
+        while it is dragged out, and the room inspector gives the size (or,
+        for any other shape, the box it fits in) and the floor area."""
+        self._open_empty_1440()
+        b = self.browser
+        b.execute_script("Store.select(null); Store.setTool('rect')")
+        time.sleep(0.2)
+        p = self._poly_pt(3, 3)
+        px = b.execute_script("return Canvas.screenOf(1, 0).x - Canvas.screenOf(0, 0).x")
+        x, y = p["x"], p["y"]
+        self._mouse("mouseMoved", x, y, 0)
+        self._mouse("mousePressed", x, y, 1)
+        for i in range(1, 31):
+            self._mouse("mouseMoved", x + 12 * px * i / 30, y + 10 * px * i / 30, 1)
+        live = b.execute_script("const t = document.querySelector('[data-rect-size]'); return t && t.textContent")
+        self._shot("b4-size-while-drawing-1440.png")
+        self._mouse("mouseReleased", x + 12 * px, y + 10 * px, 0)
+        time.sleep(0.3)
+        self.assertEqual(live, "12 ft \u00d7 10 ft", "no live size while drawing")
+        b.execute_script("Store.setTool('select'); Store.select('room', Store.floor().rooms[0].id)")
+        time.sleep(0.3)
+        size = b.execute_script("const t = document.querySelector('[data-room-size]'); return t && t.textContent")
+        self.assertEqual(size, "Size 12 ft \u00d7 10 ft \u00b7 120 sq ft")
+        # Any other shape: the box it fits in, and its real area.
+        got = b.execute_script("return BDHEditor.roomSize(arguments[0])", [[0, 0], [20, 0], [20, 6], [8, 6], [8, 14], [0, 14]])
+        self.assertEqual((got["rect"], got["area"]), (False, 168), got)
+        self.assertEqual(got["text"], "20 ft \u00d7 14 ft \u00b7 168 sq ft")
+
+    def test_the_guidance_bubble_never_blocks_the_plan(self):
+        """#31: the "Tap a wall to add it" bubble sat at the top of the plan
+        and took taps, so the top wall under it (and an item's toolbar)
+        couldn't be reached. It sits at the bottom of the plan now, and only
+        its buttons take a tap."""
+        doc = self.rooms_doc([("Deck", 0, 0, 28, 10)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        b = self.browser
+        b.execute_script("Store.select(null); Store.S.openingType = 'window'; Store.setTool('aperture')")
+        time.sleep(0.3)
+        got = b.execute_script("""
+            const c = document.querySelector('.coach.auto'), r = c.getBoundingClientRect();
+            const plan = document.querySelector('#canvasScroll').getBoundingClientRect();
+            const sb = document.querySelector('.statusbar').getBoundingClientRect();
+            const sp = c.querySelector('span').getBoundingClientRect();
+            const btn = c.querySelector('button'), br = btn.getBoundingClientRect();
+            const at = (x, y) => document.elementFromPoint(x, y);
+            return {top: r.top, bottom: r.bottom, planTop: plan.top, planMid: (plan.top + plan.bottom) / 2, sbTop: sb.top,
+                    textBlocks: !!at(sp.left + sp.width / 2, sp.top + sp.height / 2).closest('.coach'),
+                    edgeBlocks: !!at(r.left + 4, r.top + r.height / 2).closest('.coach'),
+                    buttonWorks: at(br.left + br.width / 2, br.top + br.height / 2) === btn || btn.contains(at(br.left + br.width / 2, br.top + br.height / 2))};""")
+        self._shot("b4-coach-bottom-1920.png")
+        self.assertFalse(got["textBlocks"], "the bubble's text takes taps: %r" % got)
+        self.assertFalse(got["edgeBlocks"], "the bubble takes taps: %r" % got)
+        self.assertTrue(got["buttonWorks"], "the bubble's Done button can't be tapped: %r" % got)
+        self.assertGreater(got["top"], got["planMid"], "the bubble is over the top of the plan: %r" % got)
+        self.assertLessEqual(got["bottom"], got["sbTop"], "the bubble covers the status bar: %r" % got)
+        # A tap on the bubble's edge reaches the plan under it.
+
+        hit = b.execute_script("""
+            const c = document.querySelector('.coach.auto').getBoundingClientRect();
+            const el = document.elementFromPoint(c.left + c.width / 2, c.top + 6);
+            return el && (el.closest('.coach') ? 'coach' : el.closest('#canvasScroll, .xtap') ? 'plan' : el.className);""")
+        self.assertEqual(hit, "plan")
+
+    def test_the_top_bar_and_preview_banner_fit_a_phone(self):
+        """#38: at phone width the top bar ran off the screen (Close, Publish
+        and the save state out of reach) and the Preview banner cut off its
+        Back to editing button. Every control is on screen, at least 48 px,
+        and nothing overlaps."""
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        b = self.browser
+        for w, h in ((390, 844), (600, 900), (1280, 800)):
+            with self.subTest(width=w):
+                self.open_editor(w, h)
+                self._wait_project()
+                self._settled()
+                got = b.execute_script("""
+                    const W = window.innerWidth, nav = document.querySelector('.xnav');
+                    const ids = ['bdhUndo', 'bdhRedo', 'bdhModeEdit', 'bdhModePreview', 'bdhPublish', 'bdhStatus'];
+                    const close = [document.getElementById('bdhClose'), document.getElementById('bdhCloseI')].find((x) => x.offsetParent);
+                    const els = ids.map((i) => document.getElementById(i)).concat([close]);
+                    const rs = els.map((e) => { const r = e.getBoundingClientRect(); return {id: e.id, l: r.left, r: r.right, t: r.top, b: r.bottom, w: r.width, h: r.height}; });
+                    const ws = document.querySelector('.workspace').getBoundingClientRect();
+                    const over = [];
+                    for (let i = 0; i < rs.length; i++) for (let j = i + 1; j < rs.length; j++) {
+                      const a = rs[i], c = rs[j];
+                      if (a.w && c.w && a.l < c.r - 1 && c.l < a.r - 1 && a.t < c.b - 1 && c.t < a.b - 1) over.push(a.id + '/' + c.id);
+                    }
+                    return {W, rs, over, navOverflow: nav.scrollWidth - nav.clientWidth, navBottom: nav.getBoundingClientRect().bottom, wsTop: ws.top};""")
+                for r in got["rs"]:
+                    if r["id"] == "bdhStatus":
+                        continue
+                    self.assertGreaterEqual(r["l"], 0, r)
+                    self.assertLessEqual(r["r"], got["W"] + 0.5, "%s is off the screen at %d px: %r" % (r["id"], w, r))
+                    self.assertGreaterEqual(min(r["w"], r["h"]), 47.5, r)
+                self.assertEqual(got["over"], [], got)
+                self.assertLessEqual(got["navOverflow"], 0, got)
+                self.assertLessEqual(got["navBottom"], got["wsTop"] + 0.5, "the top bar covers the plan: %r" % got)
+                self._shot("b4-topbar-%d.png" % w)
+                b.execute_script("document.getElementById('bdhModePreview').click()")
+                time.sleep(0.5)
+                pv = b.execute_script("""
+                    const bar = document.querySelector('.pvbar'); if (!bar) return null;
+                    const r = bar.getBoundingClientRect(), btn = bar.querySelector('button').getBoundingClientRect();
+                    return {W: window.innerWidth, l: r.left, r: r.right, bl: btn.left, br: btn.right, bw: btn.width, bh: btn.height,
+                            text: bar.textContent};""")
+                self.assertIsNotNone(pv, "Preview didn't open")
+                self._shot("b4-preview-banner-%d.png" % w)
+                self.assertGreaterEqual(pv["l"], 0, pv)
+                self.assertLessEqual(pv["r"], pv["W"] + 0.5, pv)
+                self.assertGreaterEqual(pv["bl"], 0, pv)
+                self.assertLessEqual(pv["br"], pv["W"] + 0.5, "Back to editing is cut off: %r" % pv)
+                self.assertGreaterEqual(pv["bh"], 47.5, pv)
+                b.execute_script("[...document.querySelectorAll('.pvbar button')][0].click()")
+                time.sleep(0.2)
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""

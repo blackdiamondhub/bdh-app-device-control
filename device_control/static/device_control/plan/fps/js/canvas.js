@@ -1784,7 +1784,18 @@ window.Canvas = (function () {
     if (drag.mode === 'rect') {
       const x = Math.min(drag.from.x, ft.x), y = Math.min(drag.from.y, ft.y);
       const w = Math.abs(ft.x - drag.from.x), h = Math.abs(ft.y - drag.from.y);
-      ghost(el('rect', { x: P.X(x), y: P.Y(y), width: P.S(w), height: P.S(h), class: 'ghost' }));
+      /* BDH: the room's size, live, in the middle of the band (#29). */
+      const g = el('g', {});
+      g.appendChild(el('rect', { x: P.X(x), y: P.Y(y), width: P.S(w), height: P.S(h), class: 'ghost' }));
+      if (w > 0 && h > 0 && window.BDHEditor && BDHEditor.fmtFt) {
+        const z = S.view.zoom || 1;
+        const t = el('text', { x: P.X(x + w / 2), y: P.Y(y + h / 2), 'text-anchor': 'middle', 'dominant-baseline': 'central',
+          'font-size': 17 / z, 'font-family': 'Arial, sans-serif', fill: '#e8eef5', stroke: '#0b1018', 'stroke-width': 4 / z,
+          'paint-order': 'stroke', 'pointer-events': 'none', 'data-rect-size': '' });
+        t.textContent = BDHEditor.fmtFt(w) + ' \u00d7 ' + BDHEditor.fmtFt(h);
+        g.appendChild(t);
+      }
+      ghost(g);
       onStatus({ x: raw.x, y: raw.y, room: `${w.toFixed(2)}' × ${h.toFixed(2)}'` });
       return;
     }
