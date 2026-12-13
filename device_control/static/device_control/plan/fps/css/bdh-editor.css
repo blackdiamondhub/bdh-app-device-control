@@ -256,6 +256,9 @@ button.li { cursor: pointer; }
    an item's toolbar, and only its buttons take a tap: a tap anywhere else on
    it reaches the plan. */
 .coach.auto { top: auto; bottom: 68px; pointer-events: none; }
+/* A toast sits 10 px above the status bar and can wrap to three lines on a
+   phone; the bubble rises over it so neither hides the other's buttons. */
+body.toast-on .coach.auto { bottom: max(68px, calc(var(--toast-h, 48px) + 22px)); }
 .coach.auto button, .coach.auto a, .coach.auto input { pointer-events: auto; }
 .dmenu { position: fixed; z-index: 60; width: 300px; background: rgba(14,20,30,.99); border: 1px solid #3b4b63; border-radius: 14px; padding: 8px; box-shadow: 0 12px 40px rgba(0,0,0,.6); display: flex; flex-direction: column; gap: 4px; }
 .dmenu > button { min-height: 52px; border: 0; border-radius: 10px; background: transparent; color: var(--text); font-size: 17px; display: flex; align-items: center; gap: 12px; padding: 0 12px; text-align: left; cursor: pointer; font-family: inherit; }

@@ -5527,6 +5527,36 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             return el && (el.closest('.coach') ? 'coach' : el.closest('#canvasScroll, .xtap') ? 'plan' : el.className);""")
         self.assertEqual(hit, "plan")
 
+    def test_the_guidance_bubble_and_a_long_toast_do_not_overlap(self):
+        """#31 follow-up: on a phone a three-line error toast ("Entity list
+        unavailable ...") covered the bubble and its Done button. The bubble
+        rises above any toast, at every width."""
+        doc = self.rooms_doc([("Deck", 0, 0, 28, 10)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        b = self.browser
+        for w, h in ((390, 844), (760, 900), (1280, 800), (1920, 1080)):
+            with self.subTest(width=w):
+                self.open_editor(w, h)
+                self._wait_project()
+                b.execute_script("Store.select(null); Store.setTool('rect');"
+                                 "Panels.toast('Entity list unavailable (Home Assistant didn\\'t answer) — you can still type entity ids.', true)")
+                time.sleep(0.4)
+                got = b.execute_script("""
+                    const c = document.querySelector('.coach.auto'), t = document.getElementById('toast');
+                    const r = c.getBoundingClientRect(), q = t.getBoundingClientRect();
+                    const btn = c.querySelector('button').getBoundingClientRect();
+                    const e = document.elementFromPoint(btn.left + btn.width / 2, btn.top + btn.height / 2);
+                    return {coach: [r.left, r.top, r.right, r.bottom], toast: [q.left, q.top, q.right, q.bottom], hidden: t.hidden,
+                            done: !!(e && e.closest('.coach'))};""")
+                self._shot("b4-coach-toast-%d.png" % w)
+                self.assertFalse(got["hidden"], got)
+                c, t = got["coach"], got["toast"]
+                overlap = c[0] < t[2] and t[0] < c[2] and c[1] < t[3] and t[1] < c[3]
+                self.assertFalse(overlap, "the bubble and the toast overlap at %d px: %r" % (w, got))
+                self.assertTrue(got["done"], "the bubble's Done button is covered at %d px: %r" % (w, got))
+                b.execute_script("Store.setTool('select')")
+
     def test_the_top_bar_and_preview_banner_fit_a_phone(self):
         """#38: at phone width the top bar ran off the screen (Close, Publish
         and the save state out of reach) and the Preview banner cut off its
