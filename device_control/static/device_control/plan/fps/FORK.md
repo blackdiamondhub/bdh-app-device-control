@@ -97,7 +97,8 @@ and that this list and the manifest agree.
   palette and inspector leave uncovered (however narrow, at whatever zoom
   that takes), and every floor
   switch fits. A rectangle shows its width and depth next to the pointer
-  while it is dragged out. A new door or window takes the type's default
+  while it is dragged out, with a dark outline so it reads over a trace
+  photo. A new door or window takes the type's default
   width from `filterBoundaries` (real sizes, whole inches).
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
@@ -108,7 +109,9 @@ and that this list and the manifest agree.
   wall-screen marker, a frame (`frameOf`) that grows to take in rooms,
   items, the wall screen and the trace photo moved above or left of the
   origin instead of clipping them, or takes the editor's board outright
-  (`opts.board`), and a grid over that whole board (`opts.grid.major`).
+  (`opts.board`), a grid over that whole board (`opts.grid.major`), and,
+  while a trace photo is shown, a dark outline (`bdh-mark-halo`) under each
+  door leaf, swing and window mark.
 - `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
   device in More controls when its last pin or window is deleted
   (`BDHAdapter.keepMoreControls`). `beforeChange` hooks run before any
