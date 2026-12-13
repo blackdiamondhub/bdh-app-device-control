@@ -145,6 +145,8 @@ window.Store = (function () {
     if (window.Annotations) Annotations.reconcile(S.undoStack[S.undoStack.length - 1].snapshot, S.project, S.library);
     /* BDH: a More controls device whose last pin or window was deleted stays in More controls. */
     if (window.BDHEditor && window.BDHAdapter && label !== 'remove device') BDHAdapter.keepMoreControls(S.undoStack[S.undoStack.length - 1].snapshot, S.project);
+    /* BDH: open and half walls go where their rooms are now (#34). */
+    if (window.BDHAdapter && BDHAdapter.placeSideKinds) BDHAdapter.placeSideKinds(S.project);
     preserveDeployment();
     S.dirty = true;
     emit('project');

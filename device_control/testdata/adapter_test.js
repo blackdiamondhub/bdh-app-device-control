@@ -515,6 +515,11 @@ function adapterTests(A, doc) {
       const ca = (eid) => (d.devices.find((x) => x.entity_id === eid) || {}).counts_as;
       check('outside pin: past the walls counts as outside', ca('light.porch') === 'outside', String(ca('light.porch')));
       check('outside pin: in an indoor room counts as inside', ca('light.in') === 'inside', String(ca('light.in')));
+      // Reviewer: Floor off followed the floor's kind, so the porch light
+      // was labelled Outside and still turned off with the floor.
+      const off = (eid) => (d.devices.find((x) => x.entity_id === eid) || {}).in_floor_off;
+      check('outside pin: not in Floor off', off('light.porch') === false, String(off('light.porch')));
+      check('outside pin: an indoor light is in Floor off', off('light.in') === true, String(off('light.in')));
     }
   }
   // 19. A fireplace is its own type at its own size, not FPS's round fire
@@ -613,6 +618,103 @@ function adapterTests(A, doc) {
       A.setSideKind(p2.floors[0], h2, sideOf(h2, 's'), -Infinity, Infinity, 'wall');
       check('split sides: one kind again', h2.bdh.sides[sideOf(h2, 's')] === 'wall' && !h2.bdh.parts[sideOf(h2, 's')], canon(h2.bdh));
     }
+  }
+  // 22. A new floor gets an identity of its own (reviewer on #33): never
+  //     one made from its name or place, which a floor deleted and added
+  //     again in the same page, or in a later session, would repeat.
+  {
+    const ids = new Set();
+    for (let i = 0; i < 200; i++) ids.add(A.newId());
+    check('new ids: all different', ids.size === 200, String(ids.size));
+    check('new ids: valid UUIDs', [...ids].every((x) => A.isId(x)), [...ids].find((x) => !A.isId(x)));
+    check('new ids: not a name-made id', !A.isId('floor_2') && !ids.has(A.uuidFrom('floor_2')));
+  }
+  // 23. Split-side kinds move with the rooms (reviewer on #34): the hall,
+  //     entry and stairs moved together keep open to the entry and a
+  //     railing above the stairs on the same stretches; a room that moves
+  //     away takes its stretch's kind with it, and a kind never lands on a
+  //     stretch facing another neighbour.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Fm'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    const pf = p.floors[0];
+    const rect = (id, name, x, y, w, hh) => ({ id, name, shape: 'rect', rect: [x, y, w, hh], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    const hall = rect('room_h', 'Hall', 30.5, 31, 25, 4.5), entry = rect('room_e', 'Entry', 26, 35.5, 14, 7), stairs = rect('room_s', 'Stairs', 40, 35.5, 15.5, 7);
+    pf.rooms.push(hall, entry, stairs);
+    const sideOf = (r, w) => A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === w).index;
+    const hs = sideOf(hall, 's'), es = sideOf(entry, 'n');
+    const hOpen = A.sidePieces(pf, hall, hs).find((q) => q.rooms[0] === entry);
+    A.setSideKind(pf, hall, hs, hOpen.from, hOpen.to, 'open');
+    const hHalf = A.sidePieces(pf, hall, hs).find((q) => q.rooms[0] === stairs);
+    A.setSideKind(pf, hall, hs, hHalf.from, hHalf.to, 'half');
+    const kinds = (f, r, i) => A.sidePieces(f, r, i).map((q) => q.kind + '@' + q.from + '-' + q.to + ':' + q.rooms.map((x) => x.name).join());
+    check('moved sides: set', canon(kinds(pf, hall, hs)) === canon(['open@30.5-40:Entry', 'half@40-55.5:Stairs']), canon(kinds(pf, hall, hs)));
+    for (const r of [hall, entry, stairs]) r.rect[0] += 10;
+    A.placeSideKinds(p);
+    check('moved sides: the hall keeps its kinds', canon(kinds(pf, hall, hs)) === canon(['open@40.5-50:Entry', 'half@50-65.5:Stairs']), canon(kinds(pf, hall, hs)));
+    check('moved sides: the entry\'s outside stretch stays a wall', canon(kinds(pf, entry, es)) === canon(['wall@36-40.5:', 'open@40.5-50:Hall']), canon(kinds(pf, entry, es)));
+    check('moved sides: drawn where the rooms are', pf.boundaries.some((b) => b.room === 'room_h' && b.from === 40.5 && b.to === 50 && b.type === 'threshold') &&
+      pf.boundaries.some((b) => b.room === 'room_h' && b.from === 50 && b.to === 65.5 && b.type === 'wall_half') &&
+      !pf.boundaries.some((b) => b.room === 'room_h' && b.from === 30.5), canon(pf.boundaries));
+    const savedKinds = (d, y) => {
+      const vx = new Map(d.vertices.map((v) => [v.id, v]));
+      const out = {};
+      for (const e of d.edges) {
+        const a = vx.get(e.v1), b = vx.get(e.v2);
+        if (a.y !== y * 12 || b.y !== y * 12) continue;
+        const k = Math.min(a.x, b.x) / 12 + '-' + Math.max(a.x, b.x) / 12;
+        out[k] = (out[k] || []).concat(e.kind);
+      }
+      return out;
+    };
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('moved sides: save threw: ' + e.message); }
+    if (d) {
+      const k = savedKinds(d, 35.5);
+      const all = (s, kind) => Array.isArray(k[s]) && k[s].length > 0 && k[s].every((x) => x === kind);
+      check('moved sides: saved on the right stretches', Object.keys(k).length === 3 && all('36-40.5', 'wall') && all('40.5-50', 'open') && all('50-65.5', 'half'), canon(k));
+    }
+    // Reopened and moved again, then the stairs move away on their own: the
+    // hall's stretch over where they were is a plain outside wall, not a
+    // railing carried over, and the entry's opening stays put.
+    if (d) {
+      if (A._test.newSession) A._test.newSession();
+      const p2 = A.toFps(clone(d));
+      const f2 = p2.floors[0];
+      const h2 = f2.rooms.find((r) => r.name === 'Hall'), e2 = f2.rooms.find((r) => r.name === 'Entry'), s2 = f2.rooms.find((r) => r.name === 'Stairs');
+      for (const r of [h2, e2, s2]) r.rect[1] -= 5;
+      A.placeSideKinds(p2);
+      const hs2 = sideOf(h2, 's');
+      check('moved sides: reopened and moved again', canon(kinds(f2, h2, hs2)) === canon(['open@40.5-50:Entry', 'half@50-65.5:Stairs']), canon(kinds(f2, h2, hs2)));
+      s2.rect[1] += 20;
+      A.placeSideKinds(p2);
+      check('moved sides: the stairs moved away', canon(kinds(f2, h2, hs2)) === canon(['open@40.5-50:Entry', 'wall@50-65.5:']), canon(kinds(f2, h2, hs2)));
+      let d2 = null;
+      try { d2 = save(p2, clone(d)); } catch (e) { fails.push('moved sides: second save threw: ' + e.message); }
+      if (d2) {
+        const k = savedKinds(d2, 30.5);
+        check('moved sides: saved after the stairs moved', k['40.5-50'] && k['40.5-50'].every((x) => x === 'open') && canon(k['50-65.5']) === canon(['wall'])
+          && canon(k['36-40.5']) === canon(['wall']), canon(k));
+      }
+    }
+  }
+  // 24. A door's width is held to its stretch of a side (reviewer on #32):
+  //     where the side meets another room's corner a save makes two walls,
+  //     and a door must fit on one.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Fw'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const pf = A.toFps(m).floors[0];
+    const rect = (id, name, x, y, w, hh) => ({ id, name, shape: 'rect', rect: [x, y, w, hh], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    const hall = rect('room_h', 'Hall', 30.5, 31, 25, 4.5), entry = rect('room_e', 'Entry', 26, 35.5, 14, 7), stairs = rect('room_s', 'Stairs', 40, 35.5, 15.5, 7);
+    pf.rooms.push(hall, entry, stairs);
+    const sideOf = (r, w) => A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === w).index;
+    const span = (r, w, at) => canon(A.openingSpan(pf, r, { edge: sideOf(r, w), at, w: 32 / 12 }));
+    check('door span: the hall\'s stretch with the entry', span(hall, 's', 37) === canon({ lo: 30.5, hi: 40, len: 9.5 }), span(hall, 's', 37));
+    check('door span: the hall\'s stretch with the stairs', span(hall, 's', 45) === canon({ lo: 40, hi: 55.5, len: 15.5 }), span(hall, 's', 45));
+    check('door span: the entry\'s outside stretch', span(entry, 'n', 27) === canon({ lo: 26, hi: 30.5, len: 4.5 }), span(entry, 'n', 27));
+    check('door span: a side with no corners on it', span(entry, 's', 30) === canon({ lo: 26, hi: 40, len: 14 }), span(entry, 's', 30));
   }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
