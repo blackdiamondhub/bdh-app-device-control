@@ -5314,8 +5314,8 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(size, "Size 12 ft \u00d7 10 ft \u00b7 120 sq ft")
         # Any other shape: the box it fits in, and its real area.
         got = b.execute_script("return BDHEditor.roomSize(arguments[0])", [[0, 0], [20, 0], [20, 6], [8, 6], [8, 14], [0, 14]])
-        self.assertEqual((got["rect"], got["area"]), (False, 168), got)
-        self.assertEqual(got["text"], "20 ft \u00d7 14 ft \u00b7 168 sq ft")
+        self.assertEqual((got["rect"], got["area"]), (False, 184), got)
+        self.assertEqual(got["text"], "20 ft \u00d7 14 ft \u00b7 184 sq ft")
 
     def test_the_guidance_bubble_never_blocks_the_plan(self):
         """#31: the "Tap a wall to add it" bubble sat at the top of the plan
@@ -5340,7 +5340,10 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             return {top: r.top, bottom: r.bottom, planTop: plan.top, planMid: (plan.top + plan.bottom) / 2, sbTop: sb.top,
                     textBlocks: !!at(sp.left + sp.width / 2, sp.top + sp.height / 2).closest('.coach'),
                     edgeBlocks: !!at(r.left + 4, r.top + r.height / 2).closest('.coach'),
-                    buttonWorks: at(br.left + br.width / 2, br.top + br.height / 2) === btn || btn.contains(at(br.left + br.width / 2, br.top + br.height / 2))};""")
+                    buttonWorks: btn.contains(at(br.left + br.width / 2, br.top + br.height / 2)),
+                    atButton: (() => { const e = at(br.left + br.width / 2, br.top + br.height / 2); return e && (e.tagName + '.' + e.className + ' ' + getComputedStyle(e).pointerEvents); })(),
+                    btnPE: getComputedStyle(btn).pointerEvents, br: [br.left, br.top, br.width, br.height],
+                    toasts: [...document.querySelectorAll('.toast')].map((t) => t.textContent + ' @' + JSON.stringify(t.getBoundingClientRect()))};""")
         self._shot("b4-coach-bottom-1920.png")
         self.assertFalse(got["textBlocks"], "the bubble's text takes taps: %r" % got)
         self.assertFalse(got["edgeBlocks"], "the bubble takes taps: %r" % got)
