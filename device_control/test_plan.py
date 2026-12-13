@@ -5070,6 +5070,62 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(by_kind, {"door": {510}, "window": {426}}, saved["openings"])
         self._shot("b4-1920-l-room-door.png")
 
+    def test_a_door_width_can_be_typed_or_picked(self):
+        """#32: a door started at 2 ft 9 in and Narrower/Wider stepped by
+        half a foot from there, so a 2 ft 8 in or 3 ft door couldn't be
+        drawn and the width box couldn't be typed in. A new door is 32 in;
+        the width takes 2' 10", 81 cm and the like, common widths are one
+        tap, Narrower/Wider step between real sizes, and nothing wider than
+        the wall is kept."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        self._place_opening(33, 42.5, "door")
+        inches = lambda: b.execute_script(
+            "const o = Store.floor().openings[0]; return o && Math.round(o.w * 12 * 1000) / 1000")
+        self.assertEqual(inches(), 32, "a new door isn't 32 in")
+        b.execute_script("Store.select('opening', Store.floor().openings[0].id)")
+        time.sleep(0.3)
+
+        def typed(text):
+            from selenium.webdriver.common.keys import Keys
+            f = b.find_element("css selector", 'input[aria-label="Width"]')
+            f.click()
+            f.send_keys(Keys.CONTROL, "a")
+            f.send_keys(text, Keys.ENTER)
+            time.sleep(0.3)
+            return inches()
+
+        def press(label):
+            b.execute_script("""
+                const bs = [...document.querySelectorAll('button')].filter((x) => x.offsetParent
+                  && (x.getAttribute('aria-label') === arguments[0] || x.textContent.trim() === arguments[0]));
+                bs[bs.length - 1].click();""", label)
+            time.sleep(0.3)
+            return inches()
+
+        self.assertEqual(typed("2' 10\""), 34)
+        self.assertEqual(typed("30 in"), 30)
+        self.assertEqual(typed("3"), 36)
+        self.assertEqual(typed("81 cm"), 32)
+        self.assertEqual(typed("nonsense"), 32, "a bad width changed the door")
+        self.assertEqual(press("Wider"), 34)
+        self.assertEqual(press("Wider"), 36)
+        self.assertEqual(press("Narrower"), 34)
+        self.assertEqual(press("2\u20328\u2033"), 32, "the 2'8\" preset")
+        self._shot("b4-1920-door-width.png")
+        self.assertEqual(typed("40 ft"), 14 * 12, "a door wider than its 14 ft wall")
+        op = b.execute_script("const o = Store.floor().openings[0]; return [o.at, o.w]")
+        self.assertGreaterEqual(op[0], 26 - 1e-6, op)
+        self.assertLessEqual(op[0] + op[1], 40 + 1e-6, op)
+        self.assertEqual(typed("2'8\""), 32)
+        self._settled_or_why()
+        saved = store.draft().doc
+        self.assertEqual([o["width"] for o in saved["openings"]], [32], saved["openings"])
+
     def test_rooms_and_doors_added_after_reopening_save(self):
         """#33: new rooms, doors and windows got ids that were unique only
         within one editing session, so after reopening the editor the next

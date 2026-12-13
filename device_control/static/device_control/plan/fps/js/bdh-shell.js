@@ -862,7 +862,7 @@
         if (k !== 'double') kids.push(b('flip', 'Flip hinge', () => Store.mutate(() => { it.hinge = it.hinge === 'end' ? 'start' : 'end'; }, 'door hinge'), 'act'));
         kids.push(b('flipv', 'Flip in/out', () => Store.mutate(() => { it.swing = it.swing === 'out' ? 'in' : 'out'; }, 'door swing'), 'act'));
       } else kids = [];
-      kids.push(h('span', { class: 'sep' }), b('minus', 'Narrower', () => E().widen(it, -0.5)), b('plus', 'Wider', () => E().widen(it, 0.5)),
+      kids.push(h('span', { class: 'sep' }), b('minus', 'Narrower', () => E().widen(it, -1)), b('plus', 'Wider', () => E().widen(it, 1)),
         h('span', { class: 'sep' }), b('trash', 'Delete', () => Canvas.deleteSelected(), 'dng'));
     } else if (sel.kind === 'room') {
       kids = [b('copy', 'Duplicate', () => Canvas.duplicateSelected()), h('span', { class: 'sep' }), b('trash', 'Delete', () => Canvas.deleteSelected(), 'dng')];

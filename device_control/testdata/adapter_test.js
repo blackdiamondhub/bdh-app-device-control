@@ -541,6 +541,26 @@ function adapterTests(A, doc) {
       check('fireplace: opens as a fireplace', !!back && back.type === 'fireplace' && back.props.w === 5 && back.props.h === 1.5, canon(back));
     }
   }
+  // 20. New doors and windows start at real sizes in whole inches (#32),
+  //     and a width set in inches saves as exactly that many inches.
+  {
+    const ow = (k, w) => ({ props: { w, h: 6.75 } });
+    const b = A.filterBoundaries({ openingTypes: { door: ow('door', 2.75), door_double: ow('d', 5.5), door_sliding: ow('s', 5), window: ow('w', 3), opening: ow('o', 5) } });
+    const inches = (k) => b.openingTypes[k] && Math.round(b.openingTypes[k].props.w * 12 * 1000) / 1000;
+    check('widths: a new door is 32 in', inches('door') === 32, String(inches('door')));
+    check('widths: a new window is 36 in', inches('window') === 36, String(inches('window')));
+    for (const k of Object.keys(b.openingTypes)) check('widths: ' + k + ' starts at whole inches', Number.isInteger(inches(k)), String(inches(k)));
+    check('widths: the other props are kept', b.openingTypes.door.props.h === 6.75, canon(b.openingTypes.door.props));
+    const p = A.toFps(clone(doc));
+    const f = p.floors[0];
+    f.rooms.push({ id: 'room_w', name: 'Widths', shape: 'rect', rect: [80, 0, 10, 8], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    f.openings.push({ id: 'opw', type: 'door', room: 'room_w', wall: 's', edge: 2, at: 82, w: 32 / 12 });
+    let d = null;
+    try { d = save(p, clone(doc)); } catch (e) { fails.push('widths: save threw: ' + e.message); }
+    const oldIds = new Set(doc.openings.map((x) => x.id));
+    const o = d && d.openings.find((x) => !oldIds.has(x.id));
+    check('widths: a 2 ft 8 in door saves as 32 in', !!o && o.width === 32, canon(o));
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {

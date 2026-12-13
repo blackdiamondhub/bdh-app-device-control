@@ -128,11 +128,14 @@ window.BDHAdapter = (function () {
   /* Only the doors and windows a BDH plan can hold, in plain words. Stairs
    * are an opening kind with no FPS type; the panel sets them. */
   const OPEN_LABEL = { door: 'Door', door_double: 'Double door', door_sliding: 'Sliding door', window: 'Window', opening: 'Opening (no door)' };
+  /* New openings start at a common real size, in inches (#32): FPS's own
+   * 2'9" door is not a size anyone buys. */
+  const OPEN_DEFAULT_IN = { door: 32, door_double: 60, door_sliding: 72, window: 36, opening: 60 };
   function filterBoundaries(b) {
     const types = {};
     for (const [k, label] of Object.entries(OPEN_LABEL)) {
       const t = (b.openingTypes || {})[k];
-      if (t) types[k] = Object.assign({}, t, { label });
+      if (t) types[k] = Object.assign({}, t, { label, props: Object.assign({}, t.props, { w: OPEN_DEFAULT_IN[k] / 12 }) });
     }
     return Object.assign({}, b, { openingTypes: types });
   }

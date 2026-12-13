@@ -763,9 +763,14 @@
     }, 'opening type');
     bd.append(lbl('Type'), seg(OPEN_KINDS.slice(0, 3), k, setKind, 'Door type'), seg(OPEN_KINDS.slice(3), k, setKind, 'Opening type'));
     bd.append(lbl('Width'), h('div', { class: 'row' },
-      btn('ib', 'minus', '', () => widen(op, -0.5), { 'aria-label': 'Narrower' }),
-      h('div', { class: 'fld', style: 'flex:1;justify-content:center' }, fmtFt(op.w || 3)),
-      btn('ib', 'plus', '', () => widen(op, 0.5), { 'aria-label': 'Wider' })));
+      btn('ib', 'minus', '', () => widen(op, -1), { 'aria-label': 'Narrower' }),
+      widthField(op),
+      btn('ib', 'plus', '', () => widen(op, 1), { 'aria-label': 'Wider' })));
+    const presets = (WIDTH_PRESETS[k] || []).filter((i) => i / 12 <= wallSpan(floor, op).len + 1e-6);
+    if (presets.length) {
+      const cur = Math.round((op.w || 3) * 12);
+      bd.append(seg(presets.map((i) => [i, fmtIn(i)]), presets.includes(cur) ? cur : null, (i) => setWidth(op, i / 12), 'Common widths'));
+    }
     if (k === 'door' || k === 'double' || k === 'sliding') {
       bd.append(lbl('Opens into'), seg([['in', r ? r.name : 'This room'], ['out', other ? other.name : 'Outside']], op.swing === 'out' ? 'out' : 'in',
         (v) => Store.mutate(() => { op.swing = v; }, 'door swing'), 'Opens into'));
@@ -778,10 +783,65 @@
     if (k === 'window' || k === 'door' || k === 'sliding' || k === 'double') shadeBlock(bd, floor, op);
     bd.append(hr(), btn('pbtn dng', 'trash', 'Delete ' + lc(title), () => Canvas.deleteSelected()));
   }
+  /* Door and window widths (#32): typed in feet and inches (or cm), common
+   * sizes one tap away, and Narrower/Wider step from one common size to the
+   * next instead of by half a foot. Widths are whole inches. */
+  const WIDTH_PRESETS = { door: [28, 30, 32, 36], double: [60, 72], sliding: [60, 72, 96], window: [24, 36, 48, 60, 72],
+    opening: [36, 48, 72], stairs: [36, 42, 48] };
+  const WIDTH_STEPS = [12, 18, 24, 28, 30, 32, 34, 36, 42, 48, 54, 60, 72, 84, 96, 108, 120, 144, 168, 192, 216, 240];
+  const fmtIn = (i) => (i >= 12 ? Math.floor(i / 12) + '\u2032' : '') + (i % 12 || i < 12 ? (i % 12) + '\u2033' : '');
+  /* "2'8\"", "2' 8", "32\"", "32 in", "2.5 ft", "3", "81 cm", "0.8 m" -> feet.
+   * A bare number up to 20 is feet, above that inches. */
+  function parseWidth(text) {
+    const s = String(text || '').trim().toLowerCase().replace(/[\u2032\u2019]/g, "'").replace(/[\u2033\u201d]/g, '"').replace(/,/g, '.');
+    if (!s) return null;
+    let m = s.match(/^(\d+(?:\.\d+)?)\s*(cm|m|mm)$/);
+    if (m) return Number(m[1]) * { cm: 1 / 30.48, m: 100 / 30.48, mm: 1 / 304.8 }[m[2]];
+    m = s.match(/^(?:(\d+(?:\.\d+)?)\s*(?:'|ft|feet|foot))?\s*(?:(\d+(?:\.\d+)?)\s*(?:"|in|inch|inches)?)?$/);
+    if (!m || (m[1] == null && m[2] == null)) return null;
+    if (m[1] != null) return Number(m[1]) + (m[2] != null ? Number(m[2]) / 12 : 0);
+    const n = Number(m[2]);
+    return /("|in)/.test(s) || n > 20 ? n / 12 : n;
+  }
+  /* The stretch of wall an opening can use: `lo`..`hi` in the units of
+   * op.at (x or y for a square-on wall, distance from the start for an
+   * angled one), and its length. */
+  function wallSpan(floor, op) {
+    const r = openingRoom(floor, op);
+    const edges = r ? BDHAdapter.fpsEdges(BDHAdapter.fpsPoints(r)) : [];
+    const e = edges[Number.isInteger(op.edge) ? op.edge : edges.findIndex((x) => x.wall === op.wall)];
+    if (!e) return { lo: -Infinity, hi: Infinity, len: Infinity };
+    const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]);
+    if (e.a[1] === e.b[1]) return { lo: Math.min(e.a[0], e.b[0]), hi: Math.max(e.a[0], e.b[0]), len };
+    if (e.a[0] === e.b[0]) return { lo: Math.min(e.a[1], e.b[1]), hi: Math.max(e.a[1], e.b[1]), len };
+    return { lo: 0, hi: len, len };
+  }
+  /* A new width, kept centred where it was and inside its wall. */
+  function setWidth(op, ft) {
+    const floor = Store.floor();
+    const span = wallSpan(floor, op);
+    const w = Math.max(1, Math.min(20, span.len, Math.round(ft * 12) / 12));
+    const was = op.w || 3;
+    if (!(w > 0) || Math.abs(w - was) < 1e-6) { Store.emit('selection'); return; }
+    const at = Math.max(span.lo, Math.min(span.hi - w, (op.at || 0) - (w - was) / 2));
+    Store.mutate(() => { op.at = Math.round(at * 10000) / 10000; op.w = Math.round(w * 10000) / 10000; }, w > was ? 'wider' : 'narrower');
+  }
   function widen(op, by) {
-    const w = Math.max(1.5, Math.min(20, (op.w || 3) + by));
-    if (w === op.w) return;
-    Store.mutate(() => { op.at = (op.at || 0) - (w - (op.w || 3)) / 2; op.w = w; }, by > 0 ? 'wider' : 'narrower');
+    const cur = Math.round((op.w || 3) * 12);
+    const next = by > 0 ? WIDTH_STEPS.find((i) => i > cur) : [...WIDTH_STEPS].reverse().find((i) => i < cur);
+    if (next) setWidth(op, next / 12);
+  }
+  function widthField(op) {
+    const inp = h('input', { type: 'text', value: fmtFt(op.w || 3), 'aria-label': 'Width', inputmode: 'text', autocomplete: 'off',
+      style: 'flex:1;min-width:0;text-align:center', title: 'Type a width: 2\u2032 8\u2033, 32 in, 3 ft or 81 cm' });
+    const apply = () => {
+      const ft = parseWidth(inp.value);
+      if (ft == null || !(ft > 0)) { inp.value = fmtFt(op.w || 3); toast('Type a width like 2\u2032 8\u2033, 32 in, 3 ft or 81 cm.', true); return; }
+      setWidth(op, ft);
+    };
+    inp.addEventListener('change', apply);
+    inp.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') inp.blur(); if (ev.key === 'Escape') { inp.value = fmtFt(op.w || 3); inp.blur(); } });
+    return inp;
   }
   function shadeBlock(bd, floor, op) {
     const sh = op.bdh && op.bdh.shade;
@@ -1152,6 +1212,8 @@
     bindShade,
     fbdh,
     widen,
+    setWidth,
+    parseWidth,
     opKind,
     publishBlocked,
     planEmpty,
