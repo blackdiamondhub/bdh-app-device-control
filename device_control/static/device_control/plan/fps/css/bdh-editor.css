@@ -260,6 +260,22 @@ button.li { cursor: pointer; }
    phone; the bubble rises over it so neither hides the other's buttons. */
 body.toast-on .coach.auto { bottom: max(68px, calc(var(--toast-h, 48px) + 22px)); }
 .coach.auto button, .coach.auto a, .coach.auto input { pointer-events: auto; }
+/* The line under a door's Width field when a typed width wasn't understood
+   (UX on #32): plain guidance, not an error. */
+.xinsp .wnote { margin-top: 6px; color: var(--muted); }
+.xinsp .wnote[hidden] { display: none; }
+/* Up to 1300 px the palette and the inspector float over the plan instead
+   of beside it, so a toast centred on the plan column slid under them.
+   Centre it on the plan that is left showing, like the guidance bubble
+   (bdh-shell.js), and wrap it to fit. */
+@media (min-width: 761px) and (max-width: 1300px) {
+  body.insp-on .statusbar .toast {
+    left: calc((100% - var(--insp)) / 2); max-width: calc(100% - var(--insp) - 24px); }
+  body.pal-on .statusbar .toast {
+    left: calc(var(--pal) + (100% - var(--pal)) / 2); max-width: calc(100% - var(--pal) - 24px); }
+  body.pal-on.insp-on .statusbar .toast {
+    left: calc(var(--pal) + (100% - var(--pal) - var(--insp)) / 2); max-width: calc(100% - var(--pal) - var(--insp) - 24px); }
+}
 .dmenu { position: fixed; z-index: 60; width: 300px; background: rgba(14,20,30,.99); border: 1px solid #3b4b63; border-radius: 14px; padding: 8px; box-shadow: 0 12px 40px rgba(0,0,0,.6); display: flex; flex-direction: column; gap: 4px; }
 .dmenu > button { min-height: 52px; border: 0; border-radius: 10px; background: transparent; color: var(--text); font-size: 17px; display: flex; align-items: center; gap: 12px; padding: 0 12px; text-align: left; cursor: pointer; font-family: inherit; }
 .dmenu > button:hover, .dmenu > button:focus-visible { background: var(--card2); }
@@ -292,25 +308,27 @@ body.xstarting .canvas-wrap { background-image: radial-gradient(rgba(124,196,255
 @media (max-width: 1600px) { .xcrumb .hidet { display: none; } .xfloors { margin-left: 4px; } .xnav { gap: 10px; } }
 @media (max-width: 1700px) { .xlegend { display: none; } }
 .xbreak { display: none; }
-/* Phone and narrow widths (#38; the one-row bar needs about 740 px): the top
-   bar takes two rows so Close, Publish and the save state stay on screen:
+/* Two rows when one doesn't fit (#38). bdh-shell.js fitNav measures the bar
+   and sets body.xnav-two, rather than a fixed breakpoint, because what fits
+   depends on the floor names, how many floors there are and the save state:
    the title, save state, Close and Publish first, then the floors, Undo,
-   Redo and Edit/Preview (icons). The Preview banner wraps its text and
-   keeps its button whole. */
+   Redo and Edit/Preview (icons). */
+body.xnav-two { --xnav-h: 124px; }
+body.xnav-two .xnav { flex-wrap: wrap; align-content: center; row-gap: 8px; column-gap: 8px; padding: 6px 10px; }
+body.xnav-two .xcrumb { order: 1; font-size: 19px; }
+body.xnav-two .xnav .sp { order: 2; }
+body.xnav-two #bdhStatus { order: 3; }
+body.xnav-two .xnav .closei { order: 4; }
+body.xnav-two .xnav .done { order: 5; padding: 0 16px; }
+body.xnav-two .xbreak { display: block; order: 6; flex: 0 0 100%; height: 0; }
+body.xnav-two .xfloors { order: 7; flex: 1 1 0; margin-left: 0; }
+body.xnav-two #bdhUndo { order: 8; } body.xnav-two #bdhRedo { order: 9; }
+body.xnav-two .xmode { order: 10; }
+body.xnav-two .xmode button { padding: 0 12px; }
+body.xnav-two .xmode button span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* Phone and narrow widths: the Preview banner wraps its text and keeps its
+   button whole, and the guidance bubble wraps. */
 @media (max-width: 760px) {
-  :root { --xnav-h: 124px; }
-  .xnav { flex-wrap: wrap; align-content: center; row-gap: 8px; column-gap: 8px; padding: 6px 10px; }
-  .xcrumb { order: 1; font-size: 19px; }
-  .xnav .sp { order: 2; }
-  #bdhStatus { order: 3; }
-  .xnav .closei { order: 4; }
-  .xnav .done { order: 5; padding: 0 16px; }
-  .xbreak { display: block; order: 6; flex: 0 0 100%; height: 0; }
-  .xfloors { order: 7; flex: 1 1 0; margin-left: 0; }
-  #bdhUndo { order: 8; } #bdhRedo { order: 9; }
-  .xmode { order: 10; }
-  .xmode button { padding: 0 12px; }
-  .xmode button span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .pvbar { white-space: normal; width: max-content; max-width: calc(100vw - 24px); box-sizing: border-box; font-size: 16px; gap: 10px; padding: 8px 8px 8px 14px; }
   .pvbar > span:first-child { display: none; }
   .pvbar .pbtn { flex: none; white-space: nowrap; }

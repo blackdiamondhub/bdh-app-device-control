@@ -357,7 +357,8 @@ window.Panels = (function () {
     const levels = (S.project.floors || []).map((f) => f.level_ft || 0);
     const next = levels.length ? Math.max(...levels) + 10 : 0;
     const name = `Floor ${(S.project.floors || []).length + 1}`;
-    const id = Store.uniqueId(name, new Set((S.project.floors || []).map((f) => f.id)));
+    // BDH: a floor's identity is made with it (bdh-shell.js addFloor).
+    const id = window.BDHAdapter ? BDHAdapter.newId() : Store.uniqueId(name, new Set((S.project.floors || []).map((f) => f.id)));
     Store.mutate(() => {
       S.project.floors.push({
         id, name, level_ft: next, icon: 'mdi:floor-plan',

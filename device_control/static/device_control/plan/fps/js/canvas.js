@@ -1790,7 +1790,7 @@ window.Canvas = (function () {
       if (w > 0 && h > 0 && window.BDHEditor && BDHEditor.fmtFt) {
         const z = S.view.zoom || 1;
         const t = el('text', { x: P.X(x + w / 2), y: P.Y(y + h / 2), 'text-anchor': 'middle', 'dominant-baseline': 'central',
-          'font-size': 17 / z, 'font-family': 'Arial, sans-serif', fill: '#e8eef5', stroke: '#0b1018', 'stroke-width': 4 / z,
+          'font-size': 17 / z, 'font-family': 'Arial, sans-serif', 'font-weight': 700, fill: '#f4f7fb', stroke: '#0b1018', 'stroke-width': 6 / z, 'stroke-linejoin': 'round',
           'paint-order': 'stroke', 'pointer-events': 'none', 'data-rect-size': '' });
         t.textContent = BDHEditor.fmtFt(w) + ' \u00d7 ' + BDHEditor.fmtFt(h);
         g.appendChild(t);

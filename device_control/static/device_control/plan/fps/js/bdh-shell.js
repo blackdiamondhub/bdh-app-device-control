@@ -50,6 +50,27 @@
       'aria-pressed': String(f.id === S().activeFloorId), onclick: () => showFloor(f.id) }, f.name || 'Floor')),
     h('button', { type: 'button', class: 'add', 'aria-label': 'Floors', title: 'Add or arrange floors', html: ic('plus'), onclick: floorsWindow }));
     nav.hidden = !started;
+    fitNav();
+  }
+  /* The top bar takes two rows when one row doesn't fit: a floor tab would be
+   * cut short or scrolled out of sight, or the bar's own items run past its
+   * edge. Measured, not a breakpoint (UX on #38): the floor names, the save
+   * state and the number of floors all change what fits. The one-row layout
+   * is tried first every time, so a wider window or a shorter name goes back
+   * to one row. */
+  function fitNav() {
+    const bar = $('xnav'), fl = $('xfloors'), b = document.body;
+    if (!bar || !fl) return;
+    b.classList.remove('xnav-two');
+    const tabs = !fl.hidden && fl.scrollWidth > fl.clientWidth + 1;
+    const over = bar.scrollWidth > bar.clientWidth + 1;
+    b.classList.toggle('xnav-two', tabs || over);
+  }
+  let fitQueued = false;
+  function queueFit() {
+    if (fitQueued) return;
+    fitQueued = true;
+    requestAnimationFrame(() => { fitQueued = false; fitNav(); });
   }
   function showFloor(id) {
     if (id === S().activeFloorId) return;
@@ -524,7 +545,13 @@
   function addFloor(name, kind, where) {
     const fl = S().project.floors;
     const nm = name || 'Floor ' + (fl.filter((f) => !(f.bdh && f.bdh.kind === 'outside')).length + 1);
-    const id = Store.uniqueId(nm, new Set(fl.map((f) => f.id)));
+    /* A new floor gets its own UUID now, not a raw id the adapter derives a
+     * UUID from. A raw id comes from the name ("floor_2"), so deleting a
+     * floor and adding another in the same page gave the new floor the old
+     * one's UUID, and anything still pointing at the deleted floor (a More
+     * controls entry, a device's home floor) moved onto the unrelated new
+     * one. Undo brings a deleted floor back with its UUID in the snapshot. */
+    const id = BDHAdapter.newId();
     Store.mutate((P) => {
       const f = { id, name: nm, level_ft: 0, icon: 'mdi:floor-plan', extent: { w: 40, h: 40 }, grid: { size: 0.5, snap: true, reference: null },
         rooms: [], openings: [], boundaries: [], items: [], sun: null, popup: null, bdh: { kind, wall_screen: null, background: null } };
@@ -556,7 +583,12 @@
       h('div', { class: 'lbl' }, 'Name this floor'), inp, chipBox,
       btn('pbtn pri', 'plus', 'Create floor', () => {
         const f = S().project.floors[0];
-        Store.mutate(() => { f.name = (name || '').trim() || 'Main floor'; f.bdh = { kind: 'indoor', wall_screen: null, background: null }; }, 'create floor');
+        Store.mutate(() => {
+          f.name = (name || '').trim() || 'Main floor'; f.bdh = { kind: 'indoor', wall_screen: null, background: null };
+          // A floor's identity is made when the floor is, never from its name
+          // or its place in the list (see addFloor).
+          if (!BDHAdapter.isId(f.id)) { const was = f.id; f.id = BDHAdapter.newId(); if (S().activeFloorId === was) S().activeFloorId = f.id; }
+        }, 'create floor');
         started = true;
         card.remove();
         document.body.classList.remove('xstarting');
@@ -1110,6 +1142,11 @@
     svg.addEventListener('pointerdown', () => { dragging = true; if (tbEl) tbEl.style.visibility = 'hidden'; });
     window.addEventListener('pointerup', () => { if (dragging) { dragging = false; requestAnimationFrame(placeToolbar); } });
     window.addEventListener('resize', () => { paintAll(); });
+    /* The bar's width, and anything in it whose text changes (the save state,
+     * a renamed floor), can change whether one row fits. */
+    if (window.ResizeObserver) new ResizeObserver(queueFit).observe($('xnav'));
+    new MutationObserver(queueFit).observe($('xnav'), { childList: true, subtree: true, characterData: true });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(queueFit);
     // BDH: the outline's corner count enables Finish in the coach bar.
     window.addEventListener('fps:poly', () => paintCoach());
     paintAll();

@@ -3652,6 +3652,15 @@
       const room = (floor.rooms || []).find((r) => r.id === op.room);
       if (!room) { warnings.push({ kind: 'orphan-opening', message: `opening on unknown room "${op.room}"` }); continue; }
       for (const n of openingNodes(op, room, floor, bDoc, theme, P, states, swingArcDefault)) {
+        /* BDH: over a trace photo a door's leaf and swing and a window's
+         * glass are thin light lines on a light page and all but vanish.
+         * Each gets a dark outline under it, like the map's labels. */
+        const a = n.attrs || {};
+        if (layers.trace.length && (n.tag === 'line' || n.tag === 'path') && a.stroke && a.stroke !== theme.aperture) {
+          layers.openings.push({ tag: n.tag, openingId: op.id, attrs: Object.assign({}, a, {
+            stroke: '#0b1018', 'stroke-width': num(a['stroke-width'], 1) + 2.4, opacity: Math.min(1, num(a.opacity, 1) * 1.4) * 0.8,
+            'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'pointer-events': 'none', class: 'bdh-mark-halo' }) });
+        }
         n.openingId = op.id; layers.openings.push(n);
       }
     }

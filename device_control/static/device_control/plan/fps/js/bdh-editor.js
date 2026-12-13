@@ -766,12 +766,19 @@
       if (nk !== 'window' && nk !== 'opening' && nk !== 'stairs') { op.swing = op.swing || 'in'; op.hinge = op.hinge || 'start'; }
       if (nk === 'double' && op.w < 4) op.w = 5;
       if (nk === 'stairs' && op.w < 3) op.w = 3;
+      // Still inside its stretch of wall (#32): a save refuses one that isn't.
+      const span = wallSpan(floor, op);
+      if (op.w > span.len) { const c = op.at + op.w / 2; op.w = Math.max(1, Math.floor(span.len * 12) / 12); op.at = c - op.w / 2; }
+      op.at = Math.max(span.lo, Math.min(span.hi - op.w, op.at));
     }, 'opening type');
     bd.append(lbl('Type'), seg(OPEN_KINDS.slice(0, 3), k, setKind, 'Door type'), seg(OPEN_KINDS.slice(3), k, setKind, 'Opening type'));
+    const hint = note('', 'wnote');
+    hint.hidden = true;
+    hint.setAttribute('role', 'status');
     bd.append(lbl('Width'), h('div', { class: 'row' },
       btn('ib', 'minus', '', () => widen(op, -1), { 'aria-label': 'Narrower' }),
-      widthField(op),
-      btn('ib', 'plus', '', () => widen(op, 1), { 'aria-label': 'Wider' })));
+      widthField(op, hint),
+      btn('ib', 'plus', '', () => widen(op, 1), { 'aria-label': 'Wider' })), hint);
     const presets = (WIDTH_PRESETS[k] || []).filter((i) => i / 12 <= wallSpan(floor, op).len + 1e-6);
     if (presets.length) {
       const cur = Math.round((op.w || 3) * 12);
@@ -811,22 +818,19 @@
   }
   /* The stretch of wall an opening can use: `lo`..`hi` in the units of
    * op.at (x or y for a square-on wall, distance from the start for an
-   * angled one), and its length. */
+   * angled one), and its length. Not the whole side: the piece between
+   * the corners (any room's) either side of the opening's centre, which
+   * is the wall a save puts it on, so any width allowed here saves. */
   function wallSpan(floor, op) {
     const r = openingRoom(floor, op);
-    const edges = r ? BDHAdapter.fpsEdges(BDHAdapter.fpsPoints(r)) : [];
-    const e = edges[Number.isInteger(op.edge) ? op.edge : edges.findIndex((x) => x.wall === op.wall)];
-    if (!e) return { lo: -Infinity, hi: Infinity, len: Infinity };
-    const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]);
-    if (e.a[1] === e.b[1]) return { lo: Math.min(e.a[0], e.b[0]), hi: Math.max(e.a[0], e.b[0]), len };
-    if (e.a[0] === e.b[0]) return { lo: Math.min(e.a[1], e.b[1]), hi: Math.max(e.a[1], e.b[1]), len };
-    return { lo: 0, hi: len, len };
+    const s = r ? BDHAdapter.openingSpan(floor, r, op) : null;
+    return s || { lo: -Infinity, hi: Infinity, len: Infinity };
   }
   /* A new width, kept centred where it was and inside its wall. */
   function setWidth(op, ft) {
     const floor = Store.floor();
     const span = wallSpan(floor, op);
-    const w = Math.max(1, Math.min(20, span.len, Math.round(ft * 12) / 12));
+    const w = Math.max(1, Math.min(20, Math.floor(span.len * 12 + 1e-6) / 12, Math.round(ft * 12) / 12));
     const was = op.w || 3;
     if (!(w > 0) || Math.abs(w - was) < 1e-6) { Store.emit('selection'); return; }
     const at = Math.max(span.lo, Math.min(span.hi - w, (op.at || 0) - (w - was) / 2));
@@ -837,12 +841,19 @@
     const next = by > 0 ? WIDTH_STEPS.find((i) => i > cur) : [...WIDTH_STEPS].reverse().find((i) => i < cur);
     if (next) setWidth(op, next / 12);
   }
-  function widthField(op) {
+  function widthField(op, hint) {
     const inp = h('input', { type: 'text', value: fmtFt(op.w || 3), 'aria-label': 'Width', inputmode: 'text', autocomplete: 'off',
       style: 'flex:1;min-width:0;text-align:center', title: 'Type a width: 2\u2032 8\u2033, 32 in, 3 ft or 81 cm' });
     const apply = () => {
       const ft = parseWidth(inp.value);
-      if (ft == null || !(ft > 0)) { inp.value = fmtFt(op.w || 3); toast('Type a width like 2\u2032 8\u2033, 32 in, 3 ft or 81 cm.', true); return; }
+      // Not understood (UX): no error toast; the width stays, and the line
+      // under the field says so and shows what it takes.
+      if (ft == null || !(ft > 0)) {
+        inp.value = fmtFt(op.w || 3);
+        if (hint) { hint.textContent = 'Kept ' + fmtFt(op.w || 3) + '. Try 2\u2032 8\u2033, 32 in or 81 cm.'; hint.hidden = false; }
+        return;
+      }
+      if (hint) hint.hidden = true;
       setWidth(op, ft);
     };
     inp.addEventListener('change', apply);
@@ -866,9 +877,22 @@
       btn('pbtn', 'link', 'Change', () => entityPicker('Shade for this ' + (opKind(op) === 'window' ? 'window' : 'door'), ['cover'], (e) => bindShade(op, e)), { style: 'flex:1;min-width:0' }),
       btn('pbtn', 'unlink', 'Remove', () => Store.mutate(() => { op.bdh.shade = null; }, 'remove shade'), { style: 'flex:1;min-width:0', 'aria-label': 'Remove shade' })));
     bd.append(lbl('Counts as'), seg([['inside', 'Inside'], ['outside', 'Outside']], sh.counts_as === 'outside' ? 'outside' : 'inside',
-      (v) => Store.mutate(() => { sh.counts_as = v; }, 'counts as'), 'Shade counts as'));
+      (v) => Store.mutate(() => setShade(sh, 'counts_as', v), 'counts as'), 'Shade counts as'));
     bd.append(trow('Also list in More controls', 'For guests, beside the plan', !!sh.in_more_controls,
-      (on) => Store.mutate(() => { sh.in_more_controls = on; }, 'more controls')));
+      (on) => Store.mutate(() => setShade(sh, 'in_more_controls', on), 'more controls')));
+  }
+  /* One shade over two windows is one device: a setting changed on one
+   * window is the shade's, so every window's copy takes it. Changing only
+   * the selected window's copy let the next save (of anything) take the
+   * other window's unchanged copy back. */
+  function setShade(sh, key, value) {
+    for (const f of S().project.floors || []) {
+      for (const o of f.openings || []) {
+        const s = o.bdh && o.bdh.shade;
+        if (s && s !== sh && sh.device && s.device === sh.device) s[key] = value;
+      }
+    }
+    sh[key] = value;
   }
   function bindShade(op, e) {
     Store.mutate(() => {
