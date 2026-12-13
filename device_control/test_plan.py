@@ -5043,7 +5043,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         b.execute_script("Store.select('room', Store.floor().rooms[0].id)")
         time.sleep(0.3)
         labels = b.execute_script(
-            "return [...document.querySelectorAll('.lbl')].map((l) => l.textContent).filter((t) => / wall/.test(t))")
+            "return [...document.querySelectorAll('.lbl')].map((l) => l.textContent).filter((t) => /^(North|South|East|West|Side \\d+) wall/.test(t))")
         names = sorted(t.split(" wall")[0] for t in labels)
         self.assertEqual(names, ["East", "North", "North", "South", "West", "West"], labels)
         self._shot("b4-1920-l-room-walls.png")
