@@ -5367,7 +5367,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         d = store.ensure_draft()
         store.save_draft(doc, d.revision)
         b = self.browser
-        for w, h in ((390, 844), (600, 900), (1280, 800)):
+        for w, h in ((390, 844), (600, 900), (760, 900), (761, 900), (1024, 768), (1280, 800)):
             with self.subTest(width=w):
                 self.open_editor(w, h)
                 self._wait_project()

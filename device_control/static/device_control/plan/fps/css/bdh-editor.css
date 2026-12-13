@@ -288,11 +288,12 @@ body.xstarting .canvas-wrap { background-image: radial-gradient(rgba(124,196,255
 @media (max-width: 1600px) { .xcrumb .hidet { display: none; } .xfloors { margin-left: 4px; } .xnav { gap: 10px; } }
 @media (max-width: 1700px) { .xlegend { display: none; } }
 .xbreak { display: none; }
-/* Phone width (#38): the top bar takes two rows so Close, Publish and the
-   save state stay on screen: the title, save state, Close and Publish
-   first, then the floors, Undo, Redo and Edit/Preview (icons). The Preview
-   banner wraps its text and keeps its button whole. */
-@media (max-width: 600px) {
+/* Phone and narrow widths (#38; the one-row bar needs about 740 px): the top
+   bar takes two rows so Close, Publish and the save state stay on screen:
+   the title, save state, Close and Publish first, then the floors, Undo,
+   Redo and Edit/Preview (icons). The Preview banner wraps its text and
+   keeps its button whole. */
+@media (max-width: 760px) {
   :root { --xnav-h: 124px; }
   .xnav { flex-wrap: wrap; align-content: center; row-gap: 8px; column-gap: 8px; padding: 6px 10px; }
   .xcrumb { order: 1; font-size: 19px; }
