@@ -3267,7 +3267,7 @@
     const blendOf = (mode) => (flat ? null : mode);
 
     const layers = {
-      defs: [], sheet: [], gridUnder: [], flooring: [], flooringField: [], grid: [],
+      defs: [], sheet: [], gridUnder: [], flooring: [], flooringField: [], trace: [], grid: [],
       daylight: [], boundaries: [], openings: [], furniture: [], overDaylight: [],
       scrim: [], lampWash: [], glow: [], markers: [], labels: [],
     };
@@ -3276,7 +3276,7 @@
      * the lamp washes and pools above it are what a lit room looks like from
      * the doorway. Putting the scrim under the walls instead would darken the
      * floor while leaving the walls glowing, which reads as fog. */
-    const order = ['sheet', 'gridUnder', 'flooring', 'flooringField', 'grid', 'daylight', 'boundaries', 'openings', 'furniture', 'overDaylight', 'scrim', 'lampWash', 'glow', 'markers', 'labels'];
+    const order = ['sheet', 'gridUnder', 'flooring', 'flooringField', 'trace', 'grid', 'daylight', 'boundaries', 'openings', 'furniture', 'overDaylight', 'scrim', 'lampWash', 'glow', 'markers', 'labels'];
 
     layers.defs.push({ tag: 'style', text: MOTION_CSS });
 
@@ -3284,8 +3284,10 @@
     const glowDefs = new Set(['fpsGlow']);
 
     layers.sheet.push({ tag: 'rect', attrs: { x: 0, y: 0, width, height, fill: theme.sheet } });
-    /* BDH: the floor's trace photo, under everything (bdh-shell.js). */
-    if (typeof opts.backdropNodes === 'function') layers.sheet.push(...(opts.backdropNodes(floor, P) || []));
+    /* BDH: the floor's trace photo, over the room fills and under the grid
+     * and walls, so it shows faintly through the rooms drawn on it (#28;
+     * bdh-editor.js). */
+    if (typeof opts.backdropNodes === 'function') layers.trace.push(...(opts.backdropNodes(floor, P) || []));
 
     /* ---- reuse ----
      *

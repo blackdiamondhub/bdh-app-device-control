@@ -171,6 +171,20 @@
   const KIND_DEFAULT_ICON = { light: 'ceiling', shade: 'shade', fan: 'fan', heater: 'heater', switch: 'switch' };
 
   const S = () => Store.S;
+  /* A fireplace (#35): the surround at the item's own size, with the firebox
+   * toward its front (the bottom edge before turning), like the guest plan. */
+  if (window.Shapes && Shapes.FURNITURE && !Shapes.FURNITURE.fireplace) {
+    Shapes.FURNITURE.fireplace = (c) => {
+      const fx = c.X + c.W * 0.15, fy = c.Y + c.H * 0.3, fw = c.W * 0.7, fh = c.H * 0.55;
+      const cx = fx + fw / 2, base = fy + fh, r = Math.min(fw, fh);
+      return [
+        { tag: 'rect', attrs: { x: c.X, y: c.Y, width: c.W, height: c.H, rx: 2, fill: c.fill, stroke: c.line, 'stroke-width': 1.4 } },
+        { tag: 'rect', attrs: { x: fx, y: fy, width: fw, height: fh, rx: 1, fill: c.line, opacity: 0.16, stroke: c.line, 'stroke-width': 1 } },
+        { tag: 'path', attrs: { d: `M ${cx - r * 0.3} ${base} C ${cx - r * 0.35} ${base - r * 0.4} ${cx - r * 0.05} ${base - r * 0.55} ${cx} ${base - r * 0.85}` +
+          ` C ${cx + r * 0.1} ${base - r * 0.5} ${cx + r * 0.38} ${base - r * 0.38} ${cx + r * 0.3} ${base} Z`, fill: c.line, opacity: 0.55 } },
+      ];
+    };
+  }
   const entity = (eid) => (S().entities || []).find((e) => e.entity_id === eid) || null;
   /* missing: HA answered and has no such entity. unavailable: HA has it,
    * but it isn't responding. */
@@ -790,7 +804,7 @@
   }
 
   const FURN_NAME = { sofa: 'Sofa', armchair: 'Armchair', coffee_table: 'Coffee table', rug: 'Rug', dining_table: 'Dining table', island: 'Island',
-    counter: 'Counter', bed: 'Bed', desk: 'Desk', wc: 'Toilet', basin: 'Vanity', washer_unit: 'Washer, dryer', fire_pit: 'Fireplace', bbq: 'BBQ',
+    counter: 'Counter', bed: 'Bed', desk: 'Desk', wc: 'Toilet', basin: 'Vanity', washer_unit: 'Washer, dryer', fire_pit: 'Fireplace', fireplace: 'Fireplace', bbq: 'BBQ',
     pool: 'Hot tub', car: 'Car' };
   function furniturePanel(box, floor, it) {
     const bd = head(box, 'Furniture');
@@ -981,7 +995,7 @@
     if (!bg || !bg.media_id || bg.visible === false) return [];
     const x = P.X(bg.x), y = P.Y(bg.y), w = P.S(bg.w), hh = P.S(bg.h);
     const attrs = { href: API.url('mediaUrl') + bg.media_id + '/', x, y, width: w, height: hh, preserveAspectRatio: 'none',
-      opacity: bg.opacity == null ? 0.35 : bg.opacity };
+      opacity: bg.opacity == null ? 0.35 : bg.opacity, 'pointer-events': 'none', 'data-bdh-trace': '1' };
     if (bg.rotation) attrs.transform = `rotate(${bg.rotation} ${x + w / 2} ${y + hh / 2})`;
     return [{ tag: 'image', attrs }];
   }

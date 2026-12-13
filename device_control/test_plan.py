@@ -5212,6 +5212,81 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertNotIn("error", got, got.get("error"))
         self.assertEqual(got, {"picked": "switch.pump", "known": True})
 
+    def test_a_fireplace_is_drawn_at_its_own_size(self):
+        """#35: the Furniture palette's Fireplace was FPS's round fire pit, so
+        it drew a 4 ft circle whatever its width and depth. It is its own
+        piece now: 5 x 1.5 ft by default, drawn as a box at whatever size it
+        is given, and saved as a BDH fireplace."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        b = self.browser
+        b.execute_script("""[...document.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Furniture').click();""")
+        WebDriverWait(b, 10).until(lambda br: br.execute_script(
+            "return [...document.querySelectorAll('#xpalBd .tile')].some((x) => x.textContent.trim() === 'Fireplace')"))
+        b.execute_script("[...document.querySelectorAll('#xpalBd .tile')].find((x) => x.textContent.trim() === 'Fireplace').click()")
+        armed = b.execute_script("return Store.S.armed && Store.S.armed.typeKey")
+        self.assertEqual(armed, "furniture.fireplace")
+        box_js = """
+            const f = Store.floor(), it = f.items.filter((x) => x.kind === 'furniture').pop();
+            const g = document.querySelector('#fps-furniture');
+            const kids = g ? [...g.querySelectorAll('rect, path, circle, ellipse, polygon')] : [];
+            const bb = kids.reduce((a, el) => { const r = el.getBoundingClientRect();
+              if (!r.width) return a;
+              return a ? {l: Math.min(a.l, r.left), t: Math.min(a.t, r.top), r: Math.max(a.r, r.right), b: Math.max(a.b, r.bottom)}
+                : {l: r.left, t: r.top, r: r.right, b: r.bottom}; }, null);
+            const a = Canvas.screenOf(0, 0), z = Canvas.screenOf(10, 0), ppf = (z.x - a.x) / 10;
+            return {type: it && it.type, w: it && it.props.w, h: it && it.props.h,
+                    circles: g ? g.querySelectorAll('circle, ellipse').length : -1,
+                    bw: bb && (bb.r - bb.l) / ppf, bh: bb && (bb.b - bb.t) / ppf};"""
+        b.execute_script("Canvas.placeType(Store.S.armed.typeKey, {x: 10, y: 3}); Store.arm(null);")
+        time.sleep(0.4)
+        got = b.execute_script(box_js)
+        self.assertEqual((got["type"], got["w"], got["h"]), ("fireplace", 5, 1.5), got)
+        self.assertEqual(got["circles"], 0, "drawn as a round fire pit: %r" % got)
+        self.assertAlmostEqual(got["bw"], 5, delta=0.3, msg=got)
+        self.assertAlmostEqual(got["bh"], 1.5, delta=0.3, msg=got)
+        # Resized, it is drawn at the new size, not at a fixed one.
+        b.execute_script("""const it = Store.floor().items.filter((x) => x.kind === 'furniture').pop();
+            Store.mutate(() => { const x = Store.floor().items.find((y) => y.id === it.id); x.props.w = 8; x.props.h = 2; }, 'resize');""")
+        time.sleep(0.4)
+        got = b.execute_script(box_js)
+        self.assertAlmostEqual(got["bw"], 8, delta=0.3, msg=got)
+        self.assertAlmostEqual(got["bh"], 2, delta=0.3, msg=got)
+        self._settled_or_why()
+        fur = store.draft().doc["furniture"]
+        self.assertEqual([(x["kind"], x["w"], x["h"]) for x in fur], [("fireplace", 96, 24)], fur)
+
+    def test_the_trace_photo_shows_through_the_rooms(self):
+        """#28: the trace photo was drawn under the room fills, so each room
+        drawn on it hid that part of the photo and the next walls could no
+        longer be traced. It is drawn over the fills (faintly) and under the
+        walls, and never takes a click."""
+        m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100))))
+        doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 0, "y": 0, "w": 480, "h": 240,
+                                          "rotation": 0, "opacity": 0.4, "locked": True, "visible": True}
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        self.open_editor(1440, 900)
+        self._wait_project()
+        got = self.browser.execute_script("""
+            const img = document.querySelector('image[data-bdh-trace]') || [...document.querySelectorAll('image')].find((x) => /media/.test(x.getAttribute('href') || ''));
+            const fill = document.querySelector('#fps-flooring > *');
+            const walls = document.querySelector('#fps-boundaries > *');
+            const after = (a, b) => !!(a && b && (b.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING));
+            return {img: !!img, fill: !!fill, walls: !!walls, layer: img && img.closest('g[id^=fps-]') && img.closest('g[id^=fps-]').id,
+                    overFill: after(img, fill), underWalls: after(walls, img),
+                    pe: img && getComputedStyle(img).pointerEvents};""")
+        self.assertTrue(got["img"] and got["fill"] and got["walls"], got)
+        self.assertTrue(got["overFill"], "the trace photo is under the room fills: %r" % got)
+        self.assertTrue(got["underWalls"], "the trace photo covers the walls: %r" % got)
+        self.assertEqual(got["pe"], "none", got)
+        self._shot("b4-trace-over-rooms-1440.png")
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""

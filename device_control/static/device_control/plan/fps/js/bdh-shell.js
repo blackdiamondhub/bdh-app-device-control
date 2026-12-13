@@ -134,14 +134,14 @@
     wc: '<rect x="21" y="4" width="16" height="8" rx="1"/><ellipse cx="29" cy="23" rx="8" ry="11"/>',
     basin: '<rect x="8" y="8" width="42" height="16" rx="1"/><ellipse cx="29" cy="16" rx="8" ry="5"/>',
     washer_unit: '<rect x="6" y="8" width="20" height="24" rx="2"/><circle cx="16" cy="20" r="6"/><rect x="32" y="8" width="20" height="24" rx="2"/><circle cx="42" cy="20" r="6"/>',
-    fire_pit: '<rect x="6" y="14" width="46" height="12"/><rect x="10" y="17" width="38" height="6" stroke-dasharray="2 2"/>',
+    fireplace: '<rect x="6" y="14" width="46" height="12"/><rect x="10" y="17" width="38" height="6" stroke-dasharray="2 2"/>',
     bbq: '<rect x="16" y="8" width="26" height="22" rx="3"/><path d="M20 14h18M20 19h18M20 24h18"/>',
     pool: '<rect x="9" y="5" width="40" height="30" rx="8"/><rect x="14" y="10" width="30" height="20" rx="6"/>',
     car: '<rect x="15" y="2" width="28" height="36" rx="6"/><path d="M18 12h22M18 30h22"/>',
   };
   const th = (k) => '<svg class="th" viewBox="0 0 58 40" aria-hidden="true">' + (TH[k] || '') + '</svg>';
   const FURN_CATS = [['all', 'All'], ['living', 'Living'], ['kitchen', 'Kitchen'], ['bed', 'Bed'], ['bath', 'Bath'], ['outdoor', 'Outdoor']];
-  const FURN_LIST = [['sofa', 'living'], ['armchair', 'living'], ['coffee_table', 'living'], ['rug', 'living'], ['fire_pit', 'living'],
+  const FURN_LIST = [['sofa', 'living'], ['armchair', 'living'], ['coffee_table', 'living'], ['rug', 'living'], ['fireplace', 'living'],
     ['dining_table', 'kitchen'], ['island', 'kitchen'], ['counter', 'kitchen'], ['bed', 'bed'], ['desk', 'bed'],
     ['wc', 'bath'], ['basin', 'bath'], ['washer_unit', 'bath'], ['bbq', 'outdoor'], ['pool', 'outdoor'], ['car', 'outdoor']];
 

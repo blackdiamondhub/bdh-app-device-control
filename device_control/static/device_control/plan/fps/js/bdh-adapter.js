@@ -71,6 +71,11 @@ window.BDHAdapter = (function () {
   };
   FURN.appliance_generic = 'dishwasher';
   FURN.storage_rack = 'ski_rack';
+  // A fireplace is a long, low box against a wall, at the size the admin
+  // sets; FPS's fire_pit is a round outdoor pit (#35). `fireplace` is a
+  // BDH type added to the library in filterLibrary.
+  FURN.fireplace = 'fireplace';
+  FURN_BACK.fireplace = 'fireplace';
 
   // FPS point items -> BDH device kind.
   const DEVICE_KIND = {
@@ -107,6 +112,11 @@ window.BDHAdapter = (function () {
     for (const [key, t] of Object.entries(lib.types || {})) {
       const [kind, type] = [t.kind, key.split('.').slice(1).join('.')];
       if (kind === 'fixture' || (kind === 'furniture' && FURN[type]) || DEVICE_KIND[key]) types[key] = t;
+    }
+    const pit = types['furniture.fire_pit'];
+    if (pit && !types['furniture.fireplace']) {
+      types['furniture.fireplace'] = Object.assign({}, pit, { label: 'Fireplace', group: 'Living', render: { shape: 'fireplace' },
+        defaults: Object.assign({}, pit.defaults, { w: 5, h: 1.5, rot: 0 }) });
     }
     const used = new Set(Object.values(types).map((t) => t.category).filter(Boolean));
     const categories = Array.isArray(lib.categories) ? lib.categories.filter((c) => used.has(c.id || c)) : lib.categories;

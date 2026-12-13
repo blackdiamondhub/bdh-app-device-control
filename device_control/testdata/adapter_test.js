@@ -517,6 +517,30 @@ function adapterTests(A, doc) {
       check('outside pin: in an indoor room counts as inside', ca('light.in') === 'inside', String(ca('light.in')));
     }
   }
+  // 19. A fireplace is its own type at its own size, not FPS's round fire
+  //     pit (#35), both ways.
+  {
+    const lib = A.filterLibrary({ types: { 'furniture.fire_pit': { label: 'Fire pit', kind: 'furniture', category: 'furniture',
+      render: { shape: 'fire_pit' }, defaults: { w: 4, h: 4, rot: 0 } } }, categories: [] });
+    const t = lib.types['furniture.fireplace'];
+    check('fireplace: in the library', !!t);
+    if (t) {
+      check('fireplace: drawn as a fireplace', t.render.shape === 'fireplace', canon(t.render));
+      check('fireplace: 5 x 1.5 ft by default', t.defaults.w === 5 && t.defaults.h === 1.5, canon(t.defaults));
+    }
+    const m = { schema_version: 1, floors: [{ id: U('Ff'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    p.floors[0].items.push({ id: 'f1', kind: 'furniture', type: 'fireplace', at: [2, 2], room: null, props: { w: 5, h: 1.5, rot: 90 } });
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('fireplace threw: ' + e.message); }
+    const fu = d && d.furniture[0];
+    check('fireplace: saves as a fireplace at its size', !!fu && fu.kind === 'fireplace' && fu.w === 60 && fu.h === 18 && fu.rotation === 90, canon(fu));
+    if (fu) {
+      const back = A.toFps(d).floors[0].items.find((it) => it.kind === 'furniture');
+      check('fireplace: opens as a fireplace', !!back && back.type === 'fireplace' && back.props.w === 5 && back.props.h === 1.5, canon(back));
+    }
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {
