@@ -428,6 +428,76 @@ function adapterTests(A, doc) {
     for (const f of P.floors) for (const it of f.items) if (it.props && it.props.bdh && it.props.bdh.device === dev) it.props.bdh.floor = upper;
     const moved = save(P, clone(doc)).devices.find((x) => x.entity_id === 'light.fresh_lamp');
     check('home floor: an explicit change moves it', moved && moved.floor === upper, canon(moved));
+  }
+  // 16. New rooms, doors, windows, furniture and pins in a later session
+  //     get ids of their own (#33). The editor's raw ids ('room_11', 'op1',
+  //     'l1', 'f1') are unique only among what it holds; reopened objects
+  //     come back as UUIDs, so the next session hands the same raw ids out
+  //     again. Within one session the ids hold from save to save.
+  {
+    const allIds = (d) => [].concat(...['floors', 'vertices', 'edges', 'rooms', 'openings', 'furniture', 'devices', 'pins']
+      .map((k) => (d[k] || []).map((x) => x.id)));
+    const twice = (d) => { const seen = new Set(), out = []; for (const id of allIds(d)) { if (seen.has(id)) out.push(id); seen.add(id); } return out; };
+    const addNew = (p, n) => {
+      const f = p.floors[0];
+      const x = 30 + n * 10;
+      f.rooms.push({ id: 'room_11', name: 'Hall ' + n, shape: 'rect', rect: [x, 0, 8, 6], points: null, flooring: 'plain',
+        flooringOptions: {}, outdoor: false });
+      f.openings.push({ id: 'op1', type: 'door', room: 'room_11', wall: 's', edge: 2, at: x + 2, w: 2.75 });
+      f.openings.push({ id: 'op2', type: 'window', room: 'room_11', wall: 'n', edge: 0, at: x + 2, w: 3 });
+      f.items.push({ id: 'l1', kind: 'fixture', type: 'spot', at: [x + 4, 3], room: null, entity: 'light.hall_' + n, name: 'Hall ' + n, props: {} });
+      f.items.push({ id: 'f1', kind: 'furniture', type: 'sofa', at: [x + 1, 1], room: null, props: { w: 3, h: 2, rot: 0 } });
+    };
+    const session = () => { if (A._test.newSession) A._test.newSession(); };
+    session();
+    const p1 = A.toFps(clone(doc));
+    addNew(p1, 1);
+    let s1;
+    try { s1 = save(p1, clone(doc)); } catch (e) { fails.push('sessions: first save threw: ' + e.message); }
+    if (s1) {
+      check('sessions: first session has no id twice', !twice(s1).length, canon(twice(s1)));
+      // The same session's next autosave keeps the new objects' ids.
+      const again = save(p1, clone(s1));
+      check('sessions: ids hold within a session', canon(again) === canon(s1), firstDiff(again, s1));
+      session();   // close the editor and open it again
+      const p2 = A.toFps(clone(s1));
+      addNew(p2, 2);
+      let s2;
+      try { s2 = save(p2, clone(s1)); } catch (e) { fails.push('sessions: second save threw: ' + e.message); }
+      if (s2) {
+        check('sessions: second session has no id twice', !twice(s2).length, canon(twice(s2)));
+        check('sessions: both halls saved', s2.rooms.filter((r) => /^Hall /.test(r.name)).length === 2, canon(s2.rooms.map((r) => r.name)));
+        check('sessions: every door and window saved', s2.openings.length === doc.openings.length + 4, String(s2.openings.length));
+        check('sessions: both lights saved as their own devices',
+          new Set(s2.devices.filter((d) => /^light\.hall_/.test(d.entity_id)).map((d) => d.id)).size === 2);
+      }
+    }
+  }
+  // 17. Wall letters on an L-shaped room come from the room's inside, not
+  //     its bounding box (#27): the top of the low arm is a north wall and
+  //     the step up from it a west wall. Both windings agree.
+  {
+    const L = [[26, 35.5], [30.5, 35.5], [30.5, 31], [40, 31], [40, 42.5], [26, 42.5]];
+    const want = ['n', 'w', 'n', 'e', 's', 'w'];
+    const got = A.fpsEdges(L).map((e) => e.wall);
+    check('L walls: lettered from inside', canon(got) === canon(want), canon(got));
+    const rev = A.fpsEdges(L.slice().reverse()).map((e) => e.wall);
+    const wantRev = want.slice().reverse();   // edge i of the reversed outline is edge n-2-i, reversed
+    wantRev.push(wantRev.shift());
+    check('L walls: same letters wound the other way', canon(rev) === canon(wantRev), canon(rev));
+    // A door on the long south wall (edge 4) saves onto that wall.
+    const m = { schema_version: 1, floors: [{ id: U('Lf'), name: 'L', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    p.floors[0].rooms.push({ id: 'entry', name: 'Entry', shape: 'poly', rect: null, points: L.map((q) => q.slice()), flooring: 'plain', outdoor: false });
+    p.floors[0].openings.push({ id: 'op1', type: 'door', room: 'entry', wall: 's', edge: 4, at: 35.5, w: 2.75 });
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('L door threw: ' + e.message); }
+    if (d) {
+      const o = d.openings[0], e = d.edges.find((x) => x.id === o.edge);
+      const ys = e ? [e.v1, e.v2].map((v) => d.vertices.find((x) => x.id === v).y) : [];
+      check('L door: on the long south wall', ys.length === 2 && ys.every((y) => y === 42.5 * 12), canon(ys));
+    }
   }  // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {

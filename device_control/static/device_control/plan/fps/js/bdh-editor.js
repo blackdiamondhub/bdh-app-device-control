@@ -662,9 +662,14 @@
     const edges = BDHAdapter.fpsEdges(pts);
     if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== edges.length) room.bdh.sides = edges.map(() => 'wall');
     bd.append(hr());
+    const letters = edges.map((e) => e.wall);
     edges.forEach((e, i) => {
       const shared = BDHAdapter.sharedSides(floor, room, i);
-      const label = (WALL_NAME[e.wall] || 'Side ' + (i + 1)) + ' wall';
+      // An L-shaped room has two walls facing each way: their lengths tell
+      // them apart (#27).
+      const twin = e.wall && letters.filter((x) => x === e.wall).length > 1;
+      const label = (WALL_NAME[e.wall] || 'Side ' + (i + 1)) + ' wall' +
+        (twin ? ' \u00b7 ' + fmtFt(Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1])) : '');
       const l = h('div', { class: 'lbl' }, label);
       if (shared.length) l.append(' \u00b7 shared with ', h('b', { style: 'color:var(--text);font-weight:normal' }, shared.map((s) => s.room.name).join(', ')));
       const cur = room.bdh.sides[i];

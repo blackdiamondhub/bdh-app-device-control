@@ -436,9 +436,10 @@
         const srcPts = room.points;
         if (srcPts && srcPts.length) {
           const p1 = srcPts[(src - 1 + srcPts.length) % srcPts.length], p2 = srcPts[src];
+          /* BDH: by the chord's inward side, like a straight wall (below). */
           if (p1 && p2) {
-            if (Math.abs(p1[1] - p2[1]) < 1e-6) wall = Math.abs(p1[1] - box[1]) < 1e-6 ? 'n' : 's';
-            else if (Math.abs(p1[0] - p2[0]) < 1e-6) wall = Math.abs(p1[0] - box[0]) < 1e-6 ? 'w' : 'e';
+            if (Math.abs(p1[1] - p2[1]) < 1e-6) wall = (p2[0] - p1[0]) * winding > 0 ? 'n' : 's';
+            else if (Math.abs(p1[0] - p2[0]) < 1e-6) wall = -(p2[1] - p1[1]) * winding > 0 ? 'w' : 'e';
           }
         }
         const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -446,9 +447,11 @@
           horizontal: false, fixed: null, lo: 0, hi: segLen, inward });
         continue;
       }
-      const wall = horizontal
-        ? (Math.abs(a[1] - box[1]) < 1e-6 ? 'n' : 's')
-        : (Math.abs(a[0] - box[0]) < 1e-6 ? 'w' : 'e');
+      /* BDH: the letter is the side of the room the wall is on, from its
+       * inward normal, not from the bounding box: on an L-shaped room the
+       * top of the low arm is not on the box's top, yet it is a north wall
+       * (issue #27). For a rectangle the two agree. */
+      const wall = horizontal ? (inward[1] > 0 ? 'n' : 's') : (inward[0] > 0 ? 'w' : 'e');
       const lo = horizontal ? Math.min(a[0], b[0]) : Math.min(a[1], b[1]);
       const hi = horizontal ? Math.max(a[0], b[0]) : Math.max(a[1], b[1]);
       const fixed = horizontal ? a[1] : a[0];

@@ -30,7 +30,21 @@ window.BDHAdapter = (function () {
     }
     return out.slice(0, 8) + '-' + out.slice(8, 12) + '-4' + out.slice(13, 16) + '-a' + out.slice(17, 20) + '-' + out.slice(20, 32);
   }
-  const idFor = (raw, scope) => (UUID_RE.test(String(raw)) ? String(raw) : uuidFrom(scope + ':' + raw));
+  // New objects get short raw ids from the editor ('room_11', 'op1', 'l2'),
+  // unique only among what the editor holds now. Every reopened object comes
+  // back with its UUID, so a later session hands out the same raw ids again;
+  // hashed alone they gave the UUIDs an earlier session's objects still have
+  // and the save was refused as "used twice" (issue #33). A salt per page
+  // keeps an id stable across the autosaves of one session and apart from
+  // every other session's.
+  const randomSalt = () => {
+    const c = typeof globalThis !== 'undefined' && globalThis.crypto;
+    if (c && c.getRandomValues) return Array.from(c.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('');
+    return [0, 0, 0, 0].map(() => Math.floor(Math.random() * 0x100000000).toString(16)).join('');
+  };
+  let SALT = randomSalt();
+  const salted = (s) => uuidFrom(SALT + ':' + s);
+  const idFor = (raw, scope) => (UUID_RE.test(String(raw)) ? String(raw) : salted(scope + ':' + raw));
 
   /* ---------- type tables ---------- */
 
@@ -156,16 +170,20 @@ window.BDHAdapter = (function () {
     return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
   }
 
-  // FPS's own edge description (mirrors plan-scene.js roomEdgesOf).
+  // FPS's own edge description (mirrors plan-scene.js roomEdgesOf). The
+  // letter is the side of the room the wall is on, from the room's inside
+  // (issue #27): on an L-shaped room the top of the low arm is a north wall
+  // and the step up from it a west wall, though neither is on the bounding
+  // box's top or left.
   function fpsEdges(pts) {
-    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
-    const box = [Math.min(...xs), Math.min(...ys)];
+    const winding = signedArea(pts) < 0 ? -1 : 1;
     return pts.map((a, i) => {
       const b = pts[(i + 1) % pts.length];
       const horizontal = Math.abs(a[1] - b[1]) < 1e-6, vertical = Math.abs(a[0] - b[0]) < 1e-6;
       let wall = null;
-      if (horizontal) wall = Math.abs(a[1] - box[1]) < 1e-6 ? 'n' : 's';
-      else if (vertical) wall = Math.abs(a[0] - box[0]) < 1e-6 ? 'w' : 'e';
+      // Inward normal (screen y grows down): (-dy, dx) * winding.
+      if (horizontal) wall = (b[0] - a[0]) * winding > 0 ? 'n' : 's';
+      else if (vertical) wall = -(b[1] - a[1]) * winding > 0 ? 'w' : 'e';
       return { a, b, index: i, wall, horizontal, diagonal: !horizontal && !vertical };
     });
   }
@@ -657,7 +675,13 @@ window.BDHAdapter = (function () {
           out.pins.push(pin);
           continue;
         }
-        const did = bdh.device && UUID_RE.test(bdh.device) && !devicesSeen.has(bdh.device) ? bdh.device : uuidFrom(fid + ':d:' + it.id);
+        let did = bdh.device && UUID_RE.test(bdh.device) && !devicesSeen.has(bdh.device) ? bdh.device : null;
+        for (let n = 0; !did || devicesSeen.has(did); n++) {
+          // A pin with no device of its own: salted like any new id, so a
+          // pin raw id reused in a later session can't take an earlier
+          // session's device id (#33).
+          did = UUID_RE.test(String(it.id)) && !n ? uuidFrom(fid + ':d:' + it.id) : salted(fid + ':d:' + it.id + (n ? ':' + n : ''));
+        }
         devicesSeen.add(did);
         const old = prevDevice.get(did) || {};
         const room = roomOut.find((x) => inPoly(it.at, fpsPoints(x.r)));
@@ -860,7 +884,7 @@ window.BDHAdapter = (function () {
     const kept = [];
     for (const [id, d] of was) {
       if (now.has(id) || loose.has(id) || !d.entity_id || !d.b.in_more_controls || d.b.hidden) continue;
-      const lid = UUID_RE.test(id) ? id : uuidFrom('loose:' + id);
+      const lid = UUID_RE.test(id) ? id : salted('loose:' + id);
       if (loose.has(lid)) continue;
       after.bdhLoose = after.bdhLoose || [];
       after.bdhLoose.push({ id: lid, kind: d.kind, entity_id: d.entity_id, label: d.label,
@@ -935,5 +959,5 @@ window.BDHAdapter = (function () {
   return { toFps, fromFps, filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff, keepMoreControls,
     sideBoundaries, sharedSides, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
     loopProblem, roomLoops, checkRoom,
-    _test: { dropCollinear, fpsEdges, signedArea } };
+    _test: { dropCollinear, fpsEdges, signedArea, newSession: () => { SALT = randomSalt(); } } };
 }());

@@ -4999,6 +4999,115 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(s["undo"], s1["undo"], s)
         self._key("Escape", "Escape", 27)
 
+    # ----- floor plan editor issues found drawing a real floor (#27-#38) -----
+
+    L_ENTRY = ("Entry", [(26, 35.5), (30.5, 35.5), (30.5, 31), (40, 31), (40, 42.5), (26, 42.5)])
+    L_WALLS = {((26, 35.5), (30.5, 35.5)): "n", ((30.5, 31), (30.5, 35.5)): "w", ((30.5, 31), (40, 31)): "n",
+               ((40, 31), (40, 42.5)): "e", ((26, 42.5), (40, 42.5)): "s", ((26, 35.5), (26, 42.5)): "w"}
+
+    def _settled_or_why(self, timeout=10):
+        try:
+            self._settled(timeout)
+        except Exception:
+            self.fail("the draft didn't save: %r" % self._save_state())
+
+    def _place_opening(self, x, y, kind="door"):
+        """Arm a door or window from the palette's state and tap the wall at
+        (x, y) ft."""
+        self.browser.execute_script("Store.select(null); Store.S.openingType = arguments[0]; Store.setTool('aperture')", kind)
+        time.sleep(0.2)
+        p = self._poly_pt(x, y)
+        self._mouse("mouseMoved", p["x"], p["y"], 0)
+        self._click(p["x"], p["y"])
+        time.sleep(0.4)
+        self.browser.execute_script("Store.setTool('select')")
+
+    def test_wall_letters_and_doors_on_an_l_shaped_room(self):
+        """#27: the notched side of an L-shaped room was lettered from the
+        bounding box, so its top read "South wall" and its step "East wall".
+        #30: a door tapped onto the long south wall was stored by letter only
+        and landed on the short south-facing step, off any wall, and every
+        save after it was refused. Each side is lettered from the room's
+        inside, and a door goes on the edge that was tapped and saves."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        walls = b.execute_script("""
+            const r = Store.floor().rooms[0];
+            return PlanScene.roomEdges(r).map((e) => [e.a, e.b, e.wall]);""")
+        got = {tuple(sorted((tuple(a), tuple(bb)))): w for a, bb, w in walls}
+        self.assertEqual(got, self.L_WALLS)
+        b.execute_script("Store.select('room', Store.floor().rooms[0].id)")
+        time.sleep(0.3)
+        labels = b.execute_script(
+            "return [...document.querySelectorAll('.lbl')].map((l) => l.textContent).filter((t) => / wall/.test(t))")
+        names = sorted(t.split(" wall")[0] for t in labels)
+        self.assertEqual(names, ["East", "North", "North", "South", "West", "West"], labels)
+        self._shot("b4-1920-l-room-walls.png")
+        # The long south wall at x = 36.9 ft, then a window on the step's top.
+        self._place_opening(36.9, 42.5, "door")
+        self._place_opening(28, 35.5, "window")
+        ops = b.execute_script("""
+            const f = Store.floor(), r = f.rooms[0];
+            return (f.openings || []).map((o) => { const e = PlanScene.openingEdgeOf(r, o);
+              return {type: o.type, edge: o.edge, a: e && e.a, b: e && e.b, at: o.at, w: o.w}; });""")
+        self.assertEqual(len(ops), 2, ops)
+        door = next(o for o in ops if o["type"] == "door")
+        self.assertEqual((door["a"][1], door["b"][1]), (42.5, 42.5), "the door isn't on the long south wall: %r" % ops)
+        self.assertLessEqual(door["at"], 36.9, ops)
+        self.assertGreaterEqual(door["at"] + door["w"], 36.9, ops)
+        win = next(o for o in ops if o["type"] == "window")
+        self.assertEqual((win["a"][1], win["b"][1]), (35.5, 35.5), "the window isn't on the step's top: %r" % ops)
+        self._settled_or_why()
+        saved = store.draft().doc
+        schema.validate(saved, lambda _m: True)
+        vy = {v["id"]: v["y"] for v in saved["vertices"]}
+        ey = {e["id"]: {vy[e["v1"]], vy[e["v2"]]} for e in saved["edges"]}
+        by_kind = {o["kind"]: ey[o["edge"]] for o in saved["openings"]}
+        self.assertEqual(by_kind, {"door": {510}, "window": {426}}, saved["openings"])
+        self._shot("b4-1920-l-room-door.png")
+
+    def test_rooms_and_doors_added_after_reopening_save(self):
+        """#33: new rooms, doors and windows got ids that were unique only
+        within one editing session, so after reopening the editor the next
+        ones repeated an earlier session's ids and the draft stopped saving
+        ("... is used twice"). Two sessions, each adding a room and a door
+        the way the admin does; both save, with no id used twice."""
+        doc = self.rooms_doc([("Den", 0, 0, 10, 10), ("Far", 30, 0, 10, 10)])
+        d = store.ensure_draft()
+        store.save_draft(doc, d.revision)
+        b = self.browser
+        for session, (x0, delete_den) in enumerate(((14, False), (1, True)), 1):
+            with self.subTest(session=session):
+                self.open_editor(1440, 900)
+                self._wait_project()
+                self._settled()
+                if delete_den:
+                    # Back to two rooms, so the next one is auto-named (and
+                    # given the raw id) the first session's room had.
+                    b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === 'Den').id);"
+                                     "Canvas.deleteSelected()")
+                    time.sleep(0.3)
+                b.execute_script("Store.select(null); Store.setTool('rect')")
+                time.sleep(0.2)
+                p = self._poly_pt(x0, 2)
+                px = b.execute_script("return Canvas.screenOf(1, 0).x - Canvas.screenOf(0, 0).x")
+                self._drag(p, [(8 * px, 6 * px)])
+                b.execute_script("Store.setTool('select')")
+                names = b.execute_script("return Store.floor().rooms.map((r) => r.name)")
+                self.assertEqual(len(names), 3, names)
+                self.assertEqual(names[-1], "Room 3", names)
+                self._place_opening(x0 + 4, 8, "door")
+                self._place_opening(x0 + 4, 2, "window")
+                self._settled_or_why()
+                saved = store.draft().doc
+                schema.validate(saved, lambda _m: True)
+                self.assertEqual(len(saved["rooms"]), 3, saved["rooms"])
+                self.assertEqual(len(saved["openings"]), 2 * session, saved["openings"])
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""
