@@ -847,6 +847,39 @@ function adapterTests(A, doc) {
     try { save(p, clone(m)); } catch (e) { msg = e.message; }
     check('shared corner: a door across the join is refused', /crosses a corner where another room meets the wall/.test(msg), msg || 'saved');
   }
+  // 29. A plan made by this editor always saves again after reopening, even
+  //     with an opening pushed right to the end of its wall (the 1 in edge
+  //     of the server's allowance), and the editor's clamp never allows a
+  //     width the save refuses.
+  for (const win of [120.3, 120.5, 121, 121.4, 121.6, 121.96]) {
+    const m = { schema_version: 1, floors: [{ id: U('Fw' + win), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    if (A._test.newSession) A._test.newSession();
+    const p = A.toFps(clone(m));
+    const pf = p.floors[0];
+    const r = { id: 'room_d', name: 'Den', shape: 'rect', rect: [0.37, 0.21, win / 12, 10], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false };
+    pf.rooms.push(r);
+    const edge = A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === 'n').index;
+    const tag = 'b4 plan ' + win + ' in: ';
+    for (const [name, want] of [['to the end', 3], ['whole wall', 99]]) {
+      const op = { id: 'op_w', type: 'window', room: 'room_d', wall: 'n', edge, at: 0, w: 3 };
+      const s = A.openingSpan(pf, r, op);
+      // The editor's own clamp (bdh-editor setWidth): whole inches, inside
+      // the stretch, pushed to its far end.
+      op.w = Math.min(want, Math.floor(s.len * 12 + 1e-6) / 12);
+      op.at = Math.round((s.hi - op.w) * 10000) / 10000;
+      pf.openings = [op];
+      let d = null;
+      try { d = save(p, clone(m)); } catch (e) { fails.push(tag + name + ': first save threw: ' + e.message); continue; }
+      if (A._test.newSession) A._test.newSession();
+      const q = A.toFps(clone(d));
+      q.floors[0].rooms[0].name = 'Study';
+      let d2 = null;
+      try { d2 = save(q, clone(d)); } catch (e) { fails.push(tag + name + ': reopen + rename threw: ' + e.message); continue; }
+      check(tag + name + ': the opening is kept', canon(d2.openings.map((o) => [o.offset, o.width])) === canon(d.openings.map((o) => [o.offset, o.width])), canon(d2.openings));
+      check(tag + name + ': renamed', d2.rooms[0].name === 'Study', d2.rooms[0].name);
+    }
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {
