@@ -87,9 +87,32 @@
   }
 
   let previewView = null;   // the mounted guest view while previewing
+  // While previewing, everything but the preview and the Edit/Preview switch
+  // is inert: out of the tab order, deaf to clicks and hidden from assistive
+  // tech, so no key or tap reaches the editor under the preview.
+  let inerted = [], focusBack = null;
+  function isolate(keep) {
+    for (const k of keep) {
+      for (let n = k; n && n.parentElement && n !== document.body; n = n.parentElement) {
+        for (const s of n.parentElement.children) {
+          if (s === n || s.inert || keep.some((x) => s.contains(x))) continue;
+          if (/^(SCRIPT|TEMPLATE|DIALOG|STYLE|LINK)$/.test(s.tagName) || s.id === 'toast') continue;
+          s.inert = true;
+          inerted.push(s);
+        }
+      }
+    }
+  }
+  function release() {
+    inerted.forEach((e) => { e.inert = false; });
+    inerted = [];
+  }
   function setPreview(on) {
     if (on) stopDrags();
     if (on && (S().dirty || E().saveStateNow !== 'clean')) { UI().toast('Wait for the draft to save, then preview it.', true); return; }
+    const was = preview;
+    if (on && !was) focusBack = document.activeElement;
+    release();
     preview = on;
     $('bdhModeEdit').setAttribute('aria-pressed', String(!on));
     $('bdhModePreview').setAttribute('aria-pressed', String(on));
@@ -108,11 +131,20 @@
         'data-action-url': r.actionUrl, 'data-floor-off-url': r.floorOffUrl, 'data-csrf': csrfToken(),
         role: 'region', 'aria-label': 'Guest view of your draft' });
       // The banner is a row of its own above the plan, so it never covers a control.
-      ws.append(h('div', { class: 'pvwrap' },
+      const back = btn('pbtn pri', 'edit', 'Back to editing', () => setPreview(false));
+      const wrap = h('div', { class: 'pvwrap' },
         h('div', { class: 'pvbar' }, h('span', { class: 'pvic', html: ic('eye') }), h('span', { class: 'pvtx' }, 'Preview of your draft. Taps work the real devices.'),
-          btn('pbtn pri', 'edit', 'Back to editing', () => setPreview(false))),
-        h('div', { class: 'pvbody' }, plan)));
+          back),
+        h('div', { class: 'pvbody' }, plan));
+      ws.append(wrap);
       previewView = window.BDHPlanView.mount(plan);
+      isolate([wrap, document.querySelector('.xmode')].filter(Boolean));
+      back.focus();
+    } else if (was) {
+      const f = focusBack;
+      focusBack = null;
+      const ok = f && f.isConnected && f !== document.body && !f.closest('[inert]');
+      (ok ? f : $('bdhModePreview')).focus();
     }
     paintUndo();
   }

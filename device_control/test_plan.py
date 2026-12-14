@@ -6200,6 +6200,92 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(store.draft().revision, before[0], "a key in the preview saved the draft")
         self.assertEqual(store.draft().doc, before[1])
 
+    # Elements that can take focus, minus the editor's hidden FPS wiring.
+    FOCUSABLE_JS = """
+        return [...document.querySelectorAll('button, a[href], input, select, textarea, [tabindex], [contenteditable=true]')]
+          .filter((e) => !e.closest('[hidden], [aria-hidden=true]') && !e.disabled && e.getClientRects().length);"""
+    FOCUS_AT_JS = """
+        const a = document.activeElement;
+        if (!a || a === document.body) return {where: 'body'};
+        const where = a.closest('.pvwrap') ? 'preview' : a.closest('.xmode') ? 'switch' : 'editor';
+        return {where, what: a.tagName + '#' + a.id + '.' + a.className + ' ' + (a.textContent || '').trim().slice(0, 30)};"""
+
+    def test_tab_never_reaches_the_editor_under_the_preview(self):
+        """Reviewer (b5): in Preview the editor under it stayed in the tab
+        order, so Tab then Enter on the hidden "Delete room" deleted the
+        selected room and autosaved. In Preview the editor is inert; focus
+        starts on Back to editing, cycles only through the preview (and the
+        Edit/Preview switch), and goes back where it was afterwards."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+        ha = FakeHA({"light.great_room": on(brightness=128, **DIMMABLE), "light.den": {"state": "off", "attributes": {}}})
+        called = patch("device_control.plan_views.call_service", return_value=(True, None)).start()
+        self.addCleanup(patch.stopall)
+        patch("device_control.plan_views.get_entity_states", side_effect=ha).start()
+        self._open_with_ha(self._preview_doc(), [], 1920, 1080)
+        b = self.browser
+        b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id)")
+        self._until("return !Store.S.dirty && BDHEditor.saveStateNow === 'clean'")
+        before = (store.draft().revision, copy.deepcopy(store.draft().doc))
+        geo = "return JSON.stringify([Store.S.selection, Store.floor().rooms.map((r) => PlanScene.roomPoints(r))])"
+        geo0 = b.execute_script(geo)
+        delete = b.execute_script(
+            "return [...document.querySelectorAll('#inspector button')].find((e) => e.textContent.includes('Delete room'))")
+        self.assertIsNotNone(delete, "the selected room's inspector has no Delete room button")
+        b.execute_script("arguments[0].focus()", delete)
+        outside = b.execute_script(self.FOCUSABLE_JS)
+        self.assertIn(delete, outside)
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 2, timeout=15)
+        self.assertEqual(b.execute_script("return document.activeElement.textContent.trim()"), "Back to editing",
+                         "focus didn't move to the preview")
+        # Native Tab and Shift+Tab, twice round: focus stays in the preview and the switch.
+        seen = []
+        for keys in ([Keys.TAB], [Keys.SHIFT, Keys.TAB]):
+            for _ in range(40):
+                if len(keys) == 1:
+                    ActionChains(b).send_keys(Keys.TAB).perform()
+                else:
+                    ActionChains(b).key_down(Keys.SHIFT).send_keys(Keys.TAB).key_up(Keys.SHIFT).perform()
+                at = b.execute_script(self.FOCUS_AT_JS)
+                seen.append(at)
+                self.assertNotEqual(at["where"], "editor", "Tab reached the editor under the preview: %r" % at)
+        self.assertTrue(any(a["where"] == "preview" and "dcp" in a["what"] for a in seen),
+                        "Tab never reached the preview's own controls: %r" % seen[:10])
+        # Everything that was focusable in the editor: it can't take focus
+        # now, and Enter or Space where focus lands does nothing to the draft.
+        for el in outside:
+            if b.execute_script("return !!arguments[0].closest('.xmode, .pvwrap')", el):
+                continue
+            b.execute_script("document.activeElement && document.activeElement.blur(); arguments[0].focus()", el)
+            at = b.execute_script(self.FOCUS_AT_JS)
+            self.assertNotEqual(at["where"], "editor", "an editor control took focus in Preview: %r" % at)
+            if at["where"] == "body":
+                ActionChains(b).send_keys(Keys.ENTER, Keys.SPACE, Keys.DELETE).perform()
+        # A real click on the covered Delete room lands on the preview, not on it.
+        hit = b.execute_script("""
+            const r = arguments[0].getBoundingClientRect();
+            const e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return !e || !!e.closest('.pvwrap');""", delete)
+        self.assertTrue(hit, "the Delete room button is still under the pointer in Preview")
+        time.sleep(2.5)   # longer than the autosave debounce
+        self.assertTrue(b.execute_script("return !!document.querySelector('.pvwrap')"), "the preview closed")
+        self.assertEqual(b.execute_script(geo), geo0, "a key in Preview edited the draft behind it")
+        self.assertFalse(b.execute_script("return Store.S.dirty"))
+        self.assertEqual(store.draft().revision, before[0], "a key in Preview saved the draft")
+        self.assertEqual(store.draft().doc, before[1])
+        called.assert_not_called()
+        # Back to editing with the keyboard: the editor is live again and focus is back.
+        b.execute_script("document.querySelector('.pvbar button').focus()")
+        ActionChains(b).send_keys(Keys.ENTER).perform()
+        self._until("return !document.querySelector('.pvwrap')")
+        self.assertEqual(b.execute_script("return document.querySelectorAll('[inert]').length"), 0)
+        self.assertTrue(b.execute_script("return document.activeElement === arguments[0]", delete),
+                        "focus didn't go back after Back to editing: %r" % b.execute_script(self.FOCUS_AT_JS))
+        ActionChains(b).key_down(Keys.SHIFT).send_keys(Keys.TAB).key_up(Keys.SHIFT).perform()
+        self.assertEqual(b.execute_script(self.FOCUS_AT_JS)["where"], "editor", "the editor stayed out of the tab order")
+        self.assertEqual(store.draft().revision, before[0])
+
     def test_a_late_reply_after_back_to_editing_does_nothing(self):
         """Reviewer (b5): an action still out when the preview closed toasted
         its failure in the editor and could reload a plan nobody shows."""
