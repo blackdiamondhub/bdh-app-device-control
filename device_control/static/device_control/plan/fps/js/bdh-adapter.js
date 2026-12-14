@@ -657,27 +657,30 @@ window.BDHAdapter = (function () {
         const cIn = [c[0] * IN, c[1] * IN];
         const side = ro.sides[fe.index] || [];
         let hit = null;
+        // In inches against the walls just built, with the server's own
+        // rule (plan/schema.py: a whole-inch offset on the wall, and up to
+        // 1 in over either end): rounded feet never decide here (reviewer:
+        // a b3 window 1 in past a 121 in wall was refused after reopening).
         for (const s of side) {
-          const dx = s.to.x - s.from.x, dy = s.to.y - s.from.y, ll = dx * dx + dy * dy || 1;
-          const t = ((cIn[0] - s.from.x) * dx + (cIn[1] - s.from.y) * dy) / ll;
-          if (t >= -1e-6 && t <= 1 + 1e-6) { hit = s; break; }
+          const dx = s.to.x - s.from.x, dy = s.to.y - s.from.y, l = Math.hypot(dx, dy) || 1;
+          const along = Math.round(((cIn[0] - s.from.x) * dx + (cIn[1] - s.from.y) * dy) / l);
+          if (along >= 0 && along <= l) { hit = s; break; }
         }
         if (!hit) throw new Problem(`A door or window in "${roomName}" is no longer on its wall. Undo the last change, or move the door or window back onto the wall.`);
-        // The stretch the editor clamps widths to (openingSpan, the same
-        // cuts as the walls built above): an opening past it is refused
-        // here with the editor's own numbers, so the two can't disagree.
-        const span = openingSpan(pf, ro.r, op);
-        const at0 = Number(op.at) || 0;
-        if (span && (at0 < span.lo - 1 / IN || at0 + w > span.hi + 1 / IN)) {
-          throw new Problem(`A door or window in "${roomName}" crosses a corner where another room meets the wall. Move it along the wall a little.`);
-        }
         const e = hit.e, v1 = vById.get(e.v1), v2 = vById.get(e.v2);
         const L = Math.hypot(v2.x - v1.x, v2.y - v1.y);
         const ux = (v2.x - v1.x) / L, uy = (v2.y - v1.y) / L;
-        const offset = Math.round((cIn[0] - v1.x) * ux + (cIn[1] - v1.y) * uy);
+        const offset = Math.max(0, Math.min(Math.round(L), Math.round((cIn[0] - v1.x) * ux + (cIn[1] - v1.y) * uy)));
         const width = Math.max(1, Math.round(w * IN));
-        if (offset - width / 2 < -1 || offset + width / 2 > L + 1) {
-          throw new Problem(`A door or window in "${ro.r.name || 'a room'}" crosses a corner where another room meets the wall. Move it along the wall a little.`);
+        const overStart = offset - width / 2 < -1, overEnd = offset + width / 2 > L + 1;
+        if (overStart || overEnd) {
+          // "Another room" only when the corner it runs past is another
+          // room's corner in the middle of this room's side.
+          const own = (rooms.find((x) => x.r === ro.r) || { vs: [] }).vs;
+          const shared = [overStart && v1, overEnd && v2].some((v) => v && !own.includes(v) && rooms.some((x) => x.r !== ro.r && x.vs.includes(v)));
+          throw new Problem(shared
+            ? `A door or window in "${roomName}" crosses a corner where another room meets the wall. Move it along the wall a little.`
+            : `A door or window in "${roomName}" runs past the end of its wall. Make it narrower or move it along the wall.`);
         }
         const oid = idFor(op.id, fid + ':op');
         const old = prevOpening.get(oid);

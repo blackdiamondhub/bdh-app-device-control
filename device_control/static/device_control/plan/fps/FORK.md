@@ -142,8 +142,10 @@ and that this list and the manifest agree.
   in `bdh.splits` with the side's ends, and rides with the side
   (`splitPoints`); one at another room's corner isn't kept, since a save
   cuts at every room's corners wherever they are. `openingSpan` (the
-  editor's width clamp) and the save cut at the same points, and the save
-  checks each opening against `openingSpan`. New ids carry a per-session
+  editor's width clamp) and the save cut at the same points. The save
+  checks each opening in whole inches against the walls it built, with the
+  server's 1 in allowance, and says "another room" only when the corner it
+  crosses is another room's. New ids carry a per-session
   salt, so ids reused by the editor in a later session never collide with
   saved ones.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
