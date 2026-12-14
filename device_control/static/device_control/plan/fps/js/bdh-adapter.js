@@ -653,14 +653,6 @@ window.BDHAdapter = (function () {
         const roomName = ro.r.name || 'a room';
         if (!fe) throw new Problem(`A door or window in "${roomName}" is on a wall the room no longer has. Undo the last change, or delete the door or window and add it again.`);
         const w = Number(op.w) || 2.5;
-        // The stretch the editor clamps widths to (openingSpan, the same
-        // cuts as the walls built above): an opening past it is refused
-        // here with the editor's own numbers, so the two can't disagree.
-        const span = openingSpan(pf, ro.r, op);
-        const at0 = Number(op.at) || 0;
-        if (span && (at0 < span.lo - 1 / IN || at0 + w > span.hi + 1 / IN)) {
-          throw new Problem(`A door or window in "${roomName}" crosses a corner where another room meets the wall. Move it along the wall a little.`);
-        }
         const c = fpsPointOn(fe, (Number(op.at) || 0) + w / 2);
         const cIn = [c[0] * IN, c[1] * IN];
         const side = ro.sides[fe.index] || [];
@@ -671,6 +663,14 @@ window.BDHAdapter = (function () {
           if (t >= -1e-6 && t <= 1 + 1e-6) { hit = s; break; }
         }
         if (!hit) throw new Problem(`A door or window in "${roomName}" is no longer on its wall. Undo the last change, or move the door or window back onto the wall.`);
+        // The stretch the editor clamps widths to (openingSpan, the same
+        // cuts as the walls built above): an opening past it is refused
+        // here with the editor's own numbers, so the two can't disagree.
+        const span = openingSpan(pf, ro.r, op);
+        const at0 = Number(op.at) || 0;
+        if (span && (at0 < span.lo - 1 / IN || at0 + w > span.hi + 1 / IN)) {
+          throw new Problem(`A door or window in "${roomName}" crosses a corner where another room meets the wall. Move it along the wall a little.`);
+        }
         const e = hit.e, v1 = vById.get(e.v1), v2 = vById.get(e.v2);
         const L = Math.hypot(v2.x - v1.x, v2.y - v1.y);
         const ux = (v2.x - v1.x) / L, uy = (v2.y - v1.y) / L;
