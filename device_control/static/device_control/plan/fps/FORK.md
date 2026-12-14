@@ -96,16 +96,22 @@ and that this list and the manifest agree.
   floor, at no more than 2x, in the part of the pane the tablet's floating
   palette and inspector leave uncovered (however narrow, at whatever zoom
   that takes), and every floor
-  switch fits.
+  switch fits. A rectangle shows its width and depth next to the pointer
+  while it is dragged out, with a dark outline so it reads over a trace
+  photo. A new door or window takes the type's default
+  width from `filterBoundaries` (real sizes, whole inches).
 - `js/panels-extra.js`, `js/notes-ui.js`: BDH dialogs instead of the native
   `confirm()`.
-- `js/plan-scene.js`: the trace photo under the plan, no daylight fill in the
+- `js/plan-scene.js`: the trace photo in a layer of its own over the room
+  floors and under the walls, so rooms drawn on it don't hide it, no daylight fill in the
   editor, mirrored furniture, BDH device pins in place of FPS markers,
   labels and pins a fixed size on screen, an overlay layer for the
   wall-screen marker, a frame (`frameOf`) that grows to take in rooms,
   items, the wall screen and the trace photo moved above or left of the
   origin instead of clipping them, or takes the editor's board outright
-  (`opts.board`), and a grid over that whole board (`opts.grid.major`).
+  (`opts.board`), a grid over that whole board (`opts.grid.major`), and,
+  while a trace photo is shown, a dark outline (`bdh-mark-halo`) under each
+  door leaf, swing and window mark.
 - `js/store.js` (from `app/public/js/`): `mutate()` keeps a More controls
   device in More controls when its last pin or window is deleted
   (`BDHAdapter.keepMoreControls`). `beforeChange` hooks run before any
@@ -128,7 +134,20 @@ and that this list and the manifest agree.
   the doors and windows a BDH plan can hold (`filterLibrary`,
   `filterBoundaries`). A door or window it can't place on a wall is
   refused with a message, never dropped. `checkRoom` runs the conversion
-  and the server's outline rule for the editor.
+  and the server's outline rule for the editor. A room side's wall kind is
+  one value (`bdh.sides`) or, when it is in pieces of different kinds,
+  `bdh.parts` along it; `sidePieces` cuts a side where each neighbour's
+  shared stretch starts and ends, and `setSideKind` sets a stretch on both
+  rooms. A corner in the middle of a side that is no room's corner is kept
+  in `bdh.splits` with the side's ends, and rides with the side
+  (`splitPoints`); one at another room's corner isn't kept, since a save
+  cuts at every room's corners wherever they are. `openingSpan` (the
+  editor's width clamp) and the save cut at the same points. The save
+  checks each opening in whole inches against the walls it built, with the
+  server's 1 in allowance, and says "another room" only when the corner it
+  crosses is another room's. New ids carry a per-session
+  salt, so ids reused by the editor in a later session never collide with
+  saved ones.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
   progress is finished first), device fields, icon picker, the "retrying"
   save status, and a Close that asks while any edit is unacknowledged.

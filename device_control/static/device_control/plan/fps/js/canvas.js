@@ -643,11 +643,12 @@ window.Canvas = (function () {
     if (S.selection.kind === 'opening') {
       const floor = Store.floor();
       const room = (floor.rooms || []).find((r) => r.id === sel.room);
-      const edge = room && PlanScene.roomEdges(room).find((e) => e.wall === sel.wall);
+      /* BDH: the opening's own edge (by index), not the first with its letter. */
+      const edge = room && PlanScene.openingEdgeOf(room, sel);
       if (edge) {
         const at = sel.at || 0, w = sel.w || 2.5;
-        const a = edge.horizontal ? [at, edge.fixed] : [edge.fixed, at];
-        const b = edge.horizontal ? [at + w, edge.fixed] : [edge.fixed, at + w];
+        const a = PlanScene.pointOn(edge, at);
+        const b = PlanScene.pointOn(edge, at + w);
         ov.appendChild(el('line', {
           x1: P.X(a[0]), y1: P.Y(a[1]), x2: P.X(b[0]), y2: P.Y(b[1]),
           stroke: 'var(--accent)', 'stroke-width': 8, opacity: 0.5, 'stroke-linecap': 'round',
@@ -1123,18 +1124,10 @@ window.Canvas = (function () {
   /* ---------- nearest wall edge (for the opening tool) ---------- */
 
   function roomEdges(room) {
-    const pts = PlanScene.roomPoints(room);
-    const box = PlanScene.roomBBox(room);
-    const out = [];
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[i], b = pts[(i + 1) % pts.length];
-      const horizontal = Math.abs(a[1] - b[1]) < 1e-6;
-      let wall;
-      if (horizontal) wall = Math.abs(a[1] - box[1]) < 1e-6 ? 'n' : 's';
-      else wall = Math.abs(a[0] - box[0]) < 1e-6 ? 'w' : 'e';
-      out.push({ a, b, horizontal, wall });
-    }
-    return out;
+    /* BDH: the scene's own edges (index, letter from the inward side,
+     * diagonal flag), so an opening is placed on the edge that was hit and
+     * named the way the inspector names it (issues #27, #30). */
+    return PlanScene.roomEdges ? PlanScene.roomEdges(room) : [];
   }
 
   function nearestEdge(ft, maxFt) {
@@ -1791,7 +1784,18 @@ window.Canvas = (function () {
     if (drag.mode === 'rect') {
       const x = Math.min(drag.from.x, ft.x), y = Math.min(drag.from.y, ft.y);
       const w = Math.abs(ft.x - drag.from.x), h = Math.abs(ft.y - drag.from.y);
-      ghost(el('rect', { x: P.X(x), y: P.Y(y), width: P.S(w), height: P.S(h), class: 'ghost' }));
+      /* BDH: the room's size, live, in the middle of the band (#29). */
+      const g = el('g', {});
+      g.appendChild(el('rect', { x: P.X(x), y: P.Y(y), width: P.S(w), height: P.S(h), class: 'ghost' }));
+      if (w > 0 && h > 0 && window.BDHEditor && BDHEditor.fmtFt) {
+        const z = S.view.zoom || 1;
+        const t = el('text', { x: P.X(x + w / 2), y: P.Y(y + h / 2), 'text-anchor': 'middle', 'dominant-baseline': 'central',
+          'font-size': 17 / z, 'font-family': 'Arial, sans-serif', 'font-weight': 700, fill: '#f4f7fb', stroke: '#0b1018', 'stroke-width': 6 / z, 'stroke-linejoin': 'round',
+          'paint-order': 'stroke', 'pointer-events': 'none', 'data-rect-size': '' });
+        t.textContent = BDHEditor.fmtFt(w) + ' \u00d7 ' + BDHEditor.fmtFt(h);
+        g.appendChild(t);
+      }
+      ghost(g);
       onStatus({ x: raw.x, y: raw.y, room: `${w.toFixed(2)}' × ${h.toFixed(2)}'` });
       return;
     }
@@ -2526,9 +2530,11 @@ window.Canvas = (function () {
     const def = ((S.boundaries && S.boundaries.openingTypes) || {})[typeKey] || {};
     const dp = def.props || {};
     const w = dp.w || 2.5;
-    const along = e.horizontal ? hit.at[0] : hit.at[1];
-    const lo = e.horizontal ? Math.min(e.a[0], e.b[0]) : Math.min(e.a[1], e.b[1]);
-    const hi = e.horizontal ? Math.max(e.a[0], e.b[0]) : Math.max(e.a[1], e.b[1]);
+    /* BDH: an angled wall measures from its start, like PlanScene.pointOn. */
+    const len = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]);
+    const along = e.diagonal ? Math.hypot(hit.at[0] - e.a[0], hit.at[1] - e.a[1]) : e.horizontal ? hit.at[0] : hit.at[1];
+    const lo = e.diagonal ? 0 : e.horizontal ? Math.min(e.a[0], e.b[0]) : Math.min(e.a[1], e.b[1]);
+    const hi = e.diagonal ? len : e.horizontal ? Math.max(e.a[0], e.b[0]) : Math.max(e.a[1], e.b[1]);
     if (hi - lo < w) { toast(`That wall is ${(hi - lo).toFixed(1)}′ — too short for a ${def.label || typeKey}.`, true); return; }
     const at = Math.max(lo, Math.min(hi - w, Store.snap(along - w / 2)));
     ghost(null);
@@ -2537,7 +2543,10 @@ window.Canvas = (function () {
     for (let i = 1; taken.has('op' + i); i++) id = 'op' + (i + 1);
     Store.mutate(() => {
       floor.openings = floor.openings || [];
-      const op = { id, type: typeKey, room: hit.room.id, wall: e.wall, at: round4(at), w };
+      /* BDH: the edge index as well as the letter. An L-shaped room has two
+       * walls facing each way, and the letter alone put a door on the long
+       * wall onto the short one, which blocked every save (issue #30). */
+      const op = { id, type: typeKey, room: hit.room.id, wall: e.wall, edge: e.index, at: round4(at), w };
       for (const k of ['h', 'sill', 'swing', 'hinge', 'leaves', 'leafRatio', 'slideTo', 'trackFt', 'depth', 'curtain']) {
         if (dp[k] !== undefined) op[k] = dp[k];
       }

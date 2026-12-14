@@ -50,6 +50,27 @@
       'aria-pressed': String(f.id === S().activeFloorId), onclick: () => showFloor(f.id) }, f.name || 'Floor')),
     h('button', { type: 'button', class: 'add', 'aria-label': 'Floors', title: 'Add or arrange floors', html: ic('plus'), onclick: floorsWindow }));
     nav.hidden = !started;
+    fitNav();
+  }
+  /* The top bar takes two rows when one row doesn't fit: a floor tab would be
+   * cut short or scrolled out of sight, or the bar's own items run past its
+   * edge. Measured, not a breakpoint (UX on #38): the floor names, the save
+   * state and the number of floors all change what fits. The one-row layout
+   * is tried first every time, so a wider window or a shorter name goes back
+   * to one row. */
+  function fitNav() {
+    const bar = $('xnav'), fl = $('xfloors'), b = document.body;
+    if (!bar || !fl) return;
+    b.classList.remove('xnav-two');
+    const tabs = !fl.hidden && fl.scrollWidth > fl.clientWidth + 1;
+    const over = bar.scrollWidth > bar.clientWidth + 1;
+    b.classList.toggle('xnav-two', tabs || over);
+  }
+  let fitQueued = false;
+  function queueFit() {
+    if (fitQueued) return;
+    fitQueued = true;
+    requestAnimationFrame(() => { fitQueued = false; fitNav(); });
   }
   function showFloor(id) {
     if (id === S().activeFloorId) return;
@@ -134,14 +155,14 @@
     wc: '<rect x="21" y="4" width="16" height="8" rx="1"/><ellipse cx="29" cy="23" rx="8" ry="11"/>',
     basin: '<rect x="8" y="8" width="42" height="16" rx="1"/><ellipse cx="29" cy="16" rx="8" ry="5"/>',
     washer_unit: '<rect x="6" y="8" width="20" height="24" rx="2"/><circle cx="16" cy="20" r="6"/><rect x="32" y="8" width="20" height="24" rx="2"/><circle cx="42" cy="20" r="6"/>',
-    fire_pit: '<rect x="6" y="14" width="46" height="12"/><rect x="10" y="17" width="38" height="6" stroke-dasharray="2 2"/>',
+    fireplace: '<rect x="6" y="14" width="46" height="12"/><rect x="10" y="17" width="38" height="6" stroke-dasharray="2 2"/>',
     bbq: '<rect x="16" y="8" width="26" height="22" rx="3"/><path d="M20 14h18M20 19h18M20 24h18"/>',
     pool: '<rect x="9" y="5" width="40" height="30" rx="8"/><rect x="14" y="10" width="30" height="20" rx="6"/>',
     car: '<rect x="15" y="2" width="28" height="36" rx="6"/><path d="M18 12h22M18 30h22"/>',
   };
   const th = (k) => '<svg class="th" viewBox="0 0 58 40" aria-hidden="true">' + (TH[k] || '') + '</svg>';
   const FURN_CATS = [['all', 'All'], ['living', 'Living'], ['kitchen', 'Kitchen'], ['bed', 'Bed'], ['bath', 'Bath'], ['outdoor', 'Outdoor']];
-  const FURN_LIST = [['sofa', 'living'], ['armchair', 'living'], ['coffee_table', 'living'], ['rug', 'living'], ['fire_pit', 'living'],
+  const FURN_LIST = [['sofa', 'living'], ['armchair', 'living'], ['coffee_table', 'living'], ['rug', 'living'], ['fireplace', 'living'],
     ['dining_table', 'kitchen'], ['island', 'kitchen'], ['counter', 'kitchen'], ['bed', 'bed'], ['desk', 'bed'],
     ['wc', 'bath'], ['basin', 'bath'], ['washer_unit', 'bath'], ['bbq', 'outdoor'], ['pool', 'outdoor'], ['car', 'outdoor']];
 
@@ -378,6 +399,7 @@
 
   function addLoose(e, kind, flags) {
     const f = floor();
+    E().rememberEntity(e);
     Store.mutate((P) => {
       P.bdhLoose = P.bdhLoose || [];
       P.bdhLoose.push(Object.assign({ id: E().newDeviceId(), kind, entity_id: e.entity_id, label: e.name || e.entity_id, icon: null,
@@ -392,6 +414,7 @@
   function startPlacing(e, kind) {
     closeMenu();
     stopPlacing(true);
+    E().rememberEntity(e);
     if (kind === 'shade') {
       pend = { shade: true, entity: e.entity_id, name: e.name || e.entity_id };
       Store.setTool('select');
@@ -522,7 +545,13 @@
   function addFloor(name, kind, where) {
     const fl = S().project.floors;
     const nm = name || 'Floor ' + (fl.filter((f) => !(f.bdh && f.bdh.kind === 'outside')).length + 1);
-    const id = Store.uniqueId(nm, new Set(fl.map((f) => f.id)));
+    /* A new floor gets its own UUID now, not a raw id the adapter derives a
+     * UUID from. A raw id comes from the name ("floor_2"), so deleting a
+     * floor and adding another in the same page gave the new floor the old
+     * one's UUID, and anything still pointing at the deleted floor (a More
+     * controls entry, a device's home floor) moved onto the unrelated new
+     * one. Undo brings a deleted floor back with its UUID in the snapshot. */
+    const id = BDHAdapter.newId();
     Store.mutate((P) => {
       const f = { id, name: nm, level_ft: 0, icon: 'mdi:floor-plan', extent: { w: 40, h: 40 }, grid: { size: 0.5, snap: true, reference: null },
         rooms: [], openings: [], boundaries: [], items: [], sun: null, popup: null, bdh: { kind, wall_screen: null, background: null } };
@@ -554,7 +583,12 @@
       h('div', { class: 'lbl' }, 'Name this floor'), inp, chipBox,
       btn('pbtn pri', 'plus', 'Create floor', () => {
         const f = S().project.floors[0];
-        Store.mutate(() => { f.name = (name || '').trim() || 'Main floor'; f.bdh = { kind: 'indoor', wall_screen: null, background: null }; }, 'create floor');
+        Store.mutate(() => {
+          f.name = (name || '').trim() || 'Main floor'; f.bdh = { kind: 'indoor', wall_screen: null, background: null };
+          // A floor's identity is made when the floor is, never from its name
+          // or its place in the list (see addFloor).
+          if (!BDHAdapter.isId(f.id)) { const was = f.id; f.id = BDHAdapter.newId(); if (S().activeFloorId === was) S().activeFloorId = f.id; }
+        }, 'create floor');
         started = true;
         card.remove();
         document.body.classList.remove('xstarting');
@@ -860,7 +894,7 @@
         if (k !== 'double') kids.push(b('flip', 'Flip hinge', () => Store.mutate(() => { it.hinge = it.hinge === 'end' ? 'start' : 'end'; }, 'door hinge'), 'act'));
         kids.push(b('flipv', 'Flip in/out', () => Store.mutate(() => { it.swing = it.swing === 'out' ? 'in' : 'out'; }, 'door swing'), 'act'));
       } else kids = [];
-      kids.push(h('span', { class: 'sep' }), b('minus', 'Narrower', () => E().widen(it, -0.5)), b('plus', 'Wider', () => E().widen(it, 0.5)),
+      kids.push(h('span', { class: 'sep' }), b('minus', 'Narrower', () => E().widen(it, -1)), b('plus', 'Wider', () => E().widen(it, 1)),
         h('span', { class: 'sep' }), b('trash', 'Delete', () => Canvas.deleteSelected(), 'dng'));
     } else if (sel.kind === 'room') {
       kids = [b('copy', 'Duplicate', () => Canvas.duplicateSelected()), h('span', { class: 'sep' }), b('trash', 'Delete', () => Canvas.deleteSelected(), 'dng')];
@@ -1108,6 +1142,11 @@
     svg.addEventListener('pointerdown', () => { dragging = true; if (tbEl) tbEl.style.visibility = 'hidden'; });
     window.addEventListener('pointerup', () => { if (dragging) { dragging = false; requestAnimationFrame(placeToolbar); } });
     window.addEventListener('resize', () => { paintAll(); });
+    /* The bar's width, and anything in it whose text changes (the save state,
+     * a renamed floor), can change whether one row fits. */
+    if (window.ResizeObserver) new ResizeObserver(queueFit).observe($('xnav'));
+    new MutationObserver(queueFit).observe($('xnav'), { childList: true, subtree: true, characterData: true });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(queueFit);
     // BDH: the outline's corner count enables Finish in the coach bar.
     window.addEventListener('fps:poly', () => paintCoach());
     paintAll();

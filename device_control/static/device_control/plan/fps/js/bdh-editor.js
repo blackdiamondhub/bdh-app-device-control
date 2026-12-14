@@ -171,6 +171,20 @@
   const KIND_DEFAULT_ICON = { light: 'ceiling', shade: 'shade', fan: 'fan', heater: 'heater', switch: 'switch' };
 
   const S = () => Store.S;
+  /* A fireplace (#35): the surround at the item's own size, with the firebox
+   * toward its front (the bottom edge before turning), like the guest plan. */
+  if (window.Shapes && Shapes.FURNITURE && !Shapes.FURNITURE.fireplace) {
+    Shapes.FURNITURE.fireplace = (c) => {
+      const fx = c.X + c.W * 0.15, fy = c.Y + c.H * 0.3, fw = c.W * 0.7, fh = c.H * 0.55;
+      const cx = fx + fw / 2, base = fy + fh, r = Math.min(fw, fh);
+      return [
+        { tag: 'rect', attrs: { x: c.X, y: c.Y, width: c.W, height: c.H, rx: 2, fill: c.fill, stroke: c.line, 'stroke-width': 1.4 } },
+        { tag: 'rect', attrs: { x: fx, y: fy, width: fw, height: fh, rx: 1, fill: c.line, opacity: 0.16, stroke: c.line, 'stroke-width': 1 } },
+        { tag: 'path', attrs: { d: `M ${cx - r * 0.3} ${base} C ${cx - r * 0.35} ${base - r * 0.4} ${cx - r * 0.05} ${base - r * 0.55} ${cx} ${base - r * 0.85}` +
+          ` C ${cx + r * 0.1} ${base - r * 0.5} ${cx + r * 0.38} ${base - r * 0.38} ${cx + r * 0.3} ${base} Z`, fill: c.line, opacity: 0.55 } },
+      ];
+    };
+  }
   const entity = (eid) => (S().entities || []).find((e) => e.entity_id === eid) || null;
   /* missing: HA answered and has no such entity. unavailable: HA has it,
    * but it isn't responding. */
@@ -180,6 +194,14 @@
     if (!e) return API.state.haOk ? 'missing' : 'unknown';
     if (e.state === 'unavailable' || e.state === 'unknown') return 'unavailable';
     return 'ok';
+  }
+  /* The preloaded entity list holds lights, shades and fans only; a switch
+   * found by searching wasn't in it, so its pin read "missing" until the
+   * page reloaded (#37). Whatever the admin picks joins the list. */
+  function rememberEntity(e) {
+    if (!e || !e.entity_id) return;
+    const list = S().entities = S().entities || [];
+    if (!list.some((x) => x.entity_id === e.entity_id)) list.push(Object.assign({}, e));
   }
   function suggestedIcon(eid, kind) {
     const e = eid && entity(eid);
@@ -575,7 +597,7 @@
         if (domains) rows = rows.filter((e) => domains.includes(e.entity_id.split('.')[0]));
         if (q && !rows.length) { list.replaceChildren(note('Nothing matches \u201c' + q + '\u201d.')); return; }
         list.replaceChildren(...rows.slice(0, 60).map((e) => devRow({ kind: kindForEntity(e), entity: e.entity_id, name: e.name, icon: e.icon || 'switch' },
-          e.entity_id + (e.area ? ' \u00b7 ' + e.area : ''), e.bound ? h('span', { class: 'tag dim' }, 'On the plan') : null, '', () => { done(); onpick(e); })));
+          e.entity_id + (e.area ? ' \u00b7 ' + e.area : ''), e.bound ? h('span', { class: 'tag dim' }, 'On the plan') : null, '', () => { done(); rememberEntity(e); onpick(e); })));
       };
       let t = null;
       inp.addEventListener('input', () => { clearTimeout(t); t = setTimeout(paint, 200); });
@@ -660,25 +682,39 @@
     room.bdh = room.bdh || {};
     const pts = BDHAdapter.fpsPoints(room);
     const edges = BDHAdapter.fpsEdges(pts);
-    if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== edges.length) room.bdh.sides = edges.map(() => 'wall');
+    // Its size, so a plan can be drawn to an architect's numbers (#29).
+    const size = roomSize(pts);
+    if (size) bd.append(h('div', { class: 'lbl', 'data-room-size': '' }, (size.rect ? 'Size ' : 'Fits in ') + size.text));
+    if (!Array.isArray(room.bdh.sides) || room.bdh.sides.length !== edges.length) { room.bdh.sides = edges.map(() => 'wall'); room.bdh.parts = null; }
     bd.append(hr());
+    const letters = edges.map((e) => e.wall);
+    const KINDS = [['wall', 'Wall'], ['open', 'Open'], ['half', 'Half wall']];
     edges.forEach((e, i) => {
-      const shared = BDHAdapter.sharedSides(floor, room, i);
-      const label = (WALL_NAME[e.wall] || 'Side ' + (i + 1)) + ' wall';
-      const l = h('div', { class: 'lbl' }, label);
-      if (shared.length) l.append(' \u00b7 shared with ', h('b', { style: 'color:var(--text);font-weight:normal' }, shared.map((s) => s.room.name).join(', ')));
-      const cur = room.bdh.sides[i];
-      bd.append(l, seg([['wall', 'Wall'], ['open', 'Open'], ['half', 'Half wall']], cur, (k) => Store.mutate(() => {
-        room.bdh.sides[i] = k;
-        for (const s of shared) {
-          s.room.bdh = s.room.bdh || {};
-          const n = BDHAdapter.fpsEdges(BDHAdapter.fpsPoints(s.room)).length;
-          if (!Array.isArray(s.room.bdh.sides) || s.room.bdh.sides.length !== n) s.room.bdh.sides = new Array(n).fill('wall');
-          s.room.bdh.sides[s.index] = k;
-        }
-        floor.boundaries = BDHAdapter.sideBoundaries(floor);
-      }, 'wall kind'), label));
-      if (cur == null) bd.append(note('Part of this wall is open. Pick one to make the whole wall the same.'));
+      // An L-shaped room has two walls facing each way: their lengths tell
+      // them apart (#27).
+      const twin = e.wall && letters.filter((x) => x === e.wall).length > 1;
+      const label = (WALL_NAME[e.wall] || 'Side ' + (i + 1)) + ' wall' +
+        (twin ? ' \u00b7 ' + fmtFt(Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1])) : '');
+      const set = (from, to) => (k) => Store.mutate(() => BDHAdapter.setSideKind(floor, room, i, from, to, k), 'wall kind');
+      // A side shared with more than one neighbour, or with one along only
+      // part of it, is in pieces, each with its own kind (#34): the open
+      // arch into the entry and the railing above the stairs.
+      const pieces = BDHAdapter.sidePieces(floor, room, i);
+      const withWho = (rs) => rs.length ? rs.map((x) => x.name).join(', ') : 'outside';
+      if (pieces.length <= 1) {
+        const shared = BDHAdapter.sharedSides(floor, room, i);
+        const l = h('div', { class: 'lbl' }, label);
+        if (shared.length) l.append(' \u00b7 shared with ', h('b', { style: 'color:var(--text);font-weight:normal' }, shared.map((s) => s.room.name).join(', ')));
+        const p = pieces[0];
+        bd.append(l, seg(KINDS, p ? p.kind : room.bdh.sides[i], set(-Infinity, Infinity), label));
+        return;
+      }
+      bd.append(h('div', { class: 'lbl', 'data-side-pieces': String(pieces.length) }, label + ' \u00b7 in ' + pieces.length + ' parts'));
+      for (const p of pieces) {
+        const plabel = label + ', ' + fmtFt(p.len) + ' ' + (p.rooms.length ? 'with ' : '') + withWho(p.rooms);
+        bd.append(h('div', { class: 'lbl sub', 'data-side-piece': '' }, fmtFt(p.len) + ' \u00b7 ', h('b', { style: 'color:var(--text);font-weight:normal' }, withWho(p.rooms))),
+          seg(KINDS, p.kind, set(p.from, p.to), plabel));
+      }
     });
     bd.append(note('A shared wall is a single wall. Change it here and the neighbouring room changes too.'));
     bd.append(hr(), btn('pbtn dng', 'trash', 'Delete room', () => Canvas.deleteSelected()));
@@ -691,7 +727,26 @@
     const f = Math.floor(inch / 12), i = inch % 12;
     return f + ' ft' + (i ? ' ' + i + ' in' : '');
   }
+  /* A room's width x depth and floor area. `rect` is false for any other
+   * shape, whose width x depth is the box it fits in. */
+  function roomSize(pts) {
+    if (!pts || pts.length < 3) return null;
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    const w = Math.max(...xs) - Math.min(...xs), d = Math.max(...ys) - Math.min(...ys);
+    let a = 0;
+    for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p[0] * q[1] - q[0] * p[1]; }
+    a = Math.abs(a) / 2;
+    const rect = Math.abs(a - w * d) < 0.01;
+    return { w, d, area: a, rect, text: fmtFt(w) + ' \u00d7 ' + fmtFt(d) + ' \u00b7 ' + Math.round(a) + ' sq ft' };
+  }
   function openingRoom(floor, op) { return (floor.rooms || []).find((r) => r.id === op.room) || null; }
+  /* Outdoors: an outside floor, an outdoor room, or (on a floor with rooms)
+   * past every room's walls, like a porch light by the front door (#36). */
+  function outsideAt(floor, room) {
+    if (!floor) return false;
+    if (fbdh(floor).kind === 'outside') return true;
+    return room ? !!room.outdoor : (floor.rooms || []).length > 0;
+  }
   function otherSide(floor, op) {
     const r = openingRoom(floor, op);
     return r ? BDHAdapter.facingRoom(floor, r, op) : null;
@@ -706,17 +761,35 @@
     const e = edges[Number.isInteger(op.edge) ? op.edge : edges.findIndex((x) => x.wall === op.wall)];
     bd.append(lbl('Where'), h('div', { class: 'fld' }, (r ? r.name : 'Room') + ' \u00b7 ' + lc((e && WALL_NAME[e.wall]) || 'angled') + ' wall' + (other ? ' (' + other.name + ')' : '')));
     const setKind = (nk) => Store.mutate(() => {
+      // The stretch of wall the opening is on now, before the type widens
+      // it (reviewer on #32): resolved after, a wider door's centre could
+      // fall past the join and it moved to the next room's stretch. It
+      // keeps its centre and stays on this stretch, narrower if it must.
+      const span = wallSpan(floor, op);
+      const c = (op.at || 0) + (op.w || 3) / 2;
       op.type = BDHAdapter.OPEN_TO_FPS[nk];
       op.bdh = Object.assign({}, op.bdh, { kind: nk });
       if (nk !== 'window' && nk !== 'opening' && nk !== 'stairs') { op.swing = op.swing || 'in'; op.hinge = op.hinge || 'start'; }
-      if (nk === 'double' && op.w < 4) op.w = 5;
-      if (nk === 'stairs' && op.w < 3) op.w = 3;
+      let w = op.w || 3;
+      if (nk === 'double' && w < 4) w = 5;
+      if (nk === 'stairs' && w < 3) w = 3;
+      if (w > span.len) w = Math.max(1, Math.floor(span.len * 12 + 1e-6) / 12);
+      op.w = w;
+      op.at = Math.max(span.lo, Math.min(span.hi - w, c - w / 2));
     }, 'opening type');
     bd.append(lbl('Type'), seg(OPEN_KINDS.slice(0, 3), k, setKind, 'Door type'), seg(OPEN_KINDS.slice(3), k, setKind, 'Opening type'));
+    const hint = note('', 'wnote');
+    hint.hidden = true;
+    hint.setAttribute('role', 'status');
     bd.append(lbl('Width'), h('div', { class: 'row' },
-      btn('ib', 'minus', '', () => widen(op, -0.5), { 'aria-label': 'Narrower' }),
-      h('div', { class: 'fld', style: 'flex:1;justify-content:center' }, fmtFt(op.w || 3)),
-      btn('ib', 'plus', '', () => widen(op, 0.5), { 'aria-label': 'Wider' })));
+      btn('ib', 'minus', '', () => widen(op, -1), { 'aria-label': 'Narrower' }),
+      widthField(op, hint),
+      btn('ib', 'plus', '', () => widen(op, 1), { 'aria-label': 'Wider' })), hint);
+    const presets = (WIDTH_PRESETS[k] || []).filter((i) => i / 12 <= wallSpan(floor, op).len + 1e-6);
+    if (presets.length) {
+      const cur = Math.round((op.w || 3) * 12);
+      bd.append(seg(presets.map((i) => [i, fmtIn(i)]), presets.includes(cur) ? cur : null, (i) => setWidth(op, i / 12), 'Common widths'));
+    }
     if (k === 'door' || k === 'double' || k === 'sliding') {
       bd.append(lbl('Opens into'), seg([['in', r ? r.name : 'This room'], ['out', other ? other.name : 'Outside']], op.swing === 'out' ? 'out' : 'in',
         (v) => Store.mutate(() => { op.swing = v; }, 'door swing'), 'Opens into'));
@@ -729,10 +802,69 @@
     if (k === 'window' || k === 'door' || k === 'sliding' || k === 'double') shadeBlock(bd, floor, op);
     bd.append(hr(), btn('pbtn dng', 'trash', 'Delete ' + lc(title), () => Canvas.deleteSelected()));
   }
+  /* Door and window widths (#32): typed in feet and inches (or cm), common
+   * sizes one tap away, and Narrower/Wider step from one common size to the
+   * next instead of by half a foot. Widths are whole inches. */
+  const WIDTH_PRESETS = { door: [28, 30, 32, 36], double: [60, 72], sliding: [60, 72, 96], window: [24, 36, 48, 60, 72],
+    opening: [36, 48, 72], stairs: [36, 42, 48] };
+  const WIDTH_STEPS = [12, 18, 24, 28, 30, 32, 34, 36, 42, 48, 54, 60, 72, 84, 96, 108, 120, 144, 168, 192, 216, 240];
+  const fmtIn = (i) => (i >= 12 ? Math.floor(i / 12) + '\u2032' : '') + (i % 12 || i < 12 ? (i % 12) + '\u2033' : '');
+  /* "2'8\"", "2' 8", "32\"", "32 in", "2.5 ft", "3", "81 cm", "0.8 m" -> feet.
+   * A bare number up to 20 is feet, above that inches. */
+  function parseWidth(text) {
+    const s = String(text || '').trim().toLowerCase().replace(/[\u2032\u2019]/g, "'").replace(/[\u2033\u201d]/g, '"').replace(/,/g, '.');
+    if (!s) return null;
+    let m = s.match(/^(\d+(?:\.\d+)?)\s*(cm|m|mm)$/);
+    if (m) return Number(m[1]) * { cm: 1 / 30.48, m: 100 / 30.48, mm: 1 / 304.8 }[m[2]];
+    m = s.match(/^(?:(\d+(?:\.\d+)?)\s*(?:'|ft|feet|foot))?\s*(?:(\d+(?:\.\d+)?)\s*(?:"|in|inch|inches)?)?$/);
+    if (!m || (m[1] == null && m[2] == null)) return null;
+    if (m[1] != null) return Number(m[1]) + (m[2] != null ? Number(m[2]) / 12 : 0);
+    const n = Number(m[2]);
+    return /("|in)/.test(s) || n > 20 ? n / 12 : n;
+  }
+  /* The stretch of wall an opening can use: `lo`..`hi` in the units of
+   * op.at (x or y for a square-on wall, distance from the start for an
+   * angled one), and its length. Not the whole side: the piece between
+   * the corners (any room's) either side of the opening's centre, which
+   * is the wall a save puts it on, so any width allowed here saves. */
+  function wallSpan(floor, op) {
+    const r = openingRoom(floor, op);
+    const s = r ? BDHAdapter.openingSpan(floor, r, op) : null;
+    return s || { lo: -Infinity, hi: Infinity, len: Infinity };
+  }
+  /* A new width, kept centred where it was and inside its wall. */
+  function setWidth(op, ft) {
+    const floor = Store.floor();
+    const span = wallSpan(floor, op);
+    const w = Math.max(1, Math.min(20, Math.floor(span.len * 12 + 1e-6) / 12, Math.round(ft * 12) / 12));
+    const was = op.w || 3;
+    if (!(w > 0) || Math.abs(w - was) < 1e-6) { Store.emit('selection'); return; }
+    const at = Math.max(span.lo, Math.min(span.hi - w, (op.at || 0) - (w - was) / 2));
+    Store.mutate(() => { op.at = Math.round(at * 10000) / 10000; op.w = Math.round(w * 10000) / 10000; }, w > was ? 'wider' : 'narrower');
+  }
   function widen(op, by) {
-    const w = Math.max(1.5, Math.min(20, (op.w || 3) + by));
-    if (w === op.w) return;
-    Store.mutate(() => { op.at = (op.at || 0) - (w - (op.w || 3)) / 2; op.w = w; }, by > 0 ? 'wider' : 'narrower');
+    const cur = Math.round((op.w || 3) * 12);
+    const next = by > 0 ? WIDTH_STEPS.find((i) => i > cur) : [...WIDTH_STEPS].reverse().find((i) => i < cur);
+    if (next) setWidth(op, next / 12);
+  }
+  function widthField(op, hint) {
+    const inp = h('input', { type: 'text', value: fmtFt(op.w || 3), 'aria-label': 'Width', inputmode: 'text', autocomplete: 'off',
+      style: 'flex:1;min-width:0;text-align:center', title: 'Type a width: 2\u2032 8\u2033, 32 in, 3 ft or 81 cm' });
+    const apply = () => {
+      const ft = parseWidth(inp.value);
+      // Not understood (UX): no error toast; the width stays, and the line
+      // under the field says so and shows what it takes.
+      if (ft == null || !(ft > 0)) {
+        inp.value = fmtFt(op.w || 3);
+        if (hint) { hint.textContent = 'Kept ' + fmtFt(op.w || 3) + '. Try 2\u2032 8\u2033, 32 in or 81 cm.'; hint.hidden = false; }
+        return;
+      }
+      if (hint) hint.hidden = true;
+      setWidth(op, ft);
+    };
+    inp.addEventListener('change', apply);
+    inp.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') inp.blur(); if (ev.key === 'Escape') { inp.value = fmtFt(op.w || 3); inp.blur(); } });
+    return inp;
   }
   function shadeBlock(bd, floor, op) {
     const sh = op.bdh && op.bdh.shade;
@@ -750,22 +882,40 @@
     bd.append(h('div', { class: 'row' },
       btn('pbtn', 'link', 'Change', () => entityPicker('Shade for this ' + (opKind(op) === 'window' ? 'window' : 'door'), ['cover'], (e) => bindShade(op, e)), { style: 'flex:1;min-width:0' }),
       btn('pbtn', 'unlink', 'Remove', () => Store.mutate(() => { op.bdh.shade = null; }, 'remove shade'), { style: 'flex:1;min-width:0', 'aria-label': 'Remove shade' })));
+    bd.append(lbl('Counts as'), seg([['inside', 'Inside'], ['outside', 'Outside']], sh.counts_as === 'outside' ? 'outside' : 'inside',
+      (v) => Store.mutate(() => setShade(sh, 'counts_as', v), 'counts as'), 'Shade counts as'));
     bd.append(trow('Also list in More controls', 'For guests, beside the plan', !!sh.in_more_controls,
-      (on) => Store.mutate(() => { sh.in_more_controls = on; }, 'more controls')));
+      (on) => Store.mutate(() => setShade(sh, 'in_more_controls', on), 'more controls')));
+  }
+  /* One shade over two windows is one device: a setting changed on one
+   * window is the shade's, so every window's copy takes it. Changing only
+   * the selected window's copy let the next save (of anything) take the
+   * other window's unchanged copy back. */
+  function setShade(sh, key, value) {
+    for (const f of S().project.floors || []) {
+      for (const o of f.openings || []) {
+        const s = o.bdh && o.bdh.shade;
+        if (s && s !== sh && sh.device && s.device === sh.device) s[key] = value;
+      }
+    }
+    sh[key] = value;
   }
   function bindShade(op, e) {
     Store.mutate(() => {
       op.bdh = op.bdh || { kind: opKind(op) };
       const was = op.bdh.shade || {};
       const here = (S().project.floors || []).find((f) => (f.openings || []).includes(op));
+      // A shade on an outdoor room's window (a deck screen) counts as
+      // outside, like a light pinned in that room (#36).
+      const outside = here ? outsideAt(here, openingRoom(here, op)) : false;
       op.bdh.shade = { device: was.device || newDeviceId(), entity_id: e.entity_id, label: e.name || e.entity_id, icon: was.icon == null ? null : was.icon,
-        hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || 'inside', in_floor_off: false,
+        hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || (outside ? 'outside' : 'inside'), in_floor_off: false,
         floor: was.floor || (here && here.id) || null };
     }, 'bind shade');
   }
 
   const FURN_NAME = { sofa: 'Sofa', armchair: 'Armchair', coffee_table: 'Coffee table', rug: 'Rug', dining_table: 'Dining table', island: 'Island',
-    counter: 'Counter', bed: 'Bed', desk: 'Desk', wc: 'Toilet', basin: 'Vanity', washer_unit: 'Washer, dryer', fire_pit: 'Fireplace', bbq: 'BBQ',
+    counter: 'Counter', bed: 'Bed', desk: 'Desk', wc: 'Toilet', basin: 'Vanity', washer_unit: 'Washer, dryer', fire_pit: 'Fireplace', fireplace: 'Fireplace', bbq: 'BBQ',
     pool: 'Hot tub', car: 'Car' };
   function furniturePanel(box, floor, it) {
     const bd = head(box, 'Furniture');
@@ -956,7 +1106,7 @@
     if (!bg || !bg.media_id || bg.visible === false) return [];
     const x = P.X(bg.x), y = P.Y(bg.y), w = P.S(bg.w), hh = P.S(bg.h);
     const attrs = { href: API.url('mediaUrl') + bg.media_id + '/', x, y, width: w, height: hh, preserveAspectRatio: 'none',
-      opacity: bg.opacity == null ? 0.35 : bg.opacity };
+      opacity: bg.opacity == null ? 0.35 : bg.opacity, 'pointer-events': 'none', 'data-bdh-trace': '1' };
     if (bg.rotation) attrs.transform = `rotate(${bg.rotation} ${x + w / 2} ${y + hh / 2})`;
     return [{ tag: 'image', attrs }];
   }
@@ -995,7 +1145,7 @@
     if (pend.addPin) {
       return { entity: pend.entity, name: pend.name, bdh: Object.assign({}, pend.b) };
     }
-    const outside = fbdh(floor).kind === 'outside' || (room && room.outdoor);
+    const outside = outsideAt(floor, room);
     const icon = pend.icon || suggestedIcon(pend.entity, pend.kind);
     // The first pin makes the device; later taps add pins to it.
     if (!pend.device) pend.device = newDeviceId();
@@ -1083,6 +1233,9 @@
     allDevices,
     deviceById,
     deviceStatus,
+    rememberEntity,
+    fmtFt,
+    roomSize,
     setDevice,
     removeDevice,
     suggestedIcon,
@@ -1095,6 +1248,8 @@
     bindShade,
     fbdh,
     widen,
+    setWidth,
+    parseWidth,
     opKind,
     publishBlocked,
     planEmpty,

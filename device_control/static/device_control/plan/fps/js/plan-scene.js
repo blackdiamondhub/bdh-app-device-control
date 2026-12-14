@@ -436,9 +436,10 @@
         const srcPts = room.points;
         if (srcPts && srcPts.length) {
           const p1 = srcPts[(src - 1 + srcPts.length) % srcPts.length], p2 = srcPts[src];
+          /* BDH: by the chord's inward side, like a straight wall (below). */
           if (p1 && p2) {
-            if (Math.abs(p1[1] - p2[1]) < 1e-6) wall = Math.abs(p1[1] - box[1]) < 1e-6 ? 'n' : 's';
-            else if (Math.abs(p1[0] - p2[0]) < 1e-6) wall = Math.abs(p1[0] - box[0]) < 1e-6 ? 'w' : 'e';
+            if (Math.abs(p1[1] - p2[1]) < 1e-6) wall = (p2[0] - p1[0]) * winding > 0 ? 'n' : 's';
+            else if (Math.abs(p1[0] - p2[0]) < 1e-6) wall = -(p2[1] - p1[1]) * winding > 0 ? 'w' : 'e';
           }
         }
         const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -446,9 +447,11 @@
           horizontal: false, fixed: null, lo: 0, hi: segLen, inward });
         continue;
       }
-      const wall = horizontal
-        ? (Math.abs(a[1] - box[1]) < 1e-6 ? 'n' : 's')
-        : (Math.abs(a[0] - box[0]) < 1e-6 ? 'w' : 'e');
+      /* BDH: the letter is the side of the room the wall is on, from its
+       * inward normal, not from the bounding box: on an L-shaped room the
+       * top of the low arm is not on the box's top, yet it is a north wall
+       * (issue #27). For a rectangle the two agree. */
+      const wall = horizontal ? (inward[1] > 0 ? 'n' : 's') : (inward[0] > 0 ? 'w' : 'e');
       const lo = horizontal ? Math.min(a[0], b[0]) : Math.min(a[1], b[1]);
       const hi = horizontal ? Math.max(a[0], b[0]) : Math.max(a[1], b[1]);
       const fixed = horizontal ? a[1] : a[0];
@@ -3264,7 +3267,7 @@
     const blendOf = (mode) => (flat ? null : mode);
 
     const layers = {
-      defs: [], sheet: [], gridUnder: [], flooring: [], flooringField: [], grid: [],
+      defs: [], sheet: [], gridUnder: [], flooring: [], flooringField: [], trace: [], grid: [],
       daylight: [], boundaries: [], openings: [], furniture: [], overDaylight: [],
       scrim: [], lampWash: [], glow: [], markers: [], labels: [],
     };
@@ -3273,7 +3276,7 @@
      * the lamp washes and pools above it are what a lit room looks like from
      * the doorway. Putting the scrim under the walls instead would darken the
      * floor while leaving the walls glowing, which reads as fog. */
-    const order = ['sheet', 'gridUnder', 'flooring', 'flooringField', 'grid', 'daylight', 'boundaries', 'openings', 'furniture', 'overDaylight', 'scrim', 'lampWash', 'glow', 'markers', 'labels'];
+    const order = ['sheet', 'gridUnder', 'flooring', 'flooringField', 'trace', 'grid', 'daylight', 'boundaries', 'openings', 'furniture', 'overDaylight', 'scrim', 'lampWash', 'glow', 'markers', 'labels'];
 
     layers.defs.push({ tag: 'style', text: MOTION_CSS });
 
@@ -3281,8 +3284,10 @@
     const glowDefs = new Set(['fpsGlow']);
 
     layers.sheet.push({ tag: 'rect', attrs: { x: 0, y: 0, width, height, fill: theme.sheet } });
-    /* BDH: the floor's trace photo, under everything (bdh-shell.js). */
-    if (typeof opts.backdropNodes === 'function') layers.sheet.push(...(opts.backdropNodes(floor, P) || []));
+    /* BDH: the floor's trace photo, over the room fills and under the grid
+     * and walls, so it shows faintly through the rooms drawn on it (#28;
+     * bdh-editor.js). */
+    if (typeof opts.backdropNodes === 'function') layers.trace.push(...(opts.backdropNodes(floor, P) || []));
 
     /* ---- reuse ----
      *
@@ -3647,6 +3652,15 @@
       const room = (floor.rooms || []).find((r) => r.id === op.room);
       if (!room) { warnings.push({ kind: 'orphan-opening', message: `opening on unknown room "${op.room}"` }); continue; }
       for (const n of openingNodes(op, room, floor, bDoc, theme, P, states, swingArcDefault)) {
+        /* BDH: over a trace photo a door's leaf and swing and a window's
+         * glass are thin light lines on a light page and all but vanish.
+         * Each gets a dark outline under it, like the map's labels. */
+        const a = n.attrs || {};
+        if (layers.trace.length && (n.tag === 'line' || n.tag === 'path') && a.stroke && a.stroke !== theme.aperture) {
+          layers.openings.push({ tag: n.tag, openingId: op.id, attrs: Object.assign({}, a, {
+            stroke: '#0b1018', 'stroke-width': num(a['stroke-width'], 1) + 2.4, opacity: Math.min(1, num(a.opacity, 1) * 1.4) * 0.8,
+            'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'pointer-events': 'none', class: 'bdh-mark-halo' }) });
+        }
         n.openingId = op.id; layers.openings.push(n);
       }
     }
