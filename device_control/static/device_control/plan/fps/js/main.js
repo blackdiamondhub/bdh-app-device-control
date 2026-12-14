@@ -516,6 +516,10 @@
      * bar. Shift is read by the handlers, not by the match: on a nudge or a
      * turn it makes the step bigger rather than asking for something else. */
     window.addEventListener('keydown', (ev) => {
+      /* BDH: Preview draws the guest view over the editor; its keys (an
+       * arrow on a brightness slider, Space on a pin) are the guest view's,
+       * never a nudge, delete or undo of the draft behind it. */
+      if (window.BDHShell && BDHShell.previewing && BDHShell.previewing()) return;
       const action = InputActions.matchKey(ev);
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
       /* Esc is the one key that works from inside a dialog and from inside a

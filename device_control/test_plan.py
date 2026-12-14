@@ -6156,6 +6156,84 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 b.execute_script("document.querySelector('.pvbar button').click()")
                 self._until("return !document.querySelector('.pvwrap')")
 
+    def test_keys_in_the_preview_never_edit_the_draft(self):
+        """Reviewer (b5): the editor's window shortcuts still listened behind
+        the preview, so Arrow Up on a preview brightness slider dimmed the
+        light AND nudged the room selected in the editor (and autosaved it).
+        In Preview, arrows, Delete and Space belong to the guest view: the
+        light changes, the draft's revision and geometry don't."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+        ha = FakeHA({"light.great_room": on(brightness=128, **DIMMABLE), "light.den": {"state": "off", "attributes": {}}})
+        call = patch("device_control.plan_views.call_service", return_value=(True, None))
+        called = call.start()
+        self.addCleanup(call.stop)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(self._preview_doc(), [], 1920, 1080)
+        b = self.browser
+        b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id)")
+        self._until("return !Store.S.dirty && BDHEditor.saveStateNow === 'clean'")
+        before = (store.draft().revision, copy.deepcopy(store.draft().doc))
+        geo = "return JSON.stringify([Store.S.selection, Store.floor().rooms.map((r) => PlanScene.roomPoints(r))])"
+        geo0 = b.execute_script(geo)
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 2, timeout=15)
+        # The on light opens its panel with the brightness slider.
+        b.execute_script("""
+            [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn')]
+              .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().startsWith('great')).click();""")
+        self._until("return document.querySelector('.pvwrap .dcp-slider')")
+        b.execute_script("document.querySelector('.pvwrap .dcp-slider').focus()")
+        self.assertTrue(b.execute_script("return document.activeElement.classList.contains('dcp-slider')"))
+        ActionChains(b).send_keys(Keys.ARROW_UP, Keys.ARROW_RIGHT, Keys.ARROW_DOWN, Keys.ARROW_LEFT).perform()
+        # Focus on the page itself (nothing in the preview): still no edit.
+        b.execute_script("document.activeElement.blur()")
+        ActionChains(b).send_keys(Keys.ARROW_UP, Keys.DELETE, Keys.SPACE).perform()
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda x: called.call_count >= 1)
+        self.assertEqual(called.call_args_list[0].args[:3], ("light", "turn_on", "light.great_room"))
+        time.sleep(2.5)   # longer than the autosave debounce
+        self.assertEqual(b.execute_script(geo), geo0, "a key in the preview edited the draft behind it")
+        self.assertFalse(b.execute_script("return Store.S.dirty"))
+        self.assertEqual(store.draft().revision, before[0], "a key in the preview saved the draft")
+        self.assertEqual(store.draft().doc, before[1])
+
+    def test_a_late_reply_after_back_to_editing_does_nothing(self):
+        """Reviewer (b5): an action still out when the preview closed toasted
+        its failure in the editor and could reload a plan nobody shows."""
+        import threading
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        gate = threading.Event()
+
+        def slow(*a, **k):
+            gate.wait(10)
+            return (False, "boom")
+        call = patch("device_control.plan_views.call_service", side_effect=slow)
+        called = call.start()
+        self.addCleanup(call.stop)
+        self.addCleanup(gate.set)
+        self._open_preview(self._preview_doc(), ha, 1920, 1080)
+        b = self.browser
+        b.execute_script("""
+            window.__toasts = [];
+            window.bdh = window.bdh || {};
+            const was = window.bdh.toast;
+            window.bdh.toast = function (m) { window.__toasts.push(String(m)); if (was) return was.apply(this, arguments); };
+            [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn')]
+              .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().startsWith('den')).click();""")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda x: called.call_count == 1)
+        b.execute_script("document.querySelector('.pvbar button').click()")
+        self._until("return !document.querySelector('.pvwrap')")
+        n = len(ha.calls)
+        gate.set()
+        time.sleep(3.5)   # the reply, then the 2.5 s re-read it would have set off
+        self.assertEqual(b.execute_script("return window.__toasts"), [], "the closed preview toasted in the editor")
+        self.assertEqual(len(ha.calls), n, "the closed preview read states after Back to editing")
+        self.assertFalse(b.execute_script("return document.querySelector('.dcp, .dcp-toast.show')"))
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""
@@ -7058,15 +7136,30 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
           for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], c = pts[j];
             if ((a.y > p.y) !== (c.y > p.y) && p.x < (c.x - a.x) * (p.y - a.y) / (c.y - a.y) + a.x) r = !r; }
           return r; };
+        // The whole rectangle, not just its corners: in an L-shaped or
+        // notched room a wall can cross between corners that are all inside.
+        const cr = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        const sgnx = (p1, p2, q1, q2) => { const d1 = cr(q1, q2, p1), d2 = cr(q1, q2, p2), d3 = cr(p1, p2, q1), d4 = cr(p1, p2, q2);
+          return d1 * d2 < 0 && d3 * d4 < 0; };
+        const rectIn = (l, t, r, b, pts) => {
+          const cs = [{x: l, y: t}, {x: r, y: t}, {x: r, y: b}, {x: l, y: b}];
+          if (!cs.every((c) => inside(c, pts))) return false;
+          for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], c = pts[j];
+            if (a.x > l && a.x < r && a.y > t && a.y < b) return false;
+            for (let k = 0; k < 4; k++) if (sgnx(a, c, cs[k], cs[(k + 1) % 4])) return false; }
+          return true; };
         return [...root.querySelectorAll('.dcp-room-name')].map((n) => {
           const pts = n._room.pts.map(P), xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
           const shown = !n.hidden && n.getClientRects().length > 0;
           const was = n.hidden; n.hidden = false; const w = n.offsetWidth, h = n.offsetHeight; n.hidden = was;
           const r = n.getBoundingClientRect(), e = 0.5;
-          const corners = [[r.left + e, r.top + e], [r.right - e, r.top + e], [r.left + e, r.bottom - e], [r.right - e, r.bottom - e]];
           return {name: n._room.name, shown, w, h,
                   roomW: Math.max(...xs) - Math.min(...xs), roomH: Math.max(...ys) - Math.min(...ys),
-                  inside: !shown || corners.every((c) => inside({x: c[0], y: c[1]}, pts)),
+                  inside: !shown || rectIn(r.left + e, r.top + e, r.right - e, r.bottom - e, pts),
+                  // Would the name, centred on the room's label point, fit?
+                  atFits: (() => { const a = P(n._room.at); return rectIn(a.x - w / 2, a.y - h / 2, a.x + w / 2, a.y + h / 2, pts); })(),
+                  atCorners: (() => { const a = P(n._room.at);
+                    return [[-1, -1], [1, -1], [1, 1], [-1, 1]].every(([sx, sy]) => inside({x: a.x + sx * w / 2, y: a.y + sy * h / 2}, pts)); })(),
                   centre: P({x: (Math.min(...n._room.pts.map((p) => p.x)) + Math.max(...n._room.pts.map((p) => p.x))) / 2,
                              y: (Math.min(...n._room.pts.map((p) => p.y)) + Math.max(...n._room.pts.map((p) => p.y))) / 2})};
         });"""
@@ -7122,6 +7215,40 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                     b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "b5-room-names-%d.png" % w))
         self.assertIn((1920, "whole floor"), squeezed, "the test plan no longer squeezes Garage Storage at 1920 px")
         self.assertIn((1920, "whole floor"), fits, "the test plan no longer gives Laundry room for its name at 1920 px")
+
+    def test_a_room_name_never_crosses_a_wall_of_a_notched_room(self):
+        """Reviewer (#47): the fit checked only the name's four corners, so in
+        an L-shaped or notched room (the Sun Peaks Entry) a name whose corners
+        are all inside could still sit across a wall between them. Here a
+        2 ft slot cuts into the middle of a room, right where its name would
+        go: the name moves clear of it (or is left out), never across it."""
+        doc = EditorBrowserTests.rooms_doc(
+            [("Entry", [(0, 0), (14, 0), (14, 6), (16, 6), (16, 0), (30, 0), (30, 12), (0, 12)]),
+             ("Hall", 30, 0, 10, 12),
+             ("Ell", [(0, 12), (10, 12), (10, 18), (24, 18), (24, 24), (0, 24)])],
+            pins=[("light.entry", 4, 10), ("light.hall", 35, 6), ("light.ell", 4, 21)])
+        for ent in ("light.entry", "light.hall", "light.ell"):
+            self.ha.states[ent] = {"state": "off", "attributes": {}}
+        self._republish(doc)
+        b = self.browser
+        crossed = []
+        for w, h, mobile in ((1920, 1080, False), (1440, 900, False), (390, 844, True)):
+            with self.subTest(width=w):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile})
+                self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                self._open_guest(b)
+                time.sleep(0.3)   # the ResizeObserver layout
+                names = b.execute_script(self.NAMES_JS)
+                for n in names:
+                    self.assertTrue(n["inside"], "%s crosses a wall of its room at %d px: %r" % (n["name"], w, n))
+                entry = next(n for n in names if n["name"] == "Entry")
+                if entry["atCorners"] and not entry["atFits"]:
+                    crossed.append(w)
+                if os.environ.get("DC_SHOTS"):
+                    b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "b5-notched-%d.png" % w))
+        # The slot really is where the name would go, with its corners all inside.
+        self.assertIn(1920, crossed, "the test plan's slot no longer cuts the Entry name at 1920 px")
 
     def _square_room(self, doc, floor, name, x0, y0, side):
         pts = [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)]

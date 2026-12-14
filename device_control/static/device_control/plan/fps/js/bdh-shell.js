@@ -1114,7 +1114,7 @@
     $('bdhModePreview').addEventListener('click', () => setPreview(true));
     $('bdhSnapChip').addEventListener('click', snapMenu);
     document.addEventListener('keydown', (ev) => {
-      if (ev.key !== 'Escape' || document.querySelector('.xmodal')) return;
+      if (ev.key !== 'Escape' || document.querySelector('.xmodal') || preview) return;
       if (menu) { closeMenu(); return; }
       if (snapPop) { closeSnap(); return; }
       if (pend) { stopPlacing(); return; }
@@ -1173,6 +1173,9 @@
     ready,
     stopDrags,
     refreshChrome: () => { if (S().project) paintUndo(); },
+    // Preview covers the editor: its keyboard shortcuts must not act on the
+    // draft behind it (an arrow on a preview slider nudged the selected room).
+    previewing: () => preview,
     mode: () => (trace ? 'trace' : 'edit'),
     tracePanel,
     openTrace,

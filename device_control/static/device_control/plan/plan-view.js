@@ -58,6 +58,7 @@ function mount(root) {
         return e;
     }
     function toast(msg) {
+        if (dead) return;   // the view is gone (Back to editing): no toast in the editor
         if (window.bdh && typeof window.bdh.toast === 'function') window.bdh.toast(msg);
         else {
             var t = document.getElementById('dcp-toast') || root.appendChild(el('div', 'dcp-toast'));
@@ -372,6 +373,25 @@ function mount(root) {
             if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) r = !r;
         }
         return r;
+    }
+    // Whether the rectangle (plan units) lies wholly inside the room's
+    // polygon. Its four corners inside isn't enough: in an L-shaped or
+    // notched room a wall can cut across the rectangle between them. So no
+    // room corner may sit strictly inside it and no wall may cross its sides.
+    function rectInside(rc, pts) {
+        var cs = [{ x: rc.l, y: rc.t }, { x: rc.r, y: rc.t }, { x: rc.r, y: rc.b }, { x: rc.l, y: rc.b }];
+        if (!cs.every(function (c) { return inside(c, pts); })) return false;
+        function cross(o, a, b) { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x); }
+        function crosses(p1, p2, q1, q2) {
+            var d1 = cross(q1, q2, p1), d2 = cross(q1, q2, p2), d3 = cross(p1, p2, q1), d4 = cross(p1, p2, q2);
+            return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+        }
+        for (var i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+            var a = pts[i], b = pts[j];
+            if (a.x > rc.l && a.x < rc.r && a.y > rc.t && a.y < rc.b) return false;
+            for (var k = 0; k < 4; k++) if (crosses(a, b, cs[k], cs[(k + 1) % 4])) return false;
+        }
+        return true;
     }
 
     function drawOpening(g, o, a, b) {
@@ -718,6 +738,10 @@ function mount(root) {
                 [[box.l, box.t], [box.r, box.t], [box.l, box.b], [box.r, box.b]].forEach(function (c) {
                     if (!inside({ x: T.px(c[0]), y: T.py(c[1]) }, r.pts)) { cost += w * h * 2; out++; }
                 });
+                // Corners inside but a wall across it (an L-shaped room).
+                if (!out && !rectInside({ l: T.px(box.l), r: T.px(box.r), t: T.py(box.t), b: T.py(box.b) }, r.pts)) {
+                    cost += w * h * 2; out++;
+                }
                 if (box.l < 0 || box.t < 0 || box.r > T.rect.width || box.b > T.rect.height) cost += w * h * 100;
                 cost += k * 0.01;   // prefer the room's middle when it's clear
                 if (!best || cost < best.cost) best = { cost: cost, hit: hit, out: out, x: x, y: y, box: box };
@@ -1099,8 +1123,8 @@ function mount(root) {
         var asked = plan;
         return post(URLS.action, { device_id: d.id, plan_revision: d._rev, action: action, value: value })
             .then(function (j) {
-                // Another plan loaded meanwhile: its cache isn't ours to touch.
-                if (plan !== asked) return;
+                // Another plan loaded meanwhile (or the view is gone): its cache isn't ours to touch.
+                if (dead || plan !== asked) return;
                 if (j._status === 409 && j.stale) {
                     toast('Plan updated, try again');
                     return loadPlan();
@@ -1112,10 +1136,10 @@ function mount(root) {
                     toast(d.label + ': ' + (j.error || 'not responding right now').replace(/^./, function (c) { return c.toLowerCase(); }));
                     return;
                 }
-                setTimeout(function () { busy[d.id] = 0; fetchStates(); }, 2500);
+                setTimeout(function () { if (dead) return; busy[d.id] = 0; fetchStates(); }, 2500);
             })
             .catch(function () {
-                if (plan !== asked) return;
+                if (dead || plan !== asked) return;
                 if (prev) states[d.id] = prev;
                 busy[d.id] = 0;
                 repaint();
@@ -1212,13 +1236,14 @@ function mount(root) {
         btn.disabled = true;
         btn.textContent = 'Turning off…';
         post(URLS.floorOff, { floor_id: floorId, plan_revision: rev }).then(function (j) {
+            if (dead) return;
             if (j._status === 409 && j.stale) { toast('Plan updated, try again'); return loadPlan(); }
             if (j.failed && j.failed.length) toast("Couldn't turn off: " + j.failed.join(', '));
             else if (j.skipped && j.skipped.length) toast('Not responding right now: ' + j.skipped.join(', '));
             fetchStates();
         }).catch(function () {
             toast('Not responding right now');
-        }).then(renderSummary);
+        }).then(function () { if (!dead) renderSummary(); });
     }
 
     function moreDevices() {
@@ -1374,6 +1399,7 @@ function mount(root) {
     }
 
     function loadPlan() {
+        if (dead) return Promise.resolve();
         closePanel();
         closeSheets();
         return fetch(URLS.plan + (PREVIEW ? '?preview=1' : ''), { credentials: 'same-origin' })
