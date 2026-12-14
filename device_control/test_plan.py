@@ -5220,6 +5220,41 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         ops, _ = self._saved_opening_walls()
         self.assertEqual([o["wall"] for o in ops], [((30.5, 35.5), (40, 35.5))], ops)
 
+    def test_a_door_type_change_at_a_join_keeps_it_on_its_stretch(self):
+        """Reviewer on #32: a 28 in door ending just short of where the
+        entry meets the stairs, changed to Double, was widened first and
+        its stretch worked out after, from the wider door's centre, which by
+        then was past the join: the door jumped onto the hall's stretch with
+        the stairs. A type change keeps the door's centre on the stretch it
+        is on and fits it there."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        self._place_opening(38, 35.5, "door")
+        oid = b.execute_script("const o = Store.floor().openings[0]; Store.select('opening', o.id); return o.id")
+        self._until("return document.querySelector('input[aria-label=\"Width\"]')")
+        inches = lambda: b.execute_script(
+            "const o = Store.floor().openings.find((x) => x.id === arguments[0]); return Math.round(o.w * 12 * 1000) / 1000", oid)
+        typed, press = self._width_tools(inches)
+        self.assertEqual(typed("28 in"), 28)
+        # Slide it up to the join: it ends at 39.9 ft.
+        b.execute_script("""const o = Store.floor().openings.find((x) => x.id === arguments[0]);
+            Store.mutate(() => { o.at = 39.9 - o.w; }, 'move');""", oid)
+        self._settled_or_why()
+        self.assertEqual(press("Double"), 60, "a double door isn't 5 ft")
+        a, z = b.execute_script(
+            "const o = Store.floor().openings.find((x) => x.id === arguments[0]); return [o.at, o.at + o.w]", oid)
+        self.assertGreaterEqual(a, 30.5 - 1e-6, (a, z))
+        self.assertLessEqual(z, 40 + 1e-6, "the double door moved past the join onto the stairs' stretch: %r" % ((a, z),))
+        self.assertAlmostEqual(a, 35, places=3, msg="the double door isn't pushed back from the join: %r" % ((a, z),))
+        self._settled_or_why()
+        ops, _ = self._saved_opening_walls()
+        self.assertEqual([(o["kind"], o["wall"]) for o in ops], [("double", ((30.5, 35.5), (40, 35.5)))], ops)
+        self._shot("b4-1920-double-at-join.png")
+
     def test_rooms_and_doors_added_after_reopening_save(self):
         """#33: new rooms, doors and windows got ids that were unique only
         within one editing session, so after reopening the editor the next
@@ -5951,6 +5986,12 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertEqual(got["over"], [], got)
                 self.assertLessEqual(got["navOverflow"], 0, got)
                 self.assertLessEqual(got["navBottom"], got["wsTop"] + 0.5, "the top bar covers the plan: %r" % got)
+                # UX: on the two-row bar Edit and Preview are icons only;
+                # their names must still reach a screen reader.
+                if b.execute_script("return document.body.classList.contains('xnav-two')"):
+                    for bid, name in (("bdhModeEdit", "Edit"), ("bdhModePreview", "Preview")):
+                        self.assertEqual(b.find_element("id", bid).accessible_name.strip(), name,
+                                         "%s has no accessible name at %d px" % (bid, w))
                 self._shot("b4-topbar-%d-%dfl.png" % (w, floors))
                 b.execute_script("document.getElementById('bdhModePreview').click()")
                 pv = self._until("""

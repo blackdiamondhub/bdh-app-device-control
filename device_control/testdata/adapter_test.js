@@ -716,6 +716,97 @@ function adapterTests(A, doc) {
     check('door span: the entry\'s outside stretch', span(entry, 'n', 27) === canon({ lo: 26, hi: 30.5, len: 4.5 }), span(entry, 'n', 27));
     check('door span: a side with no corners on it', span(entry, 's', 30) === canon({ lo: 26, hi: 40, len: 14 }), span(entry, 's', 30));
   }
+  // 25. A reopened plan moved as a group keeps working (reviewer on #34):
+  //     the hall, entry and stairs saved with a door near the join, then
+  //     reopened and moved 2 ft along the shared wall. The cut at the join
+  //     moves with the rooms; a cut left at the old join split the door in
+  //     two and every later save was refused.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Fg'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    const pf = p.floors[0];
+    const rect = (id, name, x, y, w, hh) => ({ id, name, shape: 'rect', rect: [x, y, w, hh], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    const hall = rect('room_h', 'Hall', 30.5, 31, 25, 4.5), entry = rect('room_e', 'Entry', 26, 35.5, 14, 7), stairs = rect('room_s', 'Stairs', 40, 35.5, 15.5, 7);
+    pf.rooms.push(hall, entry, stairs);
+    const sideOf = (r, w) => A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === w).index;
+    pf.openings.push({ id: 'op_join', type: 'door', room: 'room_h', wall: 's', edge: sideOf(hall, 's'), at: 37, w: 2.5 });
+    const xsOn = (d, y) => { const vx = new Map(d.vertices.map((v) => [v.id, v])); const xs = new Set();
+      for (const e of d.edges) { const a = vx.get(e.v1), b = vx.get(e.v2); if (a.y === y * 12 && b.y === y * 12) { xs.add(a.x / 12); xs.add(b.x / 12); } }
+      return [...xs].sort((a, b) => a - b); };
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('group move: first save threw: ' + e.message); }
+    if (d) {
+      if (A._test.newSession) A._test.newSession();
+      const p2 = A.toFps(clone(d));
+      const f2 = p2.floors[0];
+      for (const r of f2.rooms) r.rect[0] += 2;
+      for (const o of f2.openings) o.at += 2;
+      A.placeSideKinds(p2);
+      let d2 = null;
+      try { d2 = save(p2, clone(d)); } catch (e) { fails.push('group move: save after the move threw: ' + e.message); }
+      if (d2) {
+        check('group move: the join moved with the rooms', canon(xsOn(d2, 35.5)) === canon([28, 32.5, 42, 57.5]), canon(xsOn(d2, 35.5)));
+        const o = d2.openings[0], e = o && d2.edges.find((x) => x.id === o.edge);
+        const vx = new Map(d2.vertices.map((v) => [v.id, v]));
+        check('group move: the door is on the hall-entry wall', !!e && Math.min(vx.get(e.v1).x, vx.get(e.v2).x) === 32.5 * 12 &&
+          Math.max(vx.get(e.v1).x, vx.get(e.v2).x) === 42 * 12, canon(e));
+        // A later, unrelated edit still saves.
+        if (A._test.newSession) A._test.newSession();
+        const p3 = A.toFps(clone(d2));
+        p3.floors[0].rooms.find((r) => r.name === 'Hall').name = 'Upper hall';
+        try { save(p3, clone(d2)); } catch (e2) { fails.push('group move: a later rename threw: ' + e2.message); }
+      }
+      // Same move without a fresh reopen in between: the reopened project
+      // itself, moved a second time, then renamed.
+      for (const r of f2.rooms) r.rect[0] += 2;
+      for (const o of f2.openings) o.at += 2;
+      f2.rooms.find((r) => r.name === 'Hall').name = 'Hall 2';
+      try { save(p2, clone(d)); } catch (e) { fails.push('group move: a second move and rename threw: ' + e.message); }
+    }
+  }
+  // 26. The width the editor allows is the width a save accepts (reviewer
+  //     on #32): one resolver for both, also for a cut in the middle of a
+  //     side after its room moved across that side.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Fx'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    const pf = p.floors[0];
+    const rect = (id, name, x, y, w, hh) => ({ id, name, shape: 'rect', rect: [x, y, w, hh], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    pf.rooms.push(rect('room_h', 'Hall', 30.5, 31, 25, 4.5), rect('room_e', 'Entry', 26, 35.5, 14, 7), rect('room_s', 'Stairs', 40, 35.5, 15.5, 7));
+    const sideOf = (r, w) => A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === w).index;
+    pf.openings.push({ id: 'op_w', type: 'door', room: 'room_h', wall: 's', edge: sideOf(pf.rooms[0], 's'), at: 37, w: 2.5 });
+    let d = null;
+    try { d = save(p, clone(m)); } catch (e) { fails.push('one resolver: first save threw: ' + e.message); }
+    const trySave = (pp, prev) => { try { save(pp, clone(prev)); return true; } catch (e) { return false; } };
+    if (d) {
+      // (a) The hall moved off the other two: its south side is whole.
+      if (A._test.newSession) A._test.newSession();
+      const p2 = A.toFps(clone(d));
+      const f2 = p2.floors[0], h2 = f2.rooms.find((r) => r.name === 'Hall'), o2 = f2.openings[0];
+      h2.rect[1] -= 5;
+      const s2 = A.openingSpan(f2, h2, o2);
+      check('one resolver: moved off, the whole side', canon(s2) === canon({ lo: 30.5, hi: 55.5, len: 25 }), canon(s2));
+      o2.at = s2.lo; o2.w = s2.len;
+      check('one resolver: moved off, the full width saves', trySave(p2, d));
+      // (b) Only the hall left, with the cut at the old join: the cut is
+      //     the hall's own and moves with it. Span and save agree on it.
+      const d3 = clone(d);
+      d3.rooms = d3.rooms.filter((r) => r.name === 'Hall');
+      if (A._test.newSession) A._test.newSession();
+      const p3 = A.toFps(d3);
+      const f3 = p3.floors[0], h3 = f3.rooms[0], o3 = f3.openings[0];
+      check('one resolver: the hall keeps its own cut', (h3.bdh.splits || []).length === 1, canon(h3.bdh.splits));
+      h3.rect[1] -= 5;
+      const s3 = A.openingSpan(f3, h3, o3);
+      check('one resolver: moved across, the cut moved with the hall', canon(s3) === canon({ lo: 30.5, hi: 40, len: 9.5 }), canon(s3));
+      o3.at = s3.lo; o3.w = s3.len;
+      check('one resolver: the clamped width saves', trySave(p3, d3));
+      o3.w = s3.len + 2 / 12;
+      check('one resolver: wider than the stretch is refused', !trySave(p3, d3));
+    }
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {
