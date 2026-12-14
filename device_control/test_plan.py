@@ -19,7 +19,7 @@ from unittest.mock import patch
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
-from django.test import TestCase, override_settings, tag
+from django.test import TestCase, modify_settings, override_settings, tag
 from django.urls import reverse
 
 from . import plan_views
@@ -863,6 +863,28 @@ def on(**attrs):
 
 
 DIMMABLE = {"supported_color_modes": ["brightness"]}
+
+
+# On a hub, the app's pages come through the hub's app proxy on the app's own
+# port, and the proxy adds "frame-ancestors <hub origin>" to every response
+# (BlackDiamondHub broker/proxy.response_headers). The editor's browser tests
+# run behind the same header, with the hub on another origin, so anything the
+# editor frames from the app is refused here as it is on a hub (#48).
+HUB_PROXY_ORIGIN = "http://hub.invalid:8000"
+
+
+class HubProxyFrameAncestors:
+    """Test middleware: the hub app proxy's Content-Security-Policy."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        policy = "frame-ancestors " + HUB_PROXY_ORIGIN
+        old = response.get("Content-Security-Policy")
+        response["Content-Security-Policy"] = old + ", " + policy if old else policy
+        return response
 
 
 class GuestApiTests(PlanTestBase):
@@ -2507,8 +2529,10 @@ class ForkInventoryTests(TestCase):
 
 
 @tag("selenium")
+@modify_settings(MIDDLEWARE={"append": "device_control.test_plan.HubProxyFrameAncestors"})
 class EditorBrowserTests(StaticLiveServerTestCase):
-    """Bug classes in the editor's own JS, checked in a real browser."""
+    """Bug classes in the editor's own JS, checked in a real browser, served
+    with the hub proxy's frame-ancestors header (see HubProxyFrameAncestors)."""
 
     @classmethod
     def setUpClass(cls):
@@ -6009,6 +6033,129 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 b.execute_script("[...document.querySelectorAll('.pvbar button')][0].click()")
                 self._until("return !document.querySelector('.pvbar') || !document.querySelector('.pvbar').offsetParent")
 
+    # ---- b5: the preview on a real hub (#48, #49) ----
+
+    PREVIEW_READY_JS = """
+        const r = document.querySelector('.pvwrap .dcp');
+        return !!r && r.dataset.states === 'ready' && r.querySelectorAll('.dcp-layer .dcp-btn').length >= arguments[0];"""
+
+    def _preview_doc(self):
+        return self.rooms_doc([("Great room", 0, 0, 24, 16), ("Den", 24, 0, 14, 16)],
+                              pins=[("light.great_room", 8, 8), ("light.den", 31, 8)])
+
+    def _open_preview(self, doc, ha, width, height):
+        """The editor on the draft, then Preview, waiting until the guest view
+        of the draft has drawn its pins and applied the first states."""
+        p = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, [], width, height)
+        self.browser.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 2, timeout=15,
+                    msg="the preview never drew the draft at %d px" % width)
+
+    def test_the_preview_draws_the_draft_under_the_hub_proxys_csp(self):
+        """#48: on a hub the preview was blank. It framed the guest page from
+        the app's own origin, and the hub proxy's "frame-ancestors <hub>" on
+        every app response refuses that frame, since the editor (on the app
+        origin) is one of its ancestors. These tests are served with that
+        header and the hub on another origin. The preview draws the draft's
+        rooms and pins in the editor page itself, with no frame; a tap works
+        the real device through the preview path; Back to editing stops it
+        (no more state reads)."""
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        call = patch("device_control.plan_views.call_service", return_value=(True, None))
+        called = call.start()
+        self.addCleanup(call.stop)
+        self._open_preview(self._preview_doc(), ha, 1920, 1080)
+        b = self.browser
+        csp = b.execute_script(
+            "return fetch(location.href, {credentials: 'same-origin'}).then((r) => r.headers.get('content-security-policy'))")
+        self.assertIn("frame-ancestors " + HUB_PROXY_ORIGIN, csp or "")
+        got = b.execute_script("""
+            const r = document.querySelector('.pvwrap .dcp');
+            return {frames: document.querySelectorAll('iframe, frame, object, embed').length,
+                    names: [...r.querySelectorAll('.dcp-room-name')].map((n) => n.textContent),
+                    pins: [...r.querySelectorAll('.dcp-layer .dcp-btn')].map((x) => x.getAttribute('aria-label') || ''),
+                    summary: (r.querySelector('.dcp-summary') || {}).textContent || '',
+                    preview: r.dataset.preview};""")
+        self.assertEqual(got["frames"], 0, got)
+        self.assertEqual(sorted(got["names"]), ["Den", "Great room"], got)
+        self.assertEqual(len(got["pins"]), 2, got)
+        self.assertEqual(got["preview"], "1", got)
+        self.assertIn("1 light", got["summary"], got)
+        self.assertIsNone(store.published(), "the preview needs no published plan: it is the draft")
+        self._shot("b5-preview-1920.png")
+        # A tap on the off light turns it on, through the preview (draft) path.
+        b.execute_script("""
+            const x = [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn')]
+              .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().startsWith('den'));
+            x.click();""")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda x: called.call_count == 1)
+        self.assertEqual(called.call_args.args[:3], ("light", "turn_on", "light.den"))
+        # Back to editing: the view is gone and polls no more.
+        b.execute_script("document.querySelector('.pvbar button').click()")
+        self._until("return !document.querySelector('.pvwrap') && !document.querySelector('.dcp')")
+        self.assertEqual(b.execute_script("return document.getElementById('bdhModeEdit').getAttribute('aria-pressed')"), "true")
+        n = len(ha.calls)
+        time.sleep(6)   # longer than the guest view's 5 s poll
+        self.assertEqual(len(ha.calls), n, "the preview kept polling after Back to editing")
+
+    def test_the_preview_banner_covers_no_control(self):
+        """#49: at 390 x 844 the floating "Preview of your draft" banner sat
+        over the floor's "Turn off main floor lights" button. The banner is a
+        row of its own above the preview: at every size, scrolled to the top
+        and to the bottom, every control in the preview is the thing under
+        its own centre, and the floor-off button can be scrolled to and hit."""
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        b = self.browser
+        for w, h in ((390, 844), (1280, 800), (1920, 1080)):
+            with self.subTest(width=w):
+                self._open_preview(self._preview_doc(), ha, w, h)
+                got = b.execute_script("""
+                    const wrap = document.querySelector('.pvwrap'), bar = wrap.querySelector('.pvbar');
+                    const body = wrap.querySelector('.pvbody'), vr = body.getBoundingClientRect();
+                    const br = bar.getBoundingClientRect(), bb = bar.querySelector('button').getBoundingClientRect();
+                    const res = {W: innerWidth, bar: [br.left, br.top, br.right, br.bottom], bodyTop: vr.top,
+                                 back: [bb.left, bb.right, bb.height], covered: [], checked: 0};
+                    const check = () => {
+                      wrap.querySelectorAll('.pvbody button').forEach((x) => {
+                        const cs = getComputedStyle(x);
+                        if (!x.getClientRects().length || cs.pointerEvents === 'none' || cs.visibility === 'hidden') return;
+                        const r = x.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+                        if (cy < vr.top || cy > Math.min(vr.bottom, innerHeight) || cx < vr.left || cx > vr.right) return;
+                        res.checked++;
+                        const e = document.elementFromPoint(cx, cy);
+                        if (!e || !(e === x || x.contains(e)))
+                          res.covered.push((x.textContent || x.getAttribute('aria-label') || '').trim() + ' under ' +
+                                           (e ? e.tagName + '.' + (e.getAttribute('class') || '') : 'nothing'));
+                      });
+                    };
+                    body.scrollTop = 0; check();
+                    body.scrollTop = body.scrollHeight; check();
+                    const off = wrap.querySelector('.dcp-floor-off');
+                    off.scrollIntoView({block: 'nearest'});
+                    const r = off.getBoundingClientRect(), e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    res.off = {text: off.textContent, hit: !!e && (e === off || off.contains(e)), top: r.top, bottom: r.bottom};
+                    return res;""")
+                self._shot("b5-preview-banner-%d.png" % w)
+                self.assertLessEqual(got["bar"][3], got["bodyTop"] + 0.5, "the banner overlaps the preview: %r" % got)
+                self.assertGreaterEqual(got["bar"][0], -0.5, got)
+                self.assertLessEqual(got["bar"][2], got["W"] + 0.5, got)
+                self.assertGreaterEqual(got["back"][0], 0, got)
+                self.assertLessEqual(got["back"][1], got["W"] + 0.5, "Back to editing is cut off: %r" % got)
+                self.assertGreaterEqual(got["back"][2], 47.5, got)
+                # At least the floor-off button, at both scroll positions
+                # (the phone overview draws rooms, not pins, as its controls).
+                self.assertGreaterEqual(got["checked"], 2, got)
+                self.assertEqual(got["covered"], [], "controls covered at %d px: %r" % (w, got))
+                self.assertIn("Turn off main floor lights", got["off"]["text"], got)
+                self.assertTrue(got["off"]["hit"], "the floor-off button is covered at %d px: %r" % (w, got))
+                self.assertGreaterEqual(got["off"]["top"], got["bodyTop"] - 0.5, got)
+                b.execute_script("document.querySelector('.pvbar button').click()")
+                self._until("return !document.querySelector('.pvwrap')")
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""
@@ -6899,6 +7046,82 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 time.sleep(1)
                 self.call.assert_not_called()
                 self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-picker, .dcp-sheet-back"))
+
+    # Every room name on the guest plan: its box, its room's box (screen px,
+    # through the plan SVG's own transform), whether it is shown and whether
+    # all four corners of a shown name are inside its own room.
+    NAMES_JS = """
+        const root = document.getElementById('dc-plan');
+        const m = root.querySelector('.dcp-svg').getScreenCTM();
+        const P = (p) => ({x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f});
+        const inside = (p, pts) => { let r = false;
+          for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], c = pts[j];
+            if ((a.y > p.y) !== (c.y > p.y) && p.x < (c.x - a.x) * (p.y - a.y) / (c.y - a.y) + a.x) r = !r; }
+          return r; };
+        return [...root.querySelectorAll('.dcp-room-name')].map((n) => {
+          const pts = n._room.pts.map(P), xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+          const shown = !n.hidden && n.getClientRects().length > 0;
+          const was = n.hidden; n.hidden = false; const w = n.offsetWidth, h = n.offsetHeight; n.hidden = was;
+          const r = n.getBoundingClientRect(), e = 0.5;
+          const corners = [[r.left + e, r.top + e], [r.right - e, r.top + e], [r.left + e, r.bottom - e], [r.right - e, r.bottom - e]];
+          return {name: n._room.name, shown, w, h,
+                  roomW: Math.max(...xs) - Math.min(...xs), roomH: Math.max(...ys) - Math.min(...ys),
+                  inside: !shown || corners.every((c) => inside({x: c[0], y: c[1]}, pts)),
+                  centre: P({x: (Math.min(...n._room.pts.map((p) => p.x)) + Math.max(...n._room.pts.map((p) => p.x))) / 2,
+                             y: (Math.min(...n._room.pts.map((p) => p.y)) + Math.max(...n._room.pts.map((p) => p.y))) / 2})};
+        });"""
+
+    def test_a_room_name_wider_than_its_room_is_left_out(self):
+        """#47: a name with no spot fully inside its room was still drawn at
+        its least-bad spot, over the next room, where it pushed that room's
+        own name away. Sun Peaks: Garage Storage (10'6" x 6'6") beside
+        Laundry / Ski Room (16' x 14'6"). A shown name is always wholly
+        inside its own room; one that fits nowhere in it is left out, as one
+        a pin covers is; the neighbour keeps its name."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = EditorBrowserTests.rooms_doc(
+            [("Garage Storage", 0, 0, 10.5, 6.5), ("Laundry / Ski Room", 10.5, 0, 16, 14.5),
+             ("Great room", 26.5, 0, 30, 20)],
+            pins=[("light.garage_storage", 5.25, 3.25), ("light.laundry", 18.5, 7.25), ("light.great_room", 41.5, 10)])
+        for ent in ("light.garage_storage", "light.laundry", "light.great_room"):
+            self.ha.states[ent] = {"state": "off", "attributes": {}}
+        self._republish(doc)
+        b = self.browser
+        sizes = ((1920, 1080, False), (1440, 900, False), (390, 844, True))
+        squeezed, fits = [], []
+        for w, h, mobile in sizes:
+            with self.subTest(width=w):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile})
+                self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                self._open_guest(b)
+                time.sleep(0.3)   # the ResizeObserver layout
+                views = [("whole floor", b.execute_script(self.NAMES_JS))]
+                if mobile:
+                    # Zoomed into the laundry room, Garage Storage is drawn larger.
+                    c = next(n["centre"] for n in views[0][1] if n["name"].startswith("Laundry"))
+                    b.execute_script(self.CLICK_AT_JS, c["x"], c["y"])
+                    WebDriverWait(b, 10).until(lambda x: x.execute_script(
+                        "return document.getElementById('dc-plan').classList.contains('dcp-zoomed')"))
+                    time.sleep(0.3)
+                    views.append(("zoomed", b.execute_script(self.NAMES_JS)))
+                for where, names in views:
+                    by = {n["name"]: n for n in names}
+                    for n in names:
+                        self.assertTrue(n["inside"], "%s is drawn outside its room at %d px (%s): %r" % (n["name"], w, where, n))
+                    g = by["Garage Storage"]
+                    if g["w"] > g["roomW"] or g["h"] > g["roomH"]:
+                        squeezed.append((w, where))
+                        self.assertFalse(g["shown"], "Garage Storage is wider than its room and still shown: %r" % g)
+                    # The neighbour keeps its own name whenever it fits there.
+                    lr = by["Laundry / Ski Room"]
+                    if not mobile and lr["w"] + 8 < lr["roomW"]:
+                        fits.append((w, where))
+                        self.assertTrue(lr["shown"], "Laundry lost its name at %d px: %r" % (w, names))
+                if os.environ.get("DC_SHOTS"):
+                    b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "b5-room-names-%d.png" % w))
+        self.assertIn((1920, "whole floor"), squeezed, "the test plan no longer squeezes Garage Storage at 1920 px")
+        self.assertIn((1920, "whole floor"), fits, "the test plan no longer gives Laundry room for its name at 1920 px")
 
     def _square_room(self, doc, floor, name, x0, y0, side):
         pts = [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)]

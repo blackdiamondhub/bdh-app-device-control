@@ -86,6 +86,7 @@
     if (r) r.disabled = !Store.canRedo() || preview;
   }
 
+  let previewView = null;   // the mounted guest view while previewing
   function setPreview(on) {
     if (on) stopDrags();
     if (on && (S().dirty || E().saveStateNow !== 'clean')) { UI().toast('Wait for the draft to save, then preview it.', true); return; }
@@ -94,16 +95,30 @@
     $('bdhModePreview').setAttribute('aria-pressed', String(on));
     const ws = document.querySelector('.workspace');
     const old = ws.querySelector('.pvwrap');
+    if (previewView) { previewView.destroy(); previewView = null; }
     if (old) old.remove();
-    const oldBar = ws.querySelector('.pvbar');
-    if (oldBar) oldBar.remove();
     if (on) {
       const { h, btn, ic } = UI();
-      ws.append(h('div', { class: 'pvwrap' }, h('iframe', { src: $('fpe-root').dataset.previewUrl, title: 'Guest view of your draft' })),
-        h('div', { class: 'pvbar' }, h('span', { html: ic('eye') }), h('span', null, 'Preview of your draft. Taps work the real devices.'),
-          btn('pbtn pri', 'edit', 'Back to editing', () => setPreview(false))));
+      // The guest view of the draft, drawn in this page by plan-view.js (the
+      // same code and data as the Lights tab). Never an iframe: on a hub the
+      // proxy sends "frame-ancestors <hub>" with every app page, and this
+      // page (on the app's own origin) is then an ancestor the frame refuses.
+      const r = $('fpe-root').dataset;
+      const plan = h('div', { class: 'dcp', 'data-preview': '1', 'data-plan-url': r.planUrl, 'data-states-url': r.statesUrl,
+        'data-action-url': r.actionUrl, 'data-floor-off-url': r.floorOffUrl, 'data-csrf': csrfToken(),
+        role: 'region', 'aria-label': 'Guest view of your draft' });
+      // The banner is a row of its own above the plan, so it never covers a control.
+      ws.append(h('div', { class: 'pvwrap' },
+        h('div', { class: 'pvbar' }, h('span', { class: 'pvic', html: ic('eye') }), h('span', { class: 'pvtx' }, 'Preview of your draft. Taps work the real devices.'),
+          btn('pbtn pri', 'edit', 'Back to editing', () => setPreview(false))),
+        h('div', { class: 'pvbody' }, plan)));
+      previewView = window.BDHPlanView.mount(plan);
     }
     paintUndo();
+  }
+  function csrfToken() {
+    const i = document.querySelector('#fpe-root input[name=csrfmiddlewaretoken]');
+    return i ? i.value : '';
   }
 
   /* ---------- the rail ---------- */
