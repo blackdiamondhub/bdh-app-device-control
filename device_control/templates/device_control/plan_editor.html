@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Edit floor plan</title>
   <link rel="stylesheet" href="{% static 'device_control/plan/fps/css/app.css' %}">
+  <link rel="stylesheet" href="{% static 'device_control/plan/plan-view.css' %}">
   <link rel="stylesheet" href="{% static 'device_control/plan/fps/css/bdh-editor.css' %}">
   <link rel="stylesheet" href="{% static 'bdh/keyboard.css' %}">
 </head>
@@ -21,7 +22,10 @@
      data-media-url="{% url 'device_control_plan_media_upload' %}"
      data-entities-url="{% url 'device_control_plan_entities' %}"
      data-close-url="{% url 'device_control_plan_settings' %}"
-     data-preview-url="{% url 'device_control' %}?plan_preview=1"
+     data-plan-url="{% url 'device_control_plan' %}"
+     data-states-url="{% url 'device_control_plan_states' %}"
+     data-action-url="{% url 'device_control_plan_action' %}"
+     data-floor-off-url="{% url 'device_control_plan_floor_off' %}"
      data-library-url="{% static 'device_control/plan/fps/defaults/library.json' %}"
      data-themes-url="{% static 'device_control/plan/fps/defaults/themes.json' %}"
      data-flooring-url="{% static 'device_control/plan/fps/defaults/flooring.json' %}"
@@ -102,6 +106,7 @@
 <script src="{% static 'bdh/embed.js' %}"></script>
 <script src="{% static 'bdh/keyboard.js' %}"></script>
 <script src="{% static 'device_control/plan/plan-icons.js' %}"></script>
+<script src="{% static 'device_control/plan/plan-view.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/shapes.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/flooring.js' %}"></script>
 <script src="{% static 'device_control/plan/fps/js/sun.js' %}"></script>

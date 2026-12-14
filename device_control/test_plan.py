@@ -19,7 +19,7 @@ from unittest.mock import patch
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
-from django.test import TestCase, override_settings, tag
+from django.test import TestCase, modify_settings, override_settings, tag
 from django.urls import reverse
 
 from . import plan_views
@@ -863,6 +863,28 @@ def on(**attrs):
 
 
 DIMMABLE = {"supported_color_modes": ["brightness"]}
+
+
+# On a hub, the app's pages come through the hub's app proxy on the app's own
+# port, and the proxy adds "frame-ancestors <hub origin>" to every response
+# (BlackDiamondHub broker/proxy.response_headers). The editor's browser tests
+# run behind the same header, with the hub on another origin, so anything the
+# editor frames from the app is refused here as it is on a hub (#48).
+HUB_PROXY_ORIGIN = "http://hub.invalid:8000"
+
+
+class HubProxyFrameAncestors:
+    """Test middleware: the hub app proxy's Content-Security-Policy."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        policy = "frame-ancestors " + HUB_PROXY_ORIGIN
+        old = response.get("Content-Security-Policy")
+        response["Content-Security-Policy"] = old + ", " + policy if old else policy
+        return response
 
 
 class GuestApiTests(PlanTestBase):
@@ -2507,8 +2529,10 @@ class ForkInventoryTests(TestCase):
 
 
 @tag("selenium")
+@modify_settings(MIDDLEWARE={"append": "device_control.test_plan.HubProxyFrameAncestors"})
 class EditorBrowserTests(StaticLiveServerTestCase):
-    """Bug classes in the editor's own JS, checked in a real browser."""
+    """Bug classes in the editor's own JS, checked in a real browser, served
+    with the hub proxy's frame-ancestors header (see HubProxyFrameAncestors)."""
 
     @classmethod
     def setUpClass(cls):
@@ -6009,6 +6033,293 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 b.execute_script("[...document.querySelectorAll('.pvbar button')][0].click()")
                 self._until("return !document.querySelector('.pvbar') || !document.querySelector('.pvbar').offsetParent")
 
+    # ---- b5: the preview on a real hub (#48, #49) ----
+
+    PREVIEW_READY_JS = """
+        const r = document.querySelector('.pvwrap .dcp');
+        return !!r && r.dataset.states === 'ready' && r.querySelectorAll('.dcp-layer .dcp-btn').length >= arguments[0];"""
+
+    def _preview_doc(self):
+        return self.rooms_doc([("Great room", 0, 0, 24, 16), ("Den", 24, 0, 14, 16)],
+                              pins=[("light.great_room", 8, 8), ("light.den", 31, 8)])
+
+    def _open_preview(self, doc, ha, width, height):
+        """The editor on the draft, then Preview, waiting until the guest view
+        of the draft has drawn its pins and applied the first states."""
+        p = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, [], width, height)
+        self.browser.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 2, timeout=15,
+                    msg="the preview never drew the draft at %d px" % width)
+
+    def test_the_preview_draws_the_draft_under_the_hub_proxys_csp(self):
+        """#48: on a hub the preview was blank. It framed the guest page from
+        the app's own origin, and the hub proxy's "frame-ancestors <hub>" on
+        every app response refuses that frame, since the editor (on the app
+        origin) is one of its ancestors. These tests are served with that
+        header and the hub on another origin. The preview draws the draft's
+        rooms and pins in the editor page itself, with no frame; a tap works
+        the real device through the preview path; Back to editing stops it
+        (no more state reads)."""
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        call = patch("device_control.plan_views.call_service", return_value=(True, None))
+        called = call.start()
+        self.addCleanup(call.stop)
+        self._open_preview(self._preview_doc(), ha, 1920, 1080)
+        b = self.browser
+        csp = b.execute_script(
+            "return fetch(location.href, {credentials: 'same-origin'}).then((r) => r.headers.get('content-security-policy'))")
+        self.assertIn("frame-ancestors " + HUB_PROXY_ORIGIN, csp or "")
+        got = b.execute_script("""
+            const r = document.querySelector('.pvwrap .dcp');
+            return {frames: document.querySelectorAll('iframe, frame, object, embed').length,
+                    names: [...r.querySelectorAll('.dcp-room-name')].map((n) => n.textContent),
+                    pins: [...r.querySelectorAll('.dcp-layer .dcp-btn')].map((x) => x.getAttribute('aria-label') || ''),
+                    summary: (r.querySelector('.dcp-summary') || {}).textContent || '',
+                    preview: r.dataset.preview};""")
+        self.assertEqual(got["frames"], 0, got)
+        self.assertEqual(sorted(got["names"]), ["Den", "Great room"], got)
+        self.assertEqual(len(got["pins"]), 2, got)
+        self.assertEqual(got["preview"], "1", got)
+        self.assertIn("1 light", got["summary"], got)
+        self.assertIsNone(store.published(), "the preview needs no published plan: it is the draft")
+        self._shot("b5-preview-1920.png")
+        # A tap on the off light turns it on, through the preview (draft) path.
+        b.execute_script("""
+            const x = [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn')]
+              .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().startsWith('den'));
+            x.click();""")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda x: called.call_count == 1)
+        self.assertEqual(called.call_args.args[:3], ("light", "turn_on", "light.den"))
+        # Back to editing: the view is gone and polls no more.
+        b.execute_script("document.querySelector('.pvbar button').click()")
+        self._until("return !document.querySelector('.pvwrap') && !document.querySelector('.dcp')")
+        self.assertEqual(b.execute_script("return document.getElementById('bdhModeEdit').getAttribute('aria-pressed')"), "true")
+        n = len(ha.calls)
+        time.sleep(6)   # longer than the guest view's 5 s poll
+        self.assertEqual(len(ha.calls), n, "the preview kept polling after Back to editing")
+
+    def test_the_preview_banner_covers_no_control(self):
+        """#49: at 390 x 844 the floating "Preview of your draft" banner sat
+        over the floor's "Turn off main floor lights" button. The banner is a
+        row of its own above the preview: at every size, scrolled to the top
+        and to the bottom, every control in the preview is the thing under
+        its own centre, and the floor-off button can be scrolled to and hit."""
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        b = self.browser
+        for w, h in ((390, 844), (1280, 800), (1920, 1080)):
+            with self.subTest(width=w):
+                self._open_preview(self._preview_doc(), ha, w, h)
+                got = b.execute_script("""
+                    const wrap = document.querySelector('.pvwrap'), bar = wrap.querySelector('.pvbar');
+                    const body = wrap.querySelector('.pvbody'), vr = body.getBoundingClientRect();
+                    const br = bar.getBoundingClientRect(), bb = bar.querySelector('button').getBoundingClientRect();
+                    const res = {W: innerWidth, bar: [br.left, br.top, br.right, br.bottom], bodyTop: vr.top,
+                                 back: [bb.left, bb.right, bb.height], covered: [], checked: 0};
+                    const check = () => {
+                      wrap.querySelectorAll('.pvbody button').forEach((x) => {
+                        const cs = getComputedStyle(x);
+                        if (!x.getClientRects().length || cs.pointerEvents === 'none' || cs.visibility === 'hidden') return;
+                        const r = x.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+                        if (cy < vr.top || cy > Math.min(vr.bottom, innerHeight) || cx < vr.left || cx > vr.right) return;
+                        res.checked++;
+                        const e = document.elementFromPoint(cx, cy);
+                        if (!e || !(e === x || x.contains(e)))
+                          res.covered.push((x.textContent || x.getAttribute('aria-label') || '').trim() + ' under ' +
+                                           (e ? e.tagName + '.' + (e.getAttribute('class') || '') : 'nothing'));
+                      });
+                    };
+                    body.scrollTop = 0; check();
+                    body.scrollTop = body.scrollHeight; check();
+                    const off = wrap.querySelector('.dcp-floor-off');
+                    off.scrollIntoView({block: 'nearest'});
+                    const r = off.getBoundingClientRect(), e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    res.off = {text: off.textContent, hit: !!e && (e === off || off.contains(e)), top: r.top, bottom: r.bottom};
+                    return res;""")
+                self._shot("b5-preview-banner-%d.png" % w)
+                self.assertLessEqual(got["bar"][3], got["bodyTop"] + 0.5, "the banner overlaps the preview: %r" % got)
+                self.assertGreaterEqual(got["bar"][0], -0.5, got)
+                self.assertLessEqual(got["bar"][2], got["W"] + 0.5, got)
+                self.assertGreaterEqual(got["back"][0], 0, got)
+                self.assertLessEqual(got["back"][1], got["W"] + 0.5, "Back to editing is cut off: %r" % got)
+                self.assertGreaterEqual(got["back"][2], 47.5, got)
+                # At least the floor-off button, at both scroll positions
+                # (the phone overview draws rooms, not pins, as its controls).
+                self.assertGreaterEqual(got["checked"], 2, got)
+                self.assertEqual(got["covered"], [], "controls covered at %d px: %r" % (w, got))
+                self.assertIn("Turn off main floor lights", got["off"]["text"], got)
+                self.assertTrue(got["off"]["hit"], "the floor-off button is covered at %d px: %r" % (w, got))
+                self.assertGreaterEqual(got["off"]["top"], got["bodyTop"] - 0.5, got)
+                b.execute_script("document.querySelector('.pvbar button').click()")
+                self._until("return !document.querySelector('.pvwrap')")
+
+    def test_keys_in_the_preview_never_edit_the_draft(self):
+        """Reviewer (b5): the editor's window shortcuts still listened behind
+        the preview, so Arrow Up on a preview brightness slider dimmed the
+        light AND nudged the room selected in the editor (and autosaved it).
+        In Preview, arrows, Delete and Space belong to the guest view: the
+        light changes, the draft's revision and geometry don't."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+        ha = FakeHA({"light.great_room": on(brightness=128, **DIMMABLE), "light.den": {"state": "off", "attributes": {}}})
+        call = patch("device_control.plan_views.call_service", return_value=(True, None))
+        called = call.start()
+        self.addCleanup(call.stop)
+        p = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(self._preview_doc(), [], 1920, 1080)
+        b = self.browser
+        b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id)")
+        self._until("return !Store.S.dirty && BDHEditor.saveStateNow === 'clean'")
+        before = (store.draft().revision, copy.deepcopy(store.draft().doc))
+        geo = "return JSON.stringify([Store.S.selection, Store.floor().rooms.map((r) => PlanScene.roomPoints(r))])"
+        geo0 = b.execute_script(geo)
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 2, timeout=15)
+        # The on light opens its panel with the brightness slider.
+        b.execute_script("""
+            [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn')]
+              .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().startsWith('great')).click();""")
+        self._until("return document.querySelector('.pvwrap .dcp-slider')")
+        b.execute_script("document.querySelector('.pvwrap .dcp-slider').focus()")
+        self.assertTrue(b.execute_script("return document.activeElement.classList.contains('dcp-slider')"))
+        ActionChains(b).send_keys(Keys.ARROW_UP, Keys.ARROW_RIGHT, Keys.ARROW_DOWN, Keys.ARROW_LEFT).perform()
+        # Focus on the page itself (nothing in the preview): still no edit.
+        b.execute_script("document.activeElement.blur()")
+        ActionChains(b).send_keys(Keys.ARROW_UP, Keys.DELETE, Keys.SPACE).perform()
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda x: called.call_count >= 1)
+        self.assertEqual(called.call_args_list[0].args[:3], ("light", "turn_on", "light.great_room"))
+        time.sleep(2.5)   # longer than the autosave debounce
+        self.assertEqual(b.execute_script(geo), geo0, "a key in the preview edited the draft behind it")
+        self.assertFalse(b.execute_script("return Store.S.dirty"))
+        self.assertEqual(store.draft().revision, before[0], "a key in the preview saved the draft")
+        self.assertEqual(store.draft().doc, before[1])
+
+    # Elements that can take focus, minus the editor's hidden FPS wiring.
+    FOCUSABLE_JS = """
+        return [...document.querySelectorAll('button, a[href], input, select, textarea, [tabindex], [contenteditable=true]')]
+          .filter((e) => !e.closest('[hidden], [aria-hidden=true]') && !e.disabled && e.getClientRects().length);"""
+    FOCUS_AT_JS = """
+        const a = document.activeElement;
+        if (!a || a === document.body) return {where: 'body'};
+        const where = a.closest('.pvwrap') ? 'preview' : a.closest('.xmode') ? 'switch' : 'editor';
+        return {where, what: a.tagName + '#' + a.id + '.' + a.className + ' ' + (a.textContent || '').trim().slice(0, 30)};"""
+
+    def test_tab_never_reaches_the_editor_under_the_preview(self):
+        """Reviewer (b5): in Preview the editor under it stayed in the tab
+        order, so Tab then Enter on the hidden "Delete room" deleted the
+        selected room and autosaved. In Preview the editor is inert; focus
+        starts on Back to editing, cycles only through the preview (and the
+        Edit/Preview switch), and goes back where it was afterwards."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+        ha = FakeHA({"light.great_room": on(brightness=128, **DIMMABLE), "light.den": {"state": "off", "attributes": {}}})
+        called = patch("device_control.plan_views.call_service", return_value=(True, None)).start()
+        self.addCleanup(patch.stopall)
+        patch("device_control.plan_views.get_entity_states", side_effect=ha).start()
+        self._open_with_ha(self._preview_doc(), [], 1920, 1080)
+        b = self.browser
+        b.execute_script("Store.select('room', Store.floor().rooms.find((r) => r.name === 'Great room').id)")
+        self._until("return !Store.S.dirty && BDHEditor.saveStateNow === 'clean'")
+        before = (store.draft().revision, copy.deepcopy(store.draft().doc))
+        geo = "return JSON.stringify([Store.S.selection, Store.floor().rooms.map((r) => PlanScene.roomPoints(r))])"
+        geo0 = b.execute_script(geo)
+        delete = b.execute_script(
+            "return [...document.querySelectorAll('#inspector button')].find((e) => e.textContent.includes('Delete room'))")
+        self.assertIsNotNone(delete, "the selected room's inspector has no Delete room button")
+        b.execute_script("arguments[0].focus()", delete)
+        outside = b.execute_script(self.FOCUSABLE_JS)
+        self.assertIn(delete, outside)
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 2, timeout=15)
+        self.assertEqual(b.execute_script("return document.activeElement.textContent.trim()"), "Back to editing",
+                         "focus didn't move to the preview")
+        # Native Tab and Shift+Tab, twice round: focus stays in the preview and the switch.
+        seen = []
+        for keys in ([Keys.TAB], [Keys.SHIFT, Keys.TAB]):
+            for _ in range(40):
+                if len(keys) == 1:
+                    ActionChains(b).send_keys(Keys.TAB).perform()
+                else:
+                    ActionChains(b).key_down(Keys.SHIFT).send_keys(Keys.TAB).key_up(Keys.SHIFT).perform()
+                at = b.execute_script(self.FOCUS_AT_JS)
+                seen.append(at)
+                self.assertNotEqual(at["where"], "editor", "Tab reached the editor under the preview: %r" % at)
+        self.assertTrue(any(a["where"] == "preview" and "dcp" in a["what"] for a in seen),
+                        "Tab never reached the preview's own controls: %r" % seen[:10])
+        # Everything that was focusable in the editor: it can't take focus
+        # now, and Enter or Space where focus lands does nothing to the draft.
+        for el in outside:
+            if b.execute_script("return !!arguments[0].closest('.xmode, .pvwrap')", el):
+                continue
+            b.execute_script("document.activeElement && document.activeElement.blur(); arguments[0].focus()", el)
+            at = b.execute_script(self.FOCUS_AT_JS)
+            self.assertNotEqual(at["where"], "editor", "an editor control took focus in Preview: %r" % at)
+            if at["where"] == "body":
+                ActionChains(b).send_keys(Keys.ENTER, Keys.SPACE, Keys.DELETE).perform()
+        # A real click on the covered Delete room lands on the preview, not on it.
+        hit = b.execute_script("""
+            const r = arguments[0].getBoundingClientRect();
+            const e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return !e || !!e.closest('.pvwrap');""", delete)
+        self.assertTrue(hit, "the Delete room button is still under the pointer in Preview")
+        time.sleep(2.5)   # longer than the autosave debounce
+        self.assertTrue(b.execute_script("return !!document.querySelector('.pvwrap')"), "the preview closed")
+        self.assertEqual(b.execute_script(geo), geo0, "a key in Preview edited the draft behind it")
+        self.assertFalse(b.execute_script("return Store.S.dirty"))
+        self.assertEqual(store.draft().revision, before[0], "a key in Preview saved the draft")
+        self.assertEqual(store.draft().doc, before[1])
+        called.assert_not_called()
+        # Back to editing with the keyboard: the editor is live again and focus is back.
+        b.execute_script("document.querySelector('.pvbar button').focus()")
+        ActionChains(b).send_keys(Keys.ENTER).perform()
+        self._until("return !document.querySelector('.pvwrap')")
+        self.assertEqual(b.execute_script("return document.querySelectorAll('[inert]').length"), 0)
+        self.assertTrue(b.execute_script("return document.activeElement === arguments[0]", delete),
+                        "focus didn't go back after Back to editing: %r" % b.execute_script(self.FOCUS_AT_JS))
+        ActionChains(b).key_down(Keys.SHIFT).send_keys(Keys.TAB).key_up(Keys.SHIFT).perform()
+        self.assertEqual(b.execute_script(self.FOCUS_AT_JS)["where"], "editor", "the editor stayed out of the tab order")
+        self.assertEqual(store.draft().revision, before[0])
+
+    def test_a_late_reply_after_back_to_editing_does_nothing(self):
+        """Reviewer (b5): an action still out when the preview closed toasted
+        its failure in the editor and could reload a plan nobody shows."""
+        import threading
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        gate = threading.Event()
+
+        def slow(*a, **k):
+            gate.wait(10)
+            return (False, "boom")
+        call = patch("device_control.plan_views.call_service", side_effect=slow)
+        called = call.start()
+        self.addCleanup(call.stop)
+        self.addCleanup(gate.set)
+        self._open_preview(self._preview_doc(), ha, 1920, 1080)
+        b = self.browser
+        b.execute_script("""
+            window.__toasts = [];
+            window.bdh = window.bdh || {};
+            const was = window.bdh.toast;
+            window.bdh.toast = function (m) { window.__toasts.push(String(m)); if (was) return was.apply(this, arguments); };
+            [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn')]
+              .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().startsWith('den')).click();""")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda x: called.call_count == 1)
+        b.execute_script("document.querySelector('.pvbar button').click()")
+        self._until("return !document.querySelector('.pvwrap')")
+        n = len(ha.calls)
+        gate.set()
+        time.sleep(3.5)   # the reply, then the 2.5 s re-read it would have set off
+        self.assertEqual(b.execute_script("return window.__toasts"), [], "the closed preview toasted in the editor")
+        self.assertEqual(len(ha.calls), n, "the closed preview read states after Back to editing")
+        self.assertFalse(b.execute_script("return document.querySelector('.dcp, .dcp-toast.show')"))
+
     def test_the_placement_coach_buttons_still_work(self):
         """Reviewer: the outline's button branch broke the coach's Done
         (placing a device) and Cancel (putting a shade on a window)."""
@@ -6899,6 +7210,131 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 time.sleep(1)
                 self.call.assert_not_called()
                 self.assertFalse(b.find_elements(By.CSS_SELECTOR, ".dcp-picker, .dcp-sheet-back"))
+
+    # Every room name on the guest plan: its box, its room's box (screen px,
+    # through the plan SVG's own transform), whether it is shown and whether
+    # all four corners of a shown name are inside its own room.
+    NAMES_JS = """
+        const root = document.getElementById('dc-plan');
+        const m = root.querySelector('.dcp-svg').getScreenCTM();
+        const P = (p) => ({x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f});
+        const inside = (p, pts) => { let r = false;
+          for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], c = pts[j];
+            if ((a.y > p.y) !== (c.y > p.y) && p.x < (c.x - a.x) * (p.y - a.y) / (c.y - a.y) + a.x) r = !r; }
+          return r; };
+        // The whole rectangle, not just its corners: in an L-shaped or
+        // notched room a wall can cross between corners that are all inside.
+        const cr = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        const sgnx = (p1, p2, q1, q2) => { const d1 = cr(q1, q2, p1), d2 = cr(q1, q2, p2), d3 = cr(p1, p2, q1), d4 = cr(p1, p2, q2);
+          return d1 * d2 < 0 && d3 * d4 < 0; };
+        const rectIn = (l, t, r, b, pts) => {
+          const cs = [{x: l, y: t}, {x: r, y: t}, {x: r, y: b}, {x: l, y: b}];
+          if (!cs.every((c) => inside(c, pts))) return false;
+          for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], c = pts[j];
+            if (a.x > l && a.x < r && a.y > t && a.y < b) return false;
+            for (let k = 0; k < 4; k++) if (sgnx(a, c, cs[k], cs[(k + 1) % 4])) return false; }
+          return true; };
+        return [...root.querySelectorAll('.dcp-room-name')].map((n) => {
+          const pts = n._room.pts.map(P), xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+          const shown = !n.hidden && n.getClientRects().length > 0;
+          const was = n.hidden; n.hidden = false; const w = n.offsetWidth, h = n.offsetHeight; n.hidden = was;
+          const r = n.getBoundingClientRect(), e = 0.5;
+          return {name: n._room.name, shown, w, h,
+                  roomW: Math.max(...xs) - Math.min(...xs), roomH: Math.max(...ys) - Math.min(...ys),
+                  inside: !shown || rectIn(r.left + e, r.top + e, r.right - e, r.bottom - e, pts),
+                  // Would the name, centred on the room's label point, fit?
+                  atFits: (() => { const a = P(n._room.at); return rectIn(a.x - w / 2, a.y - h / 2, a.x + w / 2, a.y + h / 2, pts); })(),
+                  atCorners: (() => { const a = P(n._room.at);
+                    return [[-1, -1], [1, -1], [1, 1], [-1, 1]].every(([sx, sy]) => inside({x: a.x + sx * w / 2, y: a.y + sy * h / 2}, pts)); })(),
+                  centre: P({x: (Math.min(...n._room.pts.map((p) => p.x)) + Math.max(...n._room.pts.map((p) => p.x))) / 2,
+                             y: (Math.min(...n._room.pts.map((p) => p.y)) + Math.max(...n._room.pts.map((p) => p.y))) / 2})};
+        });"""
+
+    def test_a_room_name_wider_than_its_room_is_left_out(self):
+        """#47: a name with no spot fully inside its room was still drawn at
+        its least-bad spot, over the next room, where it pushed that room's
+        own name away. Sun Peaks: Garage Storage (10'6" x 6'6") beside
+        Laundry / Ski Room (16' x 14'6"). A shown name is always wholly
+        inside its own room; one that fits nowhere in it is left out, as one
+        a pin covers is; the neighbour keeps its name."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc = EditorBrowserTests.rooms_doc(
+            [("Garage Storage", 0, 0, 10.5, 6.5), ("Laundry / Ski Room", 10.5, 0, 16, 14.5),
+             ("Great room", 26.5, 0, 30, 20)],
+            pins=[("light.garage_storage", 5.25, 3.25), ("light.laundry", 18.5, 7.25), ("light.great_room", 41.5, 10)])
+        for ent in ("light.garage_storage", "light.laundry", "light.great_room"):
+            self.ha.states[ent] = {"state": "off", "attributes": {}}
+        self._republish(doc)
+        b = self.browser
+        sizes = ((1920, 1080, False), (1440, 900, False), (390, 844, True))
+        squeezed, fits = [], []
+        for w, h, mobile in sizes:
+            with self.subTest(width=w):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile})
+                self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                self._open_guest(b)
+                time.sleep(0.3)   # the ResizeObserver layout
+                views = [("whole floor", b.execute_script(self.NAMES_JS))]
+                if mobile:
+                    # Zoomed into the laundry room, Garage Storage is drawn larger.
+                    c = next(n["centre"] for n in views[0][1] if n["name"].startswith("Laundry"))
+                    b.execute_script(self.CLICK_AT_JS, c["x"], c["y"])
+                    WebDriverWait(b, 10).until(lambda x: x.execute_script(
+                        "return document.getElementById('dc-plan').classList.contains('dcp-zoomed')"))
+                    time.sleep(0.3)
+                    views.append(("zoomed", b.execute_script(self.NAMES_JS)))
+                for where, names in views:
+                    by = {n["name"]: n for n in names}
+                    for n in names:
+                        self.assertTrue(n["inside"], "%s is drawn outside its room at %d px (%s): %r" % (n["name"], w, where, n))
+                    g = by["Garage Storage"]
+                    if g["w"] > g["roomW"] or g["h"] > g["roomH"]:
+                        squeezed.append((w, where))
+                        self.assertFalse(g["shown"], "Garage Storage is wider than its room and still shown: %r" % g)
+                    # The neighbour keeps its own name whenever it fits there.
+                    lr = by["Laundry / Ski Room"]
+                    if not mobile and lr["w"] + 8 < lr["roomW"]:
+                        fits.append((w, where))
+                        self.assertTrue(lr["shown"], "Laundry lost its name at %d px: %r" % (w, names))
+                if os.environ.get("DC_SHOTS"):
+                    b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "b5-room-names-%d.png" % w))
+        self.assertIn((1920, "whole floor"), squeezed, "the test plan no longer squeezes Garage Storage at 1920 px")
+        self.assertIn((1920, "whole floor"), fits, "the test plan no longer gives Laundry room for its name at 1920 px")
+
+    def test_a_room_name_never_crosses_a_wall_of_a_notched_room(self):
+        """Reviewer (#47): the fit checked only the name's four corners, so in
+        an L-shaped or notched room (the Sun Peaks Entry) a name whose corners
+        are all inside could still sit across a wall between them. Here a
+        2 ft slot cuts into the middle of a room, right where its name would
+        go: the name moves clear of it (or is left out), never across it."""
+        doc = EditorBrowserTests.rooms_doc(
+            [("Entry", [(0, 0), (14, 0), (14, 6), (16, 6), (16, 0), (30, 0), (30, 12), (0, 12)]),
+             ("Hall", 30, 0, 10, 12),
+             ("Ell", [(0, 12), (10, 12), (10, 18), (24, 18), (24, 24), (0, 24)])],
+            pins=[("light.entry", 4, 10), ("light.hall", 35, 6), ("light.ell", 4, 21)])
+        for ent in ("light.entry", "light.hall", "light.ell"):
+            self.ha.states[ent] = {"state": "off", "attributes": {}}
+        self._republish(doc)
+        b = self.browser
+        crossed = []
+        for w, h, mobile in ((1920, 1080, False), (1440, 900, False), (390, 844, True)):
+            with self.subTest(width=w):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile})
+                self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                self._open_guest(b)
+                time.sleep(0.3)   # the ResizeObserver layout
+                names = b.execute_script(self.NAMES_JS)
+                for n in names:
+                    self.assertTrue(n["inside"], "%s crosses a wall of its room at %d px: %r" % (n["name"], w, n))
+                entry = next(n for n in names if n["name"] == "Entry")
+                if entry["atCorners"] and not entry["atFits"]:
+                    crossed.append(w)
+                if os.environ.get("DC_SHOTS"):
+                    b.save_screenshot(os.path.join(os.environ["DC_SHOTS"], "b5-notched-%d.png" % w))
+        # The slot really is where the name would go, with its corners all inside.
+        self.assertIn(1920, crossed, "the test plan's slot no longer cuts the Entry name at 1920 px")
 
     def _square_room(self, doc, floor, name, x0, y0, side):
         pts = [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)]

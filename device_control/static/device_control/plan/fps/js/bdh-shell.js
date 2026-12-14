@@ -86,24 +86,71 @@
     if (r) r.disabled = !Store.canRedo() || preview;
   }
 
+  let previewView = null;   // the mounted guest view while previewing
+  // While previewing, everything but the preview and the Edit/Preview switch
+  // is inert: out of the tab order, deaf to clicks and hidden from assistive
+  // tech, so no key or tap reaches the editor under the preview.
+  let inerted = [], focusBack = null;
+  function isolate(keep) {
+    for (const k of keep) {
+      for (let n = k; n && n.parentElement && n !== document.body; n = n.parentElement) {
+        for (const s of n.parentElement.children) {
+          if (s === n || s.inert || keep.some((x) => s.contains(x))) continue;
+          if (/^(SCRIPT|TEMPLATE|DIALOG|STYLE|LINK)$/.test(s.tagName) || s.id === 'toast') continue;
+          s.inert = true;
+          inerted.push(s);
+        }
+      }
+    }
+  }
+  function release() {
+    inerted.forEach((e) => { e.inert = false; });
+    inerted = [];
+  }
   function setPreview(on) {
     if (on) stopDrags();
     if (on && (S().dirty || E().saveStateNow !== 'clean')) { UI().toast('Wait for the draft to save, then preview it.', true); return; }
+    const was = preview;
+    if (on && !was) focusBack = document.activeElement;
+    release();
     preview = on;
     $('bdhModeEdit').setAttribute('aria-pressed', String(!on));
     $('bdhModePreview').setAttribute('aria-pressed', String(on));
     const ws = document.querySelector('.workspace');
     const old = ws.querySelector('.pvwrap');
+    if (previewView) { previewView.destroy(); previewView = null; }
     if (old) old.remove();
-    const oldBar = ws.querySelector('.pvbar');
-    if (oldBar) oldBar.remove();
     if (on) {
       const { h, btn, ic } = UI();
-      ws.append(h('div', { class: 'pvwrap' }, h('iframe', { src: $('fpe-root').dataset.previewUrl, title: 'Guest view of your draft' })),
-        h('div', { class: 'pvbar' }, h('span', { html: ic('eye') }), h('span', null, 'Preview of your draft. Taps work the real devices.'),
-          btn('pbtn pri', 'edit', 'Back to editing', () => setPreview(false))));
+      // The guest view of the draft, drawn in this page by plan-view.js (the
+      // same code and data as the Lights tab). Never an iframe: on a hub the
+      // proxy sends "frame-ancestors <hub>" with every app page, and this
+      // page (on the app's own origin) is then an ancestor the frame refuses.
+      const r = $('fpe-root').dataset;
+      const plan = h('div', { class: 'dcp', 'data-preview': '1', 'data-plan-url': r.planUrl, 'data-states-url': r.statesUrl,
+        'data-action-url': r.actionUrl, 'data-floor-off-url': r.floorOffUrl, 'data-csrf': csrfToken(),
+        role: 'region', 'aria-label': 'Guest view of your draft' });
+      // The banner is a row of its own above the plan, so it never covers a control.
+      const back = btn('pbtn pri', 'edit', 'Back to editing', () => setPreview(false));
+      const wrap = h('div', { class: 'pvwrap' },
+        h('div', { class: 'pvbar' }, h('span', { class: 'pvic', html: ic('eye') }), h('span', { class: 'pvtx' }, 'Preview of your draft. Taps work the real devices.'),
+          back),
+        h('div', { class: 'pvbody' }, plan));
+      ws.append(wrap);
+      previewView = window.BDHPlanView.mount(plan);
+      isolate([wrap, document.querySelector('.xmode')].filter(Boolean));
+      back.focus();
+    } else if (was) {
+      const f = focusBack;
+      focusBack = null;
+      const ok = f && f.isConnected && f !== document.body && !f.closest('[inert]');
+      (ok ? f : $('bdhModePreview')).focus();
     }
     paintUndo();
+  }
+  function csrfToken() {
+    const i = document.querySelector('#fpe-root input[name=csrfmiddlewaretoken]');
+    return i ? i.value : '';
   }
 
   /* ---------- the rail ---------- */
@@ -1099,7 +1146,7 @@
     $('bdhModePreview').addEventListener('click', () => setPreview(true));
     $('bdhSnapChip').addEventListener('click', snapMenu);
     document.addEventListener('keydown', (ev) => {
-      if (ev.key !== 'Escape' || document.querySelector('.xmodal')) return;
+      if (ev.key !== 'Escape' || document.querySelector('.xmodal') || preview) return;
       if (menu) { closeMenu(); return; }
       if (snapPop) { closeSnap(); return; }
       if (pend) { stopPlacing(); return; }
@@ -1158,6 +1205,9 @@
     ready,
     stopDrags,
     refreshChrome: () => { if (S().project) paintUndo(); },
+    // Preview covers the editor: its keyboard shortcuts must not act on the
+    // draft behind it (an arrow on a preview slider nudged the selected room).
+    previewing: () => preview,
     mode: () => (trace ? 'trace' : 'edit'),
     tracePanel,
     openTrace,

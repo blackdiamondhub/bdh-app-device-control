@@ -6,12 +6,17 @@
  * the panel; tap a shade for Up / Stop / Down; tap a fan, heater or switch
  * to switch it. Guests only ever get device ids from the server: no entity
  * ids, no photos, nothing hidden. This file never loads the editor.
+ *
+ * The guest page mounts it on #dc-plan. The editor's Preview mounts it on a
+ * root of its own (data-preview="1"), in the editor page itself: an iframe
+ * of an app page is refused on a real hub, whose proxy sends
+ * "frame-ancestors <hub>" with every app response (#48).
  */
 (function () {
     'use strict';
 
-    var root = document.getElementById('dc-plan');
-    if (!root) return;
+function mount(root) {
+    var dead = false;         // destroy() ran: late responses and timers do nothing
 
     var URLS = {
         plan: root.dataset.planUrl,
@@ -53,6 +58,7 @@
         return e;
     }
     function toast(msg) {
+        if (dead) return;   // the view is gone (Back to editing): no toast in the editor
         if (window.bdh && typeof window.bdh.toast === 'function') window.bdh.toast(msg);
         else {
             var t = document.getElementById('dcp-toast') || root.appendChild(el('div', 'dcp-toast'));
@@ -176,10 +182,14 @@
                 if (room) zoomTo(room);
             }
         });
-        if (window.ResizeObserver) new ResizeObserver(layout).observe(ui.cell);
-        else window.addEventListener('resize', layout);
-        if (PHONE.addEventListener) PHONE.addEventListener('change', function () { zoomRoom = null; renderAll(); });
+        if (resizeObs) resizeObs.disconnect();
+        if (window.ResizeObserver) { resizeObs = new ResizeObserver(layout); resizeObs.observe(ui.cell); }
+        else if (!resizeObs) { window.addEventListener('resize', layout); resizeObs = { disconnect: function () { window.removeEventListener('resize', layout); } }; }
+        if (PHONE.addEventListener && !phoneHooked) { PHONE.addEventListener('change', onPhoneChange); phoneHooked = true; }
     }
+    var resizeObs = null;
+    var phoneHooked = false;
+    function onPhoneChange() { if (plan) { zoomRoom = null; renderAll(); } }
 
     function buildLegend() {
         var c = el('div', 'dcp-card dcp-legend');
@@ -363,6 +373,25 @@
             if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) r = !r;
         }
         return r;
+    }
+    // Whether the rectangle (plan units) lies wholly inside the room's
+    // polygon. Its four corners inside isn't enough: in an L-shaped or
+    // notched room a wall can cut across the rectangle between them. So no
+    // room corner may sit strictly inside it and no wall may cross its sides.
+    function rectInside(rc, pts) {
+        var cs = [{ x: rc.l, y: rc.t }, { x: rc.r, y: rc.t }, { x: rc.r, y: rc.b }, { x: rc.l, y: rc.b }];
+        if (!cs.every(function (c) { return inside(c, pts); })) return false;
+        function cross(o, a, b) { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x); }
+        function crosses(p1, p2, q1, q2) {
+            var d1 = cross(q1, q2, p1), d2 = cross(q1, q2, p2), d3 = cross(p1, p2, q1), d4 = cross(p1, p2, q2);
+            return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+        }
+        for (var i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+            var a = pts[i], b = pts[j];
+            if (a.x > rc.l && a.x < rc.r && a.y > rc.t && a.y < rc.b) return false;
+            for (var k = 0; k < 4; k++) if (crosses(a, b, cs[k], cs[(k + 1) % 4])) return false;
+        }
+        return true;
     }
 
     function drawOpening(g, o, a, b) {
@@ -704,18 +733,24 @@
                 var box = { l: x - w / 2, r: x + w / 2, t: y - h / 2, b: y + h / 2 };
                 var cost = 0;
                 taken.forEach(function (o) { cost += overlap(box, o); });
-                var hit = cost;
+                var hit = cost, out = 0;
                 // The whole name stays inside its room, clear of the walls.
                 [[box.l, box.t], [box.r, box.t], [box.l, box.b], [box.r, box.b]].forEach(function (c) {
-                    if (!inside({ x: T.px(c[0]), y: T.py(c[1]) }, r.pts)) cost += w * h * 2;
+                    if (!inside({ x: T.px(c[0]), y: T.py(c[1]) }, r.pts)) { cost += w * h * 2; out++; }
                 });
+                // Corners inside but a wall across it (an L-shaped room).
+                if (!out && !rectInside({ l: T.px(box.l), r: T.px(box.r), t: T.py(box.t), b: T.py(box.b) }, r.pts)) {
+                    cost += w * h * 2; out++;
+                }
                 if (box.l < 0 || box.t < 0 || box.r > T.rect.width || box.b > T.rect.height) cost += w * h * 100;
                 cost += k * 0.01;   // prefer the room's middle when it's clear
-                if (!best || cost < best.cost) best = { cost: cost, hit: hit, x: x, y: y, box: box };
+                if (!best || cost < best.cost) best = { cost: cost, hit: hit, out: out, x: x, y: y, box: box };
             });
             // A name that can't sit clear (a small room on a phone) is left out
-            // rather than drawn over a pin or another name.
-            n.hidden = best.hit >= 1;
+            // rather than drawn over a pin or another name. So is one that
+            // fits nowhere inside its room (a name wider than the room): drawn
+            // anyway it lands on the next room and hides that room's name.
+            n.hidden = best.hit >= 1 || best.out > 0;
             n.style.left = best.x + 'px';
             n.style.top = best.y + 'px';
             if (!n.hidden) taken.push(best.box);
@@ -852,7 +887,11 @@
     }
 
     function repaint() {
-        document.querySelectorAll('#dc-plan .dcp-btn[data-device], .dcp-sheet .dcp-btn[data-device]').forEach(function (b) {
+        root.querySelectorAll('.dcp-btn[data-device]').forEach(function (b) {
+            var d = devById[b.dataset.device];
+            if (d) paintButton(b, d);
+        });
+        document.querySelectorAll('.dcp-sheet .dcp-btn[data-device]').forEach(function (b) {
             var d = devById[b.dataset.device];
             if (d) paintButton(b, d);
         });
@@ -1084,8 +1123,8 @@
         var asked = plan;
         return post(URLS.action, { device_id: d.id, plan_revision: d._rev, action: action, value: value })
             .then(function (j) {
-                // Another plan loaded meanwhile: its cache isn't ours to touch.
-                if (plan !== asked) return;
+                // Another plan loaded meanwhile (or the view is gone): its cache isn't ours to touch.
+                if (dead || plan !== asked) return;
                 if (j._status === 409 && j.stale) {
                     toast('Plan updated, try again');
                     return loadPlan();
@@ -1097,10 +1136,10 @@
                     toast(d.label + ': ' + (j.error || 'not responding right now').replace(/^./, function (c) { return c.toLowerCase(); }));
                     return;
                 }
-                setTimeout(function () { busy[d.id] = 0; fetchStates(); }, 2500);
+                setTimeout(function () { if (dead) return; busy[d.id] = 0; fetchStates(); }, 2500);
             })
             .catch(function () {
-                if (plan !== asked) return;
+                if (dead || plan !== asked) return;
                 if (prev) states[d.id] = prev;
                 busy[d.id] = 0;
                 repaint();
@@ -1197,13 +1236,14 @@
         btn.disabled = true;
         btn.textContent = 'Turning off…';
         post(URLS.floorOff, { floor_id: floorId, plan_revision: rev }).then(function (j) {
+            if (dead) return;
             if (j._status === 409 && j.stale) { toast('Plan updated, try again'); return loadPlan(); }
             if (j.failed && j.failed.length) toast("Couldn't turn off: " + j.failed.join(', '));
             else if (j.skipped && j.skipped.length) toast('Not responding right now: ' + j.skipped.join(', '));
             fetchStates();
         }).catch(function () {
             toast('Not responding right now');
-        }).then(renderSummary);
+        }).then(function () { if (!dead) renderSummary(); });
     }
 
     function moreDevices() {
@@ -1359,11 +1399,13 @@
     }
 
     function loadPlan() {
+        if (dead) return Promise.resolve();
         closePanel();
         closeSheets();
         return fetch(URLS.plan + (PREVIEW ? '?preview=1' : ''), { credentials: 'same-origin' })
             .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
             .then(function (j) {
+                if (dead) return;
                 if (!j.published) {
                     // Removed since the page loaded: the old list comes back on reload.
                     location.reload();
@@ -1386,13 +1428,14 @@
                 return fetchStates();
             })
             .catch(function (e) {
+                if (dead) return;
                 if (window.console) console.error('floor plan:', e && (e.stack || e.message || e));
                 showMessage("Couldn't load the floor plan.", true);
             });
     }
 
     function fetchStates() {
-        if (!plan) return Promise.resolve();
+        if (!plan || dead) return Promise.resolve();
         // Each request belongs to the plan it was made for. A response that
         // lands after another plan loaded (a slow read for the old revision)
         // is dropped: it neither fills the new plan's cache nor marks it
@@ -1404,7 +1447,7 @@
         return fetch(url, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
             return r.json().catch(function () { return {}; }).then(function (j) { return { r: r, j: j }; });
         }).then(function (x) {
-            if (plan !== asked) return;
+            if (dead || plan !== asked) return;
             if (x.r.status === 409) return loadPlan();
             if (x.r.ok && x.j.revision !== asked.revision) return;
             if (!x.r.ok) { haDown = true; root.dataset.states = 'down'; repaint(); return; }
@@ -1421,7 +1464,7 @@
             repaint();
             refreshSheetStates();
         }).catch(function () {
-            if (plan !== asked) return;
+            if (dead || plan !== asked) return;
             haDown = true;
             root.dataset.states = 'down';
             repaint();
@@ -1435,12 +1478,38 @@
 
     function poll() {
         clearTimeout(pollTimer);
+        if (dead) return;
         pollTimer = setTimeout(function () {
+            if (dead) return;
             (visible() ? fetchStates() : Promise.resolve()).then(poll, poll);
         }, POLL_MS);
     }
 
-    document.addEventListener('visibilitychange', function () { if (visible()) fetchStates(); });
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePanel(); });
+    function onVisibility() { if (!dead && visible()) fetchStates(); }
+    function onKey(e) { if (e.key === 'Escape') closePanel(); }
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('keydown', onKey);
     loadPlan().then(poll);
+
+    // Stop everything this mount started (the editor's Back to editing).
+    function destroy() {
+        if (dead) return;
+        dead = true;
+        clearTimeout(pollTimer);
+        document.removeEventListener('visibilitychange', onVisibility);
+        document.removeEventListener('keydown', onKey);
+        if (resizeObs) resizeObs.disconnect();
+        if (PHONE.removeEventListener && phoneHooked) PHONE.removeEventListener('change', onPhoneChange);
+        closePanel();
+        closeSheets();
+        var t = document.getElementById('dcp-toast');
+        if (t && root.contains(t)) t.remove();
+        root.textContent = '';
+    }
+    return { destroy: destroy };
+}
+
+    window.BDHPlanView = { mount: mount };
+    var guest = document.getElementById('dc-plan');
+    if (guest) mount(guest);
 })();

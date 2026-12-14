@@ -3096,6 +3096,8 @@ window.Canvas = (function () {
     const typingNow = () => /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
     window.addEventListener('keydown', (ev) => {
       if (ev.code !== 'Space' || ev.repeat || typingNow()) return;
+      /* BDH: in Preview, Space presses the focused guest-view button. */
+      if (window.BDHShell && BDHShell.previewing && BDHShell.previewing()) return;
       ev.preventDefault();
       spaceHeld = true;
       svg.classList.add('space-pan');
