@@ -138,8 +138,14 @@ and that this list and the manifest agree.
   one value (`bdh.sides`) or, when it is in pieces of different kinds,
   `bdh.parts` along it; `sidePieces` cuts a side where each neighbour's
   shared stretch starts and ends, and `setSideKind` sets a stretch on both
-  rooms. New ids carry a per-session salt, so ids reused by the editor in
-  a later session never collide with saved ones.
+  rooms. A corner in the middle of a side that is no room's corner is kept
+  in `bdh.splits` with the side's ends, and rides with the side
+  (`splitPoints`); one at another room's corner isn't kept, since a save
+  cuts at every room's corners wherever they are. `openingSpan` (the
+  editor's width clamp) and the save cut at the same points, and the save
+  checks each opening against `openingSpan`. New ids carry a per-session
+  salt, so ids reused by the editor in a later session never collide with
+  saved ones.
 - `js/bdh-editor.js`: dark theme, top bar, Publish check (any drag in
   progress is finished first), device fields, icon picker, the "retrying"
   save status, and a Close that asks while any edit is unacknowledged.
