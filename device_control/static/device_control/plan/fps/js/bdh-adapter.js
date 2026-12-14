@@ -231,6 +231,46 @@ window.BDHAdapter = (function () {
     if (t < -1e-3 || t > 1 + 1e-3) return false;
     return Math.abs((p[0] - fe.a[0]) * dy - (p[1] - fe.a[1]) * dx) / Math.sqrt(ll) <= ON_EDGE_IN / IN;
   }
+  /* Where a room's mid-side corners (room.bdh.splits, from toFps) sit now,
+   * in feet: [{ id, side, p }]. One answer for the save (fromFps cuts walls
+   * there) and the editor (openingSpan clamps to the stretch between them).
+   * A corner rides with its side: when the side only moved, it moves by
+   * the same amount (reviewer on #34: kept at its old spot it cut a door
+   * in two after the rooms were moved together); when one end stayed put,
+   * it keeps its distance from that end; otherwise it keeps its fraction.
+   * Dropped when the room's corner count changed or it would land on or
+   * past an end. */
+  function splitPoints(r) {
+    const splits = r && r.bdh && Array.isArray(r.bdh.splits) ? r.bdh.splits : [];
+    if (!splits.length) return [];
+    const pts = fpsPoints(r), out = [], near = SNAP_IN / IN;
+    const same = (p, q) => Math.abs(p[0] - q[0]) <= near && Math.abs(p[1] - q[1]) <= near;
+    for (const s of splits) {
+      if (!s || s.of !== pts.length || !(s.side >= 0 && s.side < pts.length)) continue;
+      const a = pts[s.side], b = pts[(s.side + 1) % pts.length];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (!(len > 0)) continue;
+      const ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len;
+      const old = [ft(Number(s.x)), ft(Number(s.y))];
+      const e = Array.isArray(s.ends) && s.ends.length === 4 && s.ends.every(Number.isFinite)
+        ? { a: [ft(s.ends[0]), ft(s.ends[1])], b: [ft(s.ends[2]), ft(s.ends[3])] } : null;
+      let d = null;
+      if (e && Number.isFinite(old[0]) && Number.isFinite(old[1])) {
+        const da = Math.hypot(old[0] - e.a[0], old[1] - e.a[1]), db = Math.hypot(old[0] - e.b[0], old[1] - e.b[1]);
+        const oldLen = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]);
+        if (Math.abs(oldLen - len) <= near || same(a, e.a)) d = da;      // moved, or the start stayed
+        else if (same(b, e.b)) d = len - db;                              // the end stayed
+        else if (oldLen > 0) d = len * (da / oldLen);
+      } else if (Number.isFinite(old[0]) && Number.isFinite(old[1]) && onSide({ a, b }, old)) {
+        d = (old[0] - a[0]) * ux + (old[1] - a[1]) * uy;                 // saved before ends were kept
+      } else if (Number(s.t) > 0 && Number(s.t) < 1) {
+        d = len * Number(s.t);
+      }
+      if (d === null || !(d > near && d < len - near)) continue;
+      out.push({ id: s.id, side: s.side, p: [a[0] + ux * d, a[1] + uy * d] });
+    }
+    return out;
+  }
   // BDH edge kind -> FPS boundary type the editor draws it with.
   const SIDE_TYPE = { open: 'threshold', half: 'wall_half' };
   const EDGE_KINDS = ['wall', 'open', 'half'];
@@ -251,6 +291,8 @@ window.BDHAdapter = (function () {
       const rooms = [], openings = [], items = [], boundaries = [];
       const roomPts = new Map();
       const floorVerts = doc.vertices.filter((v) => v.floor === f.id);
+      const cornersOf = new Map(doc.rooms.filter((r) => r.floor === f.id).map((r) => [r.id, dropCollinear(r.loop.map((s) => {
+        const e = E.get(s.edge); const v = V.get(s.reversed ? e.v2 : e.v1); return [ft(v.x), ft(v.y)]; }))]));
       for (const r of doc.rooms.filter((r) => r.floor === f.id)) {
         let pts = r.loop.map((s) => { const e = E.get(s.edge); const v = V.get(s.reversed ? e.v2 : e.v1); return [ft(v.x), ft(v.y)]; });
         const loopVerts = r.loop.map((s) => { const e = E.get(s.edge); return V.get(s.reversed ? e.v2 : e.v1); });
@@ -298,13 +340,23 @@ window.BDHAdapter = (function () {
         // dropCollinear removed them) split it into walls of their own, for
         // example a half wall along part of a side. Kept with their ids and
         // where they sit along the side, so a save rebuilds the same walls.
+        // A corner that is another room's corner is not kept: a save cuts
+        // the side at every room's corners wherever those rooms are then,
+        // so the cut follows the neighbour (reviewer on #34: a cut kept at
+        // its old spot stayed behind when the rooms moved together and
+        // split a door in two). The rest keep the side's ends as they were,
+        // so they move with the room (splitPoints).
         const kept = new Set(pts.map((p) => p[0] + ',' + p[1]));
+        const near = SNAP_IN / IN;
+        const nbCorner = (p) => [...cornersOf].some(([id, cs]) => id !== r.id &&
+          cs.some((c) => Math.abs(c[0] - p[0]) <= near && Math.abs(c[1] - p[1]) <= near));
         room.bdh.splits = [];
         for (const v of loopVerts) {
           const p = [ft(v.x), ft(v.y)];
-          if (kept.has(p[0] + ',' + p[1])) continue;
+          if (kept.has(p[0] + ',' + p[1]) || nbCorner(p)) continue;
           const fe = fes.find((s) => onSide(s, p));
-          if (fe) room.bdh.splits.push({ id: v.id, x: v.x, y: v.y, side: fe.index, t: projT(fe, p), of: fes.length });
+          if (fe) room.bdh.splits.push({ id: v.id, x: v.x, y: v.y, side: fe.index, t: projT(fe, p), of: fes.length,
+            ends: [inch(fe.a[0]), inch(fe.a[1]), inch(fe.b[0]), inch(fe.b[1])] });
         }
         rooms.push(room);
       }
@@ -481,23 +533,14 @@ window.BDHAdapter = (function () {
           if (want && UUID_RE.test(want) && !claimed.has(want)) { v.id = want; claimed.add(want); }
         });
         vs = vs.filter((v, i) => v !== vs[(i + 1) % vs.length]);
-        // Corners that split a straight side (room.bdh.splits, see toFps):
-        // where they were if that is still on this side, else at the same
-        // fraction along it; dropped when the room's corners changed.
-        const splits = r.bdh && Array.isArray(r.bdh.splits) ? r.bdh.splits : [];
-        for (const s of splits) {
-          if (!s || s.of !== ptsFt.length || !(s.side >= 0 && s.side < ptsFt.length)) continue;
-          const a = vs[s.side], b = vs[(s.side + 1) % vs.length];
-          if (!a || !b || vs.length !== ptsFt.length) continue;
-          let p = { x: Number(s.x), y: Number(s.y) };
-          if (!onSegment(p, a, b)) {
-            const t = Number(s.t);
-            if (!(t > 0 && t < 1)) continue;
-            p = { x: Math.round(a.x + (b.x - a.x) * t), y: Math.round(a.y + (b.y - a.y) * t) };
+        // Corners that split a straight side (room.bdh.splits, see toFps),
+        // where splitPoints puts them now; dropped when the room's corners
+        // changed. openingSpan cuts at the same points.
+        if (vs.length === ptsFt.length) {
+          for (const s of splitPoints(r)) {
+            const v = vertexAt(inch(s.p[0]), inch(s.p[1]));
+            if (!v.id && UUID_RE.test(String(s.id)) && !claimed.has(s.id)) { v.id = s.id; claimed.add(s.id); }
           }
-          if (Math.hypot(p.x - a.x, p.y - a.y) <= SNAP_IN || Math.hypot(p.x - b.x, p.y - b.y) <= SNAP_IN) continue;
-          const v = vertexAt(p.x, p.y);
-          if (!v.id && UUID_RE.test(String(s.id)) && !claimed.has(s.id)) { v.id = s.id; claimed.add(s.id); }
         }
         return { r, ptsFt, vs };
       });
@@ -610,6 +653,14 @@ window.BDHAdapter = (function () {
         const roomName = ro.r.name || 'a room';
         if (!fe) throw new Problem(`A door or window in "${roomName}" is on a wall the room no longer has. Undo the last change, or delete the door or window and add it again.`);
         const w = Number(op.w) || 2.5;
+        // The stretch the editor clamps widths to (openingSpan, the same
+        // cuts as the walls built above): an opening past it is refused
+        // here with the editor's own numbers, so the two can't disagree.
+        const span = openingSpan(pf, ro.r, op);
+        const at0 = Number(op.at) || 0;
+        if (span && (at0 < span.lo - 1 / IN || at0 + w > span.hi + 1 / IN)) {
+          throw new Problem(`A door or window in "${roomName}" crosses a corner where another room meets the wall. Move it along the wall a little.`);
+        }
         const c = fpsPointOn(fe, (Number(op.at) || 0) + w / 2);
         const cIn = [c[0] * IN, c[1] * IN];
         const side = ro.sides[fe.index] || [];
@@ -968,11 +1019,14 @@ window.BDHAdapter = (function () {
     const pa = fpsParam(fe, fe.a), pb = fpsParam(fe, fe.b);
     const cuts = [Math.min(pa, pb), Math.max(pa, pb)];
     const onIt = (p) => { if (onSide(fe, p)) cuts.push(fpsParam(fe, p)); };
-    for (const o of (pf && pf.rooms) || []) {
-      if (o === r) continue;
-      for (const p of fpsPoints(o)) onIt(p);
+    // Every corner a save makes on the floor: each room's own corners and
+    // the mid-side corners splitPoints resolves, the very points the save
+    // splits walls at, so the clamp and the save can't disagree.
+    for (const o of (pf && pf.rooms) || [r]) {
+      if (o !== r) for (const p of fpsPoints(o)) onIt(p);
+      for (const s of splitPoints(o)) onIt(s.p);
     }
-    for (const s of (r.bdh && r.bdh.splits) || []) if (s.side === fe.index) onIt([ft(s.x), ft(s.y)]);
+    if (!(pf && pf.rooms || []).includes(r)) for (const s of splitPoints(r)) onIt(s.p);
     const xs = [...new Set(cuts.map((c) => Math.round(Math.max(cuts[0], Math.min(cuts[1], c)) * 10000) / 10000))].sort((a, b) => a - b);
     const mid = (Number(op.at) || 0) + (Number(op.w) || 2.5) / 2;
     let lo = xs[0], hi = xs[xs.length - 1];
