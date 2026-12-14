@@ -5475,7 +5475,9 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         has one too."""
         m = plan_media.store(io.BytesIO(make_image("JPEG", (200, 100), color=(236, 233, 226))))
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)], openings=[(0, "bottom", 4, 3, "door", None), (0, "top", 8, 4, "window", None)])
-        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": -24, "y": -24, "w": 288, "h": 228,
+        # The photo runs well below the room, so Fit takes that space in and a
+        # room dragged out there lies on the photo, clear of the bubble.
+        doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": -24, "y": -24, "w": 288, "h": 420,
                                           "rotation": 0, "opacity": 0.9, "locked": True, "visible": True}
         d = store.ensure_draft()
         store.save_draft(doc, d.revision)
@@ -5497,7 +5499,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         # The live size label while a room is dragged out.
         b.execute_script("Store.select(null); Store.setTool('rect')")
         self._until("return Store.S.tool === 'rect'")
-        p = self._poly_pt(3, 3)  # over the photo, clear of the guidance bubble
+        p = self._poly_pt(2, 19)  # on the photo below the room
         px = b.execute_script("return Canvas.screenOf(1, 0).x - Canvas.screenOf(0, 0).x")
         self._mouse("mouseMoved", p["x"], p["y"], 0)
         self._mouse("mousePressed", p["x"], p["y"], 1)
