@@ -807,6 +807,46 @@ function adapterTests(A, doc) {
       check('one resolver: wider than the stretch is refused', !trySave(p3, d3));
     }
   }
+  // 27. A plan saved by 2.7.0b3 opens and saves again (reviewer on #32):
+  //     the save checks openings in inches against the walls it builds,
+  //     with the server's 1 in allowance, never against rounded feet. The
+  //     fixture is v2.7.0b3's own fromFps output for a 121 in room with a
+  //     36 in window ending at inch 122 (testdata gen: room [0,0,121/12,10],
+  //     window at 86/12, w 3); b3 and the server accept it.
+  {
+    const b3 = {"schema_version":1,"floors":[{"id":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","name":"Main floor","order":0,"kind":"indoor"}],"vertices":[{"id":"7e01040d-b216-4577-a35d-24fd59195a3b","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","x":0,"y":0},{"id":"e0fe3d03-f379-4271-a896-c6f38f42dcf5","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","x":121,"y":0},{"id":"3a07a8e2-8306-445c-ad84-1bd29c8fc840","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","x":121,"y":120},{"id":"851058b8-032e-4596-a1bb-baa8b3d2a1fa","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","x":0,"y":120}],"edges":[{"id":"851d7574-09be-452a-a780-2b84af16ca9e","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","v1":"7e01040d-b216-4577-a35d-24fd59195a3b","v2":"e0fe3d03-f379-4271-a896-c6f38f42dcf5","kind":"wall"},{"id":"f8c2766a-5433-4050-acce-f37a2788ff2c","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","v1":"e0fe3d03-f379-4271-a896-c6f38f42dcf5","v2":"3a07a8e2-8306-445c-ad84-1bd29c8fc840","kind":"wall"},{"id":"539eb04a-1517-4560-a69a-af7a395d53fc","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","v1":"3a07a8e2-8306-445c-ad84-1bd29c8fc840","v2":"851058b8-032e-4596-a1bb-baa8b3d2a1fa","kind":"wall"},{"id":"187b6654-5b3b-438a-a6f8-0f04191c21be","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","v1":"851058b8-032e-4596-a1bb-baa8b3d2a1fa","v2":"7e01040d-b216-4577-a35d-24fd59195a3b","kind":"wall"}],"rooms":[{"id":"02be8115-aa6a-42b7-ab84-9da53e9f30e3","floor":"6f1c0a52-3d1e-4c7a-9b0e-2a7d5c1e9f01","name":"Den","loop":[{"edge":"851d7574-09be-452a-a780-2b84af16ca9e","reversed":false},{"edge":"f8c2766a-5433-4050-acce-f37a2788ff2c","reversed":false},{"edge":"539eb04a-1517-4560-a69a-af7a395d53fc","reversed":false},{"edge":"187b6654-5b3b-438a-a6f8-0f04191c21be","reversed":false}],"outdoor":false}],"openings":[{"id":"6efa7c29-68f0-4ad3-af08-a1f91de67c9f","edge":"851d7574-09be-452a-a780-2b84af16ca9e","offset":104,"width":36,"kind":"window","hinge":"start","swing":"left","opens_into":null,"device":null}],"furniture":[],"devices":[],"pins":[]};
+    if (A._test.newSession) A._test.newSession();
+    const p = A.toFps(clone(b3));
+    let d = null;
+    try { d = save(p, clone(b3)); } catch (e) { fails.push('b3 plan: reopened save threw: ' + e.message); }
+    if (d) check('b3 plan: a reopened save is unchanged', canon(d) === canon(b3), firstDiff(d, b3));
+    p.floors[0].rooms[0].name = 'Study';
+    let d2 = null;
+    try { d2 = save(p, clone(b3)); } catch (e) { fails.push('b3 plan: rename threw: ' + e.message); }
+    if (d2) check('b3 plan: the window is kept as it was', canon(d2.openings.map((o) => [o.offset, o.width])) === canon([[104, 36]]), canon(d2.openings));
+    // 2 in past the room's own corner: refused, and not blamed on a room
+    // that isn't there.
+    const o = p.floors[0].openings[0];
+    o.w = 38 / 12; o.at = 86 / 12;
+    let msg = '';
+    try { save(p, clone(b3)); } catch (e) { msg = e.message; }
+    check('b3 plan: 2 in past its wall is refused', /runs past the end of its wall/.test(msg) && !/another room/.test(msg), msg || 'saved');
+  }
+  // 28. A door across a corner where another room meets the wall is still
+  //     refused, and says so.
+  {
+    const m = { schema_version: 1, floors: [{ id: U('Fc'), name: 'F', order: 0, kind: 'indoor' }], vertices: [], edges: [], rooms: [],
+      openings: [], furniture: [], devices: [], pins: [] };
+    const p = A.toFps(m);
+    const pf = p.floors[0];
+    const rect = (id, name, x, y, w, hh) => ({ id, name, shape: 'rect', rect: [x, y, w, hh], points: null, flooring: 'plain', flooringOptions: {}, outdoor: false });
+    pf.rooms.push(rect('room_h', 'Hall', 30.5, 31, 25, 4.5), rect('room_e', 'Entry', 26, 35.5, 14, 7), rect('room_s', 'Stairs', 40, 35.5, 15.5, 7));
+    const sideOf = (r, w) => A.fpsEdges(A.fpsPoints(r)).find((e) => e.wall === w).index;
+    pf.openings.push({ id: 'op_x', type: 'door', room: 'room_h', wall: 's', edge: sideOf(pf.rooms[0], 's'), at: 38, w: 4 });
+    let msg = '';
+    try { save(p, clone(m)); } catch (e) { msg = e.message; }
+    check('shared corner: a door across the join is refused', /crosses a corner where another room meets the wall/.test(msg), msg || 'saved');
+  }
   // 13. Property-style: varied valid documents come back unchanged from a
   //     no-op round trip.
   {
