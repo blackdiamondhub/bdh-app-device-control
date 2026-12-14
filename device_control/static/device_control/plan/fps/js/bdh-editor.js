@@ -761,15 +761,21 @@
     const e = edges[Number.isInteger(op.edge) ? op.edge : edges.findIndex((x) => x.wall === op.wall)];
     bd.append(lbl('Where'), h('div', { class: 'fld' }, (r ? r.name : 'Room') + ' \u00b7 ' + lc((e && WALL_NAME[e.wall]) || 'angled') + ' wall' + (other ? ' (' + other.name + ')' : '')));
     const setKind = (nk) => Store.mutate(() => {
+      // The stretch of wall the opening is on now, before the type widens
+      // it (reviewer on #32): resolved after, a wider door's centre could
+      // fall past the join and it moved to the next room's stretch. It
+      // keeps its centre and stays on this stretch, narrower if it must.
+      const span = wallSpan(floor, op);
+      const c = (op.at || 0) + (op.w || 3) / 2;
       op.type = BDHAdapter.OPEN_TO_FPS[nk];
       op.bdh = Object.assign({}, op.bdh, { kind: nk });
       if (nk !== 'window' && nk !== 'opening' && nk !== 'stairs') { op.swing = op.swing || 'in'; op.hinge = op.hinge || 'start'; }
-      if (nk === 'double' && op.w < 4) op.w = 5;
-      if (nk === 'stairs' && op.w < 3) op.w = 3;
-      // Still inside its stretch of wall (#32): a save refuses one that isn't.
-      const span = wallSpan(floor, op);
-      if (op.w > span.len) { const c = op.at + op.w / 2; op.w = Math.max(1, Math.floor(span.len * 12) / 12); op.at = c - op.w / 2; }
-      op.at = Math.max(span.lo, Math.min(span.hi - op.w, op.at));
+      let w = op.w || 3;
+      if (nk === 'double' && w < 4) w = 5;
+      if (nk === 'stairs' && w < 3) w = 3;
+      if (w > span.len) w = Math.max(1, Math.floor(span.len * 12 + 1e-6) / 12);
+      op.w = w;
+      op.at = Math.max(span.lo, Math.min(span.hi - w, c - w / 2));
     }, 'opening type');
     bd.append(lbl('Type'), seg(OPEN_KINDS.slice(0, 3), k, setKind, 'Door type'), seg(OPEN_KINDS.slice(3), k, setKind, 'Opening type'));
     const hint = note('', 'wnote');
