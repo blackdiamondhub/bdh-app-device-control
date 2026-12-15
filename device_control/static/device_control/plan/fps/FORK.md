@@ -47,7 +47,11 @@ and that this list and the manifest agree.
 - `js/panels.js`: BDH dialogs instead of the native `confirm()`, optional
   theme picker, BDH device fields in the item panel (`BDHEditor.inspector`
   hook) and `pickEntity` exported for the BDH link button.
-- `js/canvas.js`: after the upstream align snap, dragged furniture calls
+- `js/canvas.js`: only furniture has size handles (and a keyboard size)
+  and a rotate knob; device pins are drawn upright at one fixed size by
+  `BDHEditor.pinNodes` and save no turn, so the upstream fixture/device
+  resize and rotate are off.
+  After the upstream align snap, dragged furniture calls
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
   Moving a room, item or group follows the pointer on both axes (grid snap
   per axis; Shift constrains to one axis); the upstream axis latch is kept

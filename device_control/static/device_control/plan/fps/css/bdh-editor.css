@@ -209,6 +209,12 @@ button.li { cursor: pointer; }
 .ict[aria-pressed=true] { border-color: var(--accent2); background: #13233a; box-shadow: 0 0 0 2px rgba(124,196,255,.35); }
 .ict .sug { position: absolute; top: 6px; right: 6px; font-size: 11.5px; padding: 2px 7px; border-radius: 9px; background: #173326; color: var(--ok); }
 .pvrow { display: flex; align-items: center; gap: 16px; background: #0b1018; border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; font-size: 16px; color: var(--muted); }
+/* A device on a switch.* picks from lights and from switch, fan and heater
+   icons (#55); the preview row says when the pick changes its kind. */
+.icgroups { display: flex; flex-direction: column; gap: 10px; }
+.icgroups .sech + .icgrid { margin-top: -2px; }
+.pvwhy { margin-left: auto; text-align: right; max-width: 52%; }
+.pvwhy.chg { color: var(--accent2); }
 .frow { display: flex; align-items: center; gap: 8px; min-height: 68px; border-radius: 12px; background: #0f1622; padding: 8px 10px; }
 .frow.cur { box-shadow: inset 0 0 0 2px var(--accent); }
 .frow.out { background: #0f1a1a; }
@@ -246,6 +252,18 @@ button.li { cursor: pointer; }
 @media (min-width: 1301px) {
   .xpal .hd .ib, .xinsp .hd .ib.tabonly { display: none; }
 }
+/* The palette's width grip (#55): along its right edge, beside the plan
+   only. A long strip to catch with a finger on the wall screen; the pill
+   shows where it is. */
+.xpalgrip { display: none; position: absolute; top: 0; bottom: 0; left: calc(var(--rail) + var(--pal) - 10px); width: 24px; z-index: 13; cursor: col-resize; touch-action: none; }
+.xpalgrip::before { content: ""; position: absolute; left: 7px; top: 50%; width: 6px; height: 56px; margin-top: -28px; border-radius: 3px; background: #3b4b63; }
+.xpalgrip:hover::before, .xpalgrip.drag::before, .xpalgrip:focus-visible::before { background: var(--accent2); }
+.xpalgrip:focus-visible { outline: none; }
+@media (min-width: 1301px) { body.pal-on .xpalgrip { display: block; } }
+/* The On plan list's floor and room filters (#55). */
+.xfilt { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.xfilt.one { grid-template-columns: 1fr; }
+.xfilt select.fld { min-width: 0; padding: 0 10px; font-size: 17px; cursor: pointer; }
 
 /* ---------- shell pieces (bdh-shell.js) ---------- */
 .xtb button.act { color: var(--accent2); }
@@ -312,6 +330,7 @@ body.xstarting .canvas-wrap { background-image: radial-gradient(rgba(124,196,255
 /* Mid widths: the crumb shortens before the floor tabs squeeze, and the legend gives way to the hint. */
 @media (max-width: 1600px) { .xcrumb .hidet { display: none; } .xfloors { margin-left: 4px; } .xnav { gap: 10px; } }
 @media (max-width: 1700px) { .xlegend { display: none; } }
+body.xpal-wide .xlegend { display: none; }
 .xbreak { display: none; }
 /* Two rows when one doesn't fit (#38). bdh-shell.js fitNav measures the bar
    and sets body.xnav-two, rather than a fixed breakpoint, because what fits

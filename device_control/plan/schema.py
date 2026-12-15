@@ -55,7 +55,7 @@ SWINGS = ("left", "right")
 DEVICE_KINDS = ("light", "shade", "fan", "heater", "switch")
 COUNTS_AS = ("inside", "outside")
 ICONS = (
-    "ceiling", "pendant", "chandelier", "sconce", "track", "strip", "lamp",
+    "ceiling", "pendant", "chandelier", "chandelier_ring", "sconce", "track", "strip", "lamp",
     "fireplace", "flood", "shade", "fan", "heater", "switch",
 )
 FURNITURE_KINDS = (
@@ -88,6 +88,7 @@ ICON_KEYWORDS = (
     ("fan", ("fan", "exhaust")),
     ("heater", ("heater",)),
     ("pendant", ("pendant", "island")),
+    ("chandelier_ring", ("ring chandelier", "led ring", "ring")),
     ("chandelier", ("chandelier",)),
     ("sconce", ("sconce", "wall")),
     ("track", ("track",)),

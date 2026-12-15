@@ -127,7 +127,9 @@
   function devRow(d, sub, tail, cls, onclick) {
     const st = d.status || deviceStatus(d.entity);
     const icCls = 'ic' + (d.kind !== 'light' ? ' sq' : '') + (!d.entity ? ' unl' : '') + (st === 'missing' ? ' bad' : st === 'unavailable' ? ' amb' : '');
-    return h(onclick ? 'button' : 'div', { type: onclick ? 'button' : null, class: 'li' + (cls ? ' ' + cls : ''), onclick },
+    // The full name and entity on hover: a narrow list cuts them short (#55).
+    const full = [...new Set([d.name, d.entity].filter(Boolean))].join('\n') || null;
+    return h(onclick ? 'button' : 'div', { type: onclick ? 'button' : null, class: 'li' + (cls ? ' ' + cls : ''), onclick, title: full },
       h('span', { class: icCls, html: BDHPlanIcons.svg(d.icon || 'switch', '') }),
       h('div', { class: 'tx' }, d.name || d.entity || 'Device', h('small', null, sub != null ? sub : (d.entity || 'Not linked to Home Assistant'))),
       tail || null);
@@ -163,12 +165,19 @@
    * shade) or have no pin at all (More controls only). Everything that edits
    * a device goes through these, so its pins never disagree. */
 
-  const LIGHT_ICONS = ['ceiling', 'pendant', 'chandelier', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood'];
+  const LIGHT_ICONS = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood'];
   const OTHER_ICONS = ['shade', 'fan', 'heater', 'switch'];
-  const ICON_NAME = { ceiling: 'Ceiling', pendant: 'Pendant', chandelier: 'Chandelier', sconce: 'Sconce', track: 'Track',
+  const ICON_NAME = { ceiling: 'Ceiling', pendant: 'Pendant', chandelier: 'Chandelier', chandelier_ring: 'Ring chandelier', sconce: 'Sconce', track: 'Track',
     strip: 'Strip / under-cabinet', lamp: 'Lamp', fireplace: 'Fireplace', flood: 'Flood', shade: 'Shade / screen',
     fan: 'Fan / exhaust', heater: 'Heater', switch: 'Switch' };
   const KIND_DEFAULT_ICON = { light: 'ceiling', shade: 'shade', fan: 'fan', heater: 'heater', switch: 'switch' };
+  /* The kind each icon stands for: a light icon makes a light, the others
+   * are named after their kind. */
+  const iconKind = (g) => (LIGHT_ICONS.includes(g) ? 'light' : g);
+  /* Which Home Assistant domains each kind may be linked to: schema.KIND_DOMAINS
+   * (test_plan checks they match). */
+  const KIND_DOMAINS = { light: ['light', 'switch'], shade: ['cover'], fan: ['fan', 'switch'], heater: ['switch'], switch: ['switch'] };
+  const KIND_WORD = { light: 'a light', shade: 'a shade', fan: 'a fan', heater: 'a heater', switch: 'a switch' };
 
   const S = () => Store.S;
   /* A fireplace (#35): the surround at the item's own size, with the firebox
@@ -282,6 +291,15 @@
       else b[k] = v;
     }
     if (b.hidden) b.in_more_controls = false;
+    // A new kind is a new pin type too: the saved kind is read off it.
+    if (patch.kind) {
+      const key = pinType(b.kind, b.icon).split('.');
+      it.kind = key[0];
+      it.type = key[1];
+    }
+  }
+  function pinType(kind, icon) {
+    return kind === 'light' ? 'fixture.' + (BDHAdapter.ICON_FIXTURE[icon] || 'spot') : BDHAdapter.KIND_TYPE[kind] || 'device.wall_switch';
   }
   function applyShade(sh, patch) {
     for (const [k, v] of Object.entries(patch)) {
@@ -529,28 +547,50 @@
 
   function iconPicker(d) {
     const kind = d.kind || 'light';
-    const pool = kind === 'light' ? LIGHT_ICONS : OTHER_ICONS;
+    const dom = d.entity ? d.entity.split('.')[0] : null;
+    /* A device on a switch (a relay) may be any kind switch.* can be: picking
+     * a light icon makes it a light, a fan, heater or switch icon makes it
+     * that (#55). Other devices keep their own kind's icons. */
+    const mixed = dom === 'switch' && kind !== 'shade';
+    const allowed = (g) => (KIND_DOMAINS[iconKind(g)] || []).includes(dom);
+    const groups = mixed ? [['Lights', LIGHT_ICONS.filter(allowed)], ['Switch, fan or heater', OTHER_ICONS.filter(allowed)]]
+      : [[null, kind === 'light' ? LIGHT_ICONS : OTHER_ICONS]];
+    const kindOf = (g) => (mixed ? iconKind(g) : kind);
     const sug = suggestedIcon(d.entity, kind);
     let pick = d.b.icon || sug;
     const many = d.pins.length > 1;
     modal('Icon for ' + (d.name || 'this device'), (box, done) => {
       box.append(note(many ? 'Every pin uses it, here and on the guest plan.' : 'Used here and on the guest plan.'));
-      const grid = h('div', { class: 'icgrid' });
-      const sq = kind !== 'light' ? ' sq' : '';
+      const grids = h('div', { class: 'icgroups' });
       const pv = h('div', { class: 'pvrow' });
       const use = btn('pbtn pri', 'check', '', null);
+      const sqOf = (g) => (kindOf(g) !== 'light' ? ' sq' : '');
       const paint = () => {
-        grid.replaceChildren(...pool.map((g) => h('button', { type: 'button', class: 'ict', 'aria-pressed': String(g === pick), onclick: () => { pick = g; paint(); } },
-          g === sug ? h('span', { class: 'sug' }, 'Suggested') : null,
-          h('span', { class: 'gi big' + sq, html: BDHPlanIcons.svg(g, '') }), ICON_NAME[g])));
-        pv.replaceChildren(h('span', null, 'Guests see'), h('span', { class: 'gi big' + sq, html: BDHPlanIcons.svg(pick, '') }), h('span', null, 'off'),
-          h('span', { class: 'gi big on' + sq, html: BDHPlanIcons.svg(pick, '') }), h('span', null, 'on'),
-          kind === 'light' ? h('span', { style: 'margin-left:auto' }, 'Shades, fans, heaters and switches have their own icons.') : null);
+        grids.replaceChildren(...groups.map(([title, pool]) => [title ? h('div', { class: 'sech' }, title) : null,
+          h('div', { class: 'icgrid' }, pool.map((g) => h('button', { type: 'button', class: 'ict', 'aria-pressed': String(g === pick), onclick: () => { pick = g; paint(); } },
+            g === sug ? h('span', { class: 'sug' }, 'Suggested') : null,
+            h('span', { class: 'gi big' + sqOf(g), html: BDHPlanIcons.svg(g, '') }), ICON_NAME[g])))]).flat().filter(Boolean));
+        const to = kindOf(pick);
+        const why = to !== kind ? (to === 'light' ? 'It becomes a light: round, and one of this floor\u2019s lights.'
+          : 'It becomes ' + KIND_WORD[to] + ': square, and not one of this floor\u2019s lights.')
+          : kind === 'light' && !mixed ? 'Shades, fans, heaters and switches have their own icons.' : null;
+        pv.replaceChildren(h('span', null, 'Guests see'), h('span', { class: 'gi big' + sqOf(pick), html: BDHPlanIcons.svg(pick, '') }), h('span', null, 'off'),
+          h('span', { class: 'gi big on' + sqOf(pick), html: BDHPlanIcons.svg(pick, '') }), h('span', null, 'on'),
+          ...(why ? [h('span', { class: 'pvwhy' + (to !== kind ? ' chg' : '') }, why)] : []));
         use.innerHTML = ic('check') + esc('Use ' + ICON_NAME[pick].split(' /')[0]);
       };
-      use.addEventListener('click', () => { setDevice(d.id, { icon: pick === sug && !d.b.icon ? null : pick }, 'choose icon'); done(); });
+      use.addEventListener('click', () => {
+        const to = kindOf(pick);
+        if (to !== kind) {
+          // A new kind: the icon is kept as chosen (the suggestion is per
+          // kind) and Floor off starts from the new kind's default.
+          const where = d.b.counts_as === 'outside' ? 'outside' : (d.floor && d.floor.bdh && d.floor.bdh.kind) || 'indoor';
+          setDevice(d.id, { kind: to, icon: pick, in_floor_off: BDHAdapter.defaultInFloorOff(to, pick, where) }, 'make it ' + KIND_WORD[to]);
+        } else setDevice(d.id, { icon: pick === sug && !d.b.icon ? null : pick }, 'choose icon');
+        done();
+      });
       paint();
-      box.append(grid, pv, h('div', { class: 'row' },
+      box.append(grids, pv, h('div', { class: 'row' },
         btn('pbtn', 'undo', 'Use suggested (' + ICON_NAME[sug].split(' /')[0] + ')', () => { setDevice(d.id, { icon: null }, 'suggested icon'); done(); }),
         h('span', { class: 'grow' }), btn('pbtn', null, 'Cancel', done), use));
     }, { width: tablet() ? 680 : 760 });
