@@ -21,7 +21,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 
 from . import appliances
 from .device_config import TABS
-from .ha_client import HA_ERRORS, call_service, get_all_states, get_entity_states
+from .ha_client import HA_ERRORS, call_service, get_all_states, get_entity_states, get_registry
 from .models import PlanMedia
 from .plan import archive, schema, store
 from .plan import media as plan_media
@@ -348,13 +348,45 @@ def api_import(request):
     return JsonResponse({"revision": d.revision, "status": store.status()})
 
 
-def _entity_row(s):
+def _entity_row(s, areas=None):
     attrs = s.get("attributes") or {}
     eid = s.get("entity_id", "")
+    area = (areas or {}).get(eid) or attrs.get("area_id") or ""
+    # The icon guess reads the name (and the rarely set state attribute) as
+    # before; the registry area is for the area filter only, so a plain
+    # switch in "Porch" isn't guessed a flood light and placed as one (#55).
     return {"entity_id": eid, "domain": eid.split(".", 1)[0],
             "name": attrs.get("friendly_name") or eid, "state": s.get("state"),
-            "area": attrs.get("area_id") or "",
+            "area": area,
             "icon": schema.guess_icon(attrs.get("friendly_name") or "", attrs.get("area_id") or "", eid)}
+
+
+AREA_TTL = 300
+_area_cache = {"at": 0.0, "map": {}}
+
+
+def _entity_areas():
+    """entity_id -> Home Assistant area name, from the registry (an entity's
+    own area, else its device's). State attributes carry no area, so the
+    editor's Not placed list needs this for its area filter (#55). Cached
+    for AREA_TTL; an empty map when the registry can't be read."""
+    now = time.monotonic()
+    if _area_cache["at"] and now - _area_cache["at"] < AREA_TTL:
+        return _area_cache["map"]
+    try:
+        reg = get_registry() or {}
+    except HA_ERRORS as exc:
+        logger.warning("Area lookup failed: %s", exc)
+        return _area_cache["map"]
+    names = {a.get("area_id"): a.get("name") or a.get("area_id") for a in reg.get("areas") or () if a.get("area_id")}
+    dev_area = {d.get("id"): d.get("area_id") for d in reg.get("devices") or ()}
+    out = {}
+    for e in reg.get("entities") or ():
+        aid = e.get("area_id") or dev_area.get(e.get("device_id"))
+        if e.get("entity_id") and aid:
+            out[e["entity_id"]] = names.get(aid, aid)
+    _area_cache.update(at=now, map=out)
+    return out
 
 
 @admin_only
@@ -371,17 +403,18 @@ def api_entities(request):
         return JsonResponse({"entities": [], "ha_ok": False})
     d = store.draft() or store.published()
     bound = store.bound_entities(d.doc) if d else set()
+    areas = _entity_areas()
     out = []
     for s in states:
         eid = s.get("entity_id", "")
         domain = eid.split(".", 1)[0]
         if eid in bound and not q:
-            row = _entity_row(s)
+            row = _entity_row(s, areas)
             row["bound"] = True
             out.append(row)
             continue
         if domain in ENTITY_DOMAINS or (domain == "switch" and q):
-            row = _entity_row(s)
+            row = _entity_row(s, areas)
             if q and q not in eid.lower() and q not in row["name"].lower():
                 continue
             out.append(row)

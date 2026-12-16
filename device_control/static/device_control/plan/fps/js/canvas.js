@@ -708,6 +708,9 @@ window.Canvas = (function () {
    * than the edge it drags is worse than no handle at all. */
   function resizeSpec(type) {
     if (type?.kind === 'furniture') return { box: true };
+    /* BDH: every other item is a device pin, drawn at one fixed size by
+     * BDHEditor.pinNodes, so a size handle on it would do nothing (#55). */
+    if (window.BDHEditor) return null;
     const r = (type && type.render) || {};
     const rz = r.resize;
     if (!rz || !rz.prop) return null;
@@ -917,6 +920,9 @@ window.Canvas = (function () {
    * same frame `WALL_NORMAL` and the sun's `screenUpBearing` use. Compass
    * bearings live in exactly one place and this is not it. */
   function rotatable(type) {
+    /* BDH: a device pin is drawn upright whatever its `rot`, and no turn is
+     * saved for it, so only furniture turns (#55). */
+    if (window.BDHEditor && type && type.kind !== 'furniture') return false;
     return !!(type && (type.props || []).some((p) => p.key === 'rot'));
   }
 

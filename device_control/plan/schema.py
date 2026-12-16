@@ -55,7 +55,7 @@ SWINGS = ("left", "right")
 DEVICE_KINDS = ("light", "shade", "fan", "heater", "switch")
 COUNTS_AS = ("inside", "outside")
 ICONS = (
-    "ceiling", "pendant", "chandelier", "sconce", "track", "strip", "lamp",
+    "ceiling", "pendant", "chandelier", "chandelier_ring", "sconce", "track", "strip", "lamp",
     "fireplace", "flood", "shade", "fan", "heater", "switch",
 )
 FURNITURE_KINDS = (
@@ -83,10 +83,13 @@ KIND_DOMAINS = {
 # Rules run in order, first match wins. Words match whole words with an
 # optional plural "s", in the device name first, then its area.
 # Fan and heater words come before the light words, so "Porch fan" is a fan
-# and "Patio heater" is a heater, not a flood light.
+# and "Patio heater" is a heater, not a flood light. The ring chandelier comes
+# before the pendant, so "Ring pendant" is a ring chandelier. A bare "ring" is
+# not a keyword: "Ring doorbell" is not a light.
 ICON_KEYWORDS = (
     ("fan", ("fan", "exhaust")),
     ("heater", ("heater",)),
+    ("chandelier_ring", ("ring chandelier", "ring pendant", "led ring")),
     ("pendant", ("pendant", "island")),
     ("chandelier", ("chandelier",)),
     ("sconce", ("sconce", "wall")),

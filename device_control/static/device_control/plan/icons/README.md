@@ -1,6 +1,7 @@
 # Floor plan device icons
 
-The 13 icons by bdh-ux: ceiling, pendant, chandelier, sconce, track, strip,
+The 14 icons by bdh-ux: ceiling, pendant, chandelier, chandelier_ring (ring
+chandelier), sconce, track, strip,
 lamp, fireplace, flood, shade, fan, heater, switch. The same list is
 `schema.ICONS` on the server; an unknown icon is refused on save and drawn
 as `switch`.
@@ -16,7 +17,7 @@ as `switch`.
 that the table below matches `schema.ICON_KEYWORDS`.
 
 ## Button shape
-- Round button: the light icons (the first 9).
+- Round button: the light icons (the first 10).
 - Square button: shade, fan, heater and switch.
 - The glyph is about half the button.
 
@@ -35,6 +36,7 @@ it belongs to the device, so all its pins use it.
 |---|---|
 | fan, exhaust | fan |
 | heater | heater |
+| ring chandelier, ring pendant, led ring | chandelier_ring |
 | pendant, island | pendant |
 | chandelier | chandelier |
 | sconce, wall | sconce |

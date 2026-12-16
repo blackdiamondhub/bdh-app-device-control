@@ -94,13 +94,13 @@ window.BDHAdapter = (function () {
   };
   // BDH icon -> FPS fixture type (so the editor draws something close).
   const ICON_FIXTURE = {
-    ceiling: 'spot', pendant: 'pendant', chandelier: 'chandelier', sconce: 'wall_washer', track: 'linear',
+    ceiling: 'spot', pendant: 'pendant', chandelier: 'chandelier', chandelier_ring: 'chandelier', sconce: 'wall_washer', track: 'linear',
     strip: 'strip', lamp: 'floor_lamp', fireplace: 'spot', flood: 'flood', switch: 'spot',
   };
   const KIND_TYPE = { fan: 'device.fan', heater: 'device.heater', shade: 'device.blind', switch: 'device.wall_switch' };
   const DEVICE_KINDS = ['light', 'shade', 'fan', 'heater', 'switch'];
   // The fixed icon set (schema.ICONS; test_plan checks they match).
-  const ICON_NAMES = ['ceiling', 'pendant', 'chandelier', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood',
+  const ICON_NAMES = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood',
     'shade', 'fan', 'heater', 'switch'];
 
   // Opening kinds.

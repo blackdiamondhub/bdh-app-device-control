@@ -152,8 +152,11 @@ button.li { cursor: pointer; }
 .li .ic.bad { border-color: var(--warn); color: #ff9b9b; }
 .li .ic.amb { border-color: #ffb44a; color: #ffc46b; }
 .li .ic svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-.li .tx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.li .tx small { display: block; color: var(--muted); font-size: 13.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.li .tx { flex: 1; min-width: 0; }
+/* Names wrap to two lines before they are cut; the small line (entity and
+   area) wraps at its natural breaks and is never cut (#55). */
+.li .tx .nm { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.li .tx small { display: block; color: var(--muted); font-size: 13.5px; margin-top: 3px; overflow-wrap: anywhere; }
 .li.armed { border-color: var(--accent2); background: #13233a; }
 .li.sel { border-color: var(--warn); background: #24141a; }
 .li.cur { border-color: var(--accent); background: #13233a; }
@@ -204,11 +207,39 @@ button.li { cursor: pointer; }
 .chk.amb .bx { background: #3a2c14; color: #ffc46b; } .chk.dim .bx { background: #1a212d; color: #8492a8; }
 .chk .tx { flex: 1; } .chk small { display: block; color: var(--muted); font-size: 14.5px; margin-top: 2px; }
 .chk .pbtn { min-height: 48px; font-size: 16px; padding: 0 12px; }
-.icgrid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.icgrid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .ict { min-height: 118px; border-radius: 14px; border: 1px solid #33435c; background: #0f1622; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; font-size: 15.5px; color: #c9d6e6 !important; position: relative; padding: 8px 4px; cursor: pointer; }
 .ict[aria-pressed=true] { border-color: var(--accent2); background: #13233a; box-shadow: 0 0 0 2px rgba(124,196,255,.35); }
 .ict .sug { position: absolute; top: 6px; right: 6px; font-size: 11.5px; padding: 2px 7px; border-radius: 9px; background: #173326; color: var(--ok); }
 .pvrow { display: flex; align-items: center; gap: 16px; background: #0b1018; border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; font-size: 16px; color: var(--muted); }
+/* A device on a switch.* picks from lights and from switch, fan and heater
+   icons (#55); the preview row says when the pick changes its kind. */
+.icgroups { display: flex; flex-direction: column; gap: 10px; }
+.icgroups .sech + .icgrid { margin-top: -2px; }
+.pvwhy { margin-left: auto; text-align: right; max-width: 52%; }
+.pvwhy.chg { color: var(--text); }
+.icfoot { position: sticky; bottom: -24px; margin: 0 -28px -24px; padding: 12px 28px 24px; background: var(--card); display: flex; flex-direction: column; gap: 12px; z-index: 1; }
+/* Short screens (1280 x 800, the 1180 x 820 tablet): lower tiles, so the
+   relay's three rows, the preview and the buttons fit without scrolling. */
+@media (max-height: 900px) {
+  .icgrid .ict { min-height: 88px; gap: 4px; padding: 6px 4px; font-size: 14px; line-height: 1.2; }
+  .ict .gi.big { width: 44px; height: 44px; } .ict .gi.big svg { width: 28px; height: 28px; }
+  .xmodal { gap: 10px; }
+}
+/* Narrow screens (a phone): the picker keeps to the screen. Three columns,
+   the preview note under the icons, the buttons wrapped, no sideways
+   scroll (#55 review). */
+@media (max-width: 700px) {
+  .xmodal:has(.icgrid) { padding: 20px 16px; }
+  .xmodal:has(.icgrid) .icfoot { margin: 0 -16px -20px; padding: 10px 16px 20px; bottom: -20px; }
+  .icgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .icfoot .pvrow { flex-wrap: wrap; gap: 10px; }
+  .icfoot .pvwhy { margin-left: 0; max-width: none; flex-basis: 100%; text-align: left; }
+  .icfoot .row { flex-wrap: wrap; }
+  .icfoot .row .grow { display: none; }
+  .icfoot .row .pbtn { flex: 1 1 auto; }
+  .icfoot .row .pbtn:first-child { flex-basis: 100%; }
+}
 .frow { display: flex; align-items: center; gap: 8px; min-height: 68px; border-radius: 12px; background: #0f1622; padding: 8px 10px; }
 .frow.cur { box-shadow: inset 0 0 0 2px var(--accent); }
 .frow.out { background: #0f1a1a; }
@@ -241,11 +272,27 @@ button.li { cursor: pointer; }
   .tabhide { display: none !important; }
   .xlegend { display: none; }
   .pop { width: 380px; gap: 4px; }
-  .icgrid { grid-template-columns: repeat(3, 1fr); }
+  .ict { font-size: 14.5px; }
 }
 @media (min-width: 1301px) {
   .xpal .hd .ib, .xinsp .hd .ib.tabonly { display: none; }
 }
+/* The palette's width grip (#55): a 48 x 96 tab on the palette's edge,
+   halfway down the plan, on the plan's side so it never covers the list's
+   scrollbar or a row's ⋯ button. No thin strip: the tab is the target. */
+.xpalgrip { display: none; position: absolute; top: calc((100% - 56px) / 2 - 48px); left: calc(var(--rail) + var(--pal) - 1px); width: 48px; height: 96px; box-sizing: border-box;
+  z-index: 13; cursor: col-resize; touch-action: none; border: 1px solid #7a8fae; border-left: 0; border-radius: 0 14px 14px 0; background: #1d2b45; }
+.xpalgrip::before, .xpalgrip::after { content: ""; position: absolute; top: 28px; width: 4px; height: 40px; border-radius: 2px; background: #c9d6e6; }
+.xpalgrip::before { left: 15px; } .xpalgrip::after { left: 25px; }
+.xpalgrip:hover, .xpalgrip.drag, .xpalgrip:focus-visible { background: #24406a; border-color: var(--accent2); }
+.xpalgrip:hover::before, .xpalgrip.drag::before, .xpalgrip:focus-visible::before,
+.xpalgrip:hover::after, .xpalgrip.drag::after, .xpalgrip:focus-visible::after { background: var(--accent2); }
+.xpalgrip:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+@media (min-width: 1301px) { body.pal-on:not(.xtool-armed) .xpalgrip { display: block; } }
+/* The On plan list's floor and room filters (#55). */
+.xfilt { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.xfilt.one { grid-template-columns: 1fr; }
+.xfilt select.fld { min-width: 0; padding: 0 10px; font-size: 17px; cursor: pointer; }
 
 /* ---------- shell pieces (bdh-shell.js) ---------- */
 .xtb button.act { color: var(--accent2); }
@@ -312,6 +359,7 @@ body.xstarting .canvas-wrap { background-image: radial-gradient(rgba(124,196,255
 /* Mid widths: the crumb shortens before the floor tabs squeeze, and the legend gives way to the hint. */
 @media (max-width: 1600px) { .xcrumb .hidet { display: none; } .xfloors { margin-left: 4px; } .xnav { gap: 10px; } }
 @media (max-width: 1700px) { .xlegend { display: none; } }
+body.xpal-wide .xlegend { display: none; }
 .xbreak { display: none; }
 /* Two rows when one doesn't fit (#38). bdh-shell.js fitNav measures the bar
    and sets body.xnav-two, rather than a fixed breakpoint, because what fits

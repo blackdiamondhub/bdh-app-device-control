@@ -31,6 +31,9 @@
   let devSeg = 'not_placed';   // not_placed | on_plan | attention
   let query = '';
   let found = null;            // server search results for `query`
+  let devFloor = 'all';        // On plan: a floor id, or all (#55)
+  let devRoom = 'all';         // On plan: a room id, or all
+  let devArea = 'all';         // Not placed: a Home Assistant area, '' for none, or all
   let furnCat = 'all', furnQuery = '';
   let losing = [];             // guests lose these on publish (from the check)
   let roomTile = 'rect';
@@ -377,14 +380,27 @@
       const notPlaced = entities().filter((e) => !bound.has(e.entity_id));
       const devs = E().allDevices();
       const q = lc(query).trim();
-      const onPlan = devs.filter((d) => !q || lc(d.name).includes(q) || lc(d.entity).includes(q));
+      placeOptions();
+      const onPlan = devs.filter((d) => (!q || lc(d.name).includes(q) || lc(d.entity).includes(q)) && inPlace(d));
       const att = attentionCount();
       segBox.replaceChildren(UI().seg([['not_placed', 'Not placed ' + notPlaced.length], ['on_plan', 'On plan ' + devs.length], ['attention', 'Attention ' + att]],
         devSeg, (v) => { devSeg = v; paintList(); }, 'Which devices'));
       list.replaceChildren();
       if (devSeg === 'not_placed') {
+        // The Home Assistant area filter (#55); the areas come from the list
+        // itself. A chosen area stays chosen while a search finds nothing
+        // in it (#55 review); the list then says so.
+        const areas = [...new Set(notPlaced.map((e) => e.area || ''))];
+        if (devArea !== 'all' && !areas.includes(devArea)) areas.push(devArea);
+        areas.sort((a, b) => (a ? 0 : 1) - (b ? 0 : 1) || a.localeCompare(b));
+        if (areas.some(Boolean) || devArea !== 'all') {
+          list.append(h('div', { class: 'xfilt one' }, filterSelect('Home Assistant area', [['all', 'All areas'], ...areas.map((a) => [a, a || 'No area'])],
+            devArea, (v) => { devArea = v; paintList(); })));
+        }
+        const shown = notPlaced.filter((e) => devArea === 'all' || (e.area || '') === devArea);
         if (!notPlaced.length) list.append(note(q ? 'Nothing matches \u201c' + query + '\u201d.' : 'Every device in the list is on the plan.'));
-        for (const e of notPlaced.slice(0, 80)) {
+        else if (!shown.length) list.append(note('Nothing in ' + (devArea || 'No area') + (q ? ' matches \u201c' + query + '\u201d' : ' is left to place') + '. Try All areas.'));
+        for (const e of shown.slice(0, 80)) {
           const kind = E().kindForEntity(e);
           const armed = pend && pend.entity === e.entity_id;
           const d = { kind, entity: e.entity_id, name: e.name, icon: e.icon || 'switch', status: 'ok' };
@@ -392,13 +408,16 @@
             armed ? h('span', { class: 'tag acc' }, 'Placing') : btn('ib', 'more', '', (ev) => { ev.stopPropagation(); deviceMenu(ev.currentTarget, e, kind); }, { 'aria-label': 'More for ' + e.name }),
             armed ? 'armed' : '', () => startPlacing(e, kind)));
         }
-        if (notPlaced.length > 80) list.append(note('+ ' + (notPlaced.length - 80) + ' more. Search to narrow the list.'));
+        if (shown.length > 80) list.append(note('+ ' + (shown.length - 80) + ' more. Search to narrow the list.'));
       } else if (devSeg === 'on_plan') {
-        if (!onPlan.length) list.append(note('Nothing on the plan yet. Pick a device under Not placed.'));
+        if (devs.length) list.append(placeFilters());
+        const filtered = devFloor !== 'all' || devRoom !== 'all';
+        if (!onPlan.length) list.append(note(!devs.length ? 'Nothing on the plan yet. Pick a device under Not placed.'
+          : (q ? 'Nothing matches \u201c' + query + '\u201d' + (filtered ? ' here' : '') + '.' : 'Nothing here matches.') + (filtered ? ' Try All floors or All rooms.' : '')));
         for (const d of onPlan.slice(0, 120)) {
           const where = d.shade ? 'On a window' : plural(d.pins.length, 'pin');
           const sub = [where, d.b.counts_as === 'outside' ? 'Outside' : 'Inside', d.floor ? d.floor.name : null].filter(Boolean).join(' \u00b7 ');
-          list.append(devRow(d, d.b.hidden ? 'Hidden \u00b7 ' + sub : sub, null, d.b.hidden ? 'muted' : '', () => showDevice(d.id)));
+          list.append(devRow(d, d.b.hidden ? 'Hidden \u00b7 ' + sub : sub, null, d.b.hidden ? 'muted' : '', () => showDevice(d.id, firstPinIn(d))));
         }
       } else {
         const g = attentionGroups();
@@ -418,6 +437,72 @@
         sec('Hidden', g.hidden, (d) => list.append(devRow(d, d.entity, btn('pbtn sm', 'eye', 'Unhide', (ev) => { ev.stopPropagation(); E().setDevice(d.id, { hidden: false }, 'unhide'); }), 'muted')));
         if (!list.children.length) list.append(note('Nothing needs attention.'));
       }
+    }
+    /* Where a device is, for the floor and room filters (#55): each pin's
+     * floor and the room it stands in now (an item's saved room can be stale
+     * after a move), a shade's window, or a loose device's home floor. */
+    function pinPlace(p) {
+      const at = p.item.at || [p.item.x, p.item.y];
+      const r = at && at[0] != null ? PlanScene.roomAt(p.floor, at[0], at[1]) : null;
+      return { floor: p.floor.id, room: r ? r.id : null };
+    }
+    function places(d) {
+      const out = d.pins.map(pinPlace);
+      if (d.shade) out.push({ floor: d.shade.floor.id, room: d.shade.op.room || null });
+      if (!out.length && d.floor) out.push({ floor: d.floor.id, room: null });
+      return out;
+    }
+    const placeMatch = (p) => (devFloor === 'all' || p.floor === devFloor) && (devRoom === 'all' || p.room === devRoom);
+    function inPlace(d) {
+      if (devFloor === 'all' && devRoom === 'all') return true;
+      return places(d).some(placeMatch);
+    }
+    /* The pin a filtered row opens: the first one on the chosen floor and
+     * in the chosen room, not just the device's first pin (#55 review). */
+    function firstPinIn(d) {
+      const p = d.pins.find((x) => placeMatch(pinPlace(x)));
+      return p ? p.item.id : null;
+    }
+    /* The floors and the rooms on the chosen floor; a choice that no longer
+     * exists (a floor or room deleted) goes back to All. Rooms are
+     * [id, name, floor id]. */
+    function placeOptions() {
+      const floors = S().project.floors || [];
+      if (devFloor !== 'all' && !floors.some((f) => f.id === devFloor)) devFloor = 'all';
+      const rooms = [];
+      for (const f of floors) {
+        if (devFloor !== 'all' && f.id !== devFloor) continue;
+        for (const r of f.rooms || []) rooms.push([r.id, r.name || 'Room', f.id]);
+      }
+      if (devRoom !== 'all' && !rooms.some(([id]) => id === devRoom)) devRoom = 'all';
+      return { floors, rooms };
+    }
+    /* opts are [value, text] options, or [label, options] groups. */
+    function filterSelect(label, opts, value, onpick) {
+      const opt = ([v, t]) => h('option', { value: v, selected: v === value }, t);
+      const s = h('select', { class: 'fld', 'aria-label': label },
+        opts.map((o) => (Array.isArray(o[1]) ? h('optgroup', { label: o[0] }, o[1].map(opt)) : opt(o))));
+      s.addEventListener('change', () => onpick(s.value));
+      s.addEventListener('keydown', (ev) => ev.stopPropagation());
+      return s;
+    }
+    function placeFilters() {
+      const { floors, rooms } = placeOptions();
+      /* With every floor shown the rooms sit under their floor's name, so a
+       * room's own name is never cut to fit the floor's beside it (#55). */
+      const grouped = devFloor === 'all' && floors.length > 1;
+      const roomOpts = grouped
+        ? floors.map((f) => [f.name || 'Floor', rooms.filter((r) => r[2] === f.id).map(([id, n]) => [id, n])]).filter((g) => g[1].length)
+        : rooms.map(([id, n]) => [id, n]);
+      return h('div', { class: 'xfilt' },
+        filterSelect('Floor', [['all', 'All floors'], ...floors.map((f) => [f.id, f.name || 'Floor'])], devFloor, (v) => { devFloor = v; devRoom = 'all'; paintList(); }),
+        filterSelect('Room', [['all', 'All rooms'], ...roomOpts], devRoom, (v) => {
+          devRoom = v;
+          // A room picked under All floors narrows the floor to its own.
+          const r = rooms.find((x) => x[0] === v);
+          if (r && devFloor === 'all') devFloor = r[2];
+          paintList();
+        }));
     }
     paintList();
   }
@@ -499,6 +584,19 @@
     if (S().tool === 'place') Store.arm(null);
     if (had && !quiet) paintAll();
   }
+  /* An undo, redo or remote change can change or remove the device a pin is
+   * armed for (#55): the next pin follows the device as it is now, so one
+   * relay never becomes two devices of different kinds. A device whose pins
+   * are all gone again stops an Add pin; a new device keeps placing. */
+  function refreshPending() {
+    if (!pend || pend.shade || !pend.device || S().tool !== 'place') return;
+    const d = E().deviceById(pend.device);
+    if (!d) { if (pend.addPin) stopPlacing(true); return; }
+    Object.assign(pend, { entity: d.entity, name: d.name, kind: d.kind, icon: d.icon });
+    if (pend.addPin) pend.b = Object.assign({}, d.b, { floor: d.b.floor || (d.floor && d.floor.id) || null });
+    const key = d.kind === 'light' ? 'fixture.' + (BDHAdapter.ICON_FIXTURE[d.icon] || 'spot') : BDHAdapter.KIND_TYPE[d.kind] || 'device.wall_switch';
+    if (!S().armed || S().armed.typeKey !== key) armFor(d.kind, d.icon);
+  }
   function onSelection() {
     if (!pend || !pend.shade) return;
     const sel = S().selection;
@@ -515,14 +613,15 @@
     paintAll();
   }
 
-  function showDevice(id) {
+  function showDevice(id, pinId) {
     const d = E().deviceById(id);
     if (!d) return;
     stopPlacing(true);
     if (trace) closeTrace(true);
-    const where = d.pins.length ? d.pins[0] : d.shade ? { floor: d.shade.floor } : null;
+    const pin = d.pins.find((p) => p.item.id === pinId) || d.pins[0];
+    const where = pin || (d.shade ? { floor: d.shade.floor } : null);
     if (where && where.floor.id !== S().activeFloorId) { S().activeFloorId = where.floor.id; Store.emit('floor'); }
-    if (d.pins.length) Store.select('item', d.pins[0].item.id);
+    if (pin) Store.select('item', pin.item.id);
     else if (d.shade) Store.select('opening', d.shade.op.id);
     else { rail = 'devices'; devSeg = 'attention'; palOpen = true; }
     if (tablet()) inspOpen = true;
@@ -1122,6 +1221,10 @@
     paintUndo();
     paintCoach();
     Panels.renderInspector();
+    /* With nothing selected the old item's toolbar goes now, not a frame
+     * later: a tap that frame landed on its buttons, not the plan (CI: a
+     * door's Delete over the next wall; #55). */
+    if (tbEl && !S().selection) { tbEl.remove(); tbEl = null; }
     requestAnimationFrame(() => { placeHandles(); placeToolbar(); });
   }
 
@@ -1129,6 +1232,82 @@
     inspOpen = false;
     if (tablet()) palOpen = false;
     paintAll();
+  }
+
+  /* ---------- palette width (#55) ---------- */
+  /* Beside the plan (over 1300 px) the palette can be dragged wider to read
+   * long names and entity ids. The width is this browser's, kept in
+   * localStorage like the editor's other view choices; the tablet overlay
+   * keeps its own width. */
+  const PAL_KEY = 'bdh.editor.palWidth';
+  const PAL_MIN = 330, PAL_MAX = 600;
+  let palWidth = null;
+  try { const v = parseInt(window.localStorage.getItem(PAL_KEY), 10); if (v > 0) palWidth = v; } catch (e) { /* default width */ }
+  // Room for the rail, the inspector and a usable plan.
+  const palCap = () => Math.max(PAL_MIN, Math.min(PAL_MAX, window.innerWidth - 84 - 390 - 520));
+  const palClamp = (w) => Math.round(Math.max(PAL_MIN, Math.min(palCap(), w)));
+  function applyPalWidth() {
+    const root = document.documentElement.style;
+    const grip = $('xpalGrip');
+    if (tablet() || palWidth == null) root.removeProperty('--pal');
+    else root.setProperty('--pal', palClamp(palWidth) + 'px');
+    /* The legend shows from 1700 px with the default palette (the CSS rule
+       below); a wider palette takes that room from the canvas, so the legend
+       gives way at the same canvas width and the zoom buttons stay on screen. */
+    document.body.classList.toggle('xpal-wide', !tablet() && palWidth != null && window.innerWidth - palClamp(palWidth) < 1700 - PAL_MIN);
+    if (grip) {
+      grip.setAttribute('aria-valuenow', String(tablet() ? 320 : palClamp(palWidth || PAL_MIN)));
+      grip.setAttribute('aria-valuemax', String(palCap()));
+    }
+  }
+  function setPalWidth(w, save) {
+    palWidth = w == null ? null : palClamp(w);
+    applyPalWidth();
+    if (!save) return;
+    try {
+      if (palWidth == null) window.localStorage.removeItem(PAL_KEY);
+      else window.localStorage.setItem(PAL_KEY, String(palWidth));
+    } catch (e) { /* this session only */ }
+  }
+  function palGrip() {
+    const { h } = UI();
+    const g = h('div', { id: 'xpalGrip', class: 'xpalgrip', role: 'separator', tabindex: '0', 'aria-orientation': 'vertical',
+      'aria-label': 'Side panel width', 'aria-valuemin': String(PAL_MIN), title: 'Drag to widen the list. Double-click for the usual width.' });
+    let drag = null;
+    g.addEventListener('pointerdown', (ev) => {
+      if (ev.button) return;
+      ev.preventDefault();
+      g.setPointerCapture(ev.pointerId);
+      drag = { x: ev.clientX, w: $('xpal').getBoundingClientRect().width };
+      g.classList.add('drag');
+    });
+    g.addEventListener('pointermove', (ev) => { if (drag) setPalWidth(drag.w + ev.clientX - drag.x, false); });
+    const stop = () => {
+      if (!drag) return;
+      drag = null;
+      g.classList.remove('drag');
+      setPalWidth(palWidth, true);
+      requestAnimationFrame(() => { placeHandles(); placeToolbar(); });
+    };
+    g.addEventListener('pointerup', stop);
+    g.addEventListener('pointercancel', stop);
+    g.addEventListener('dblclick', () => setPalWidth(null, true));
+    g.addEventListener('keydown', (ev) => {
+      // From the width on screen: a saved width the window caps is not
+      // where a first press starts (#55 review).
+      const cur = palClamp(palWidth || PAL_MIN);
+      const step = ev.shiftKey ? 64 : 16;
+      let w = null;
+      if (ev.key === 'ArrowLeft') w = cur - step;
+      else if (ev.key === 'ArrowRight') w = cur + step;
+      else if (ev.key === 'Home') w = PAL_MIN;
+      else if (ev.key === 'End') w = PAL_MAX;
+      else return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      setPalWidth(w, true);
+    });
+    return g;
   }
 
   /* ---------- wiring ---------- */
@@ -1171,6 +1350,10 @@
        * see dragEl. */
       if (handleDrag && (reason === 'floor' || reason === 'remote' || reason === 'project')) handleDrag.stop();
       if (reason === 'tool' && pend && !pend.shade && S().tool !== 'place') { pend = null; }
+      // The palette's width tab sits over the plan's edge: while a tool is
+      // armed (room, door, pin...) every tap there belongs to the plan.
+      if (reason === 'tool') document.body.classList.toggle('xtool-armed', S().tool !== 'select');
+      if (reason === 'project' || reason === 'remote') refreshPending();
       if (reason === 'selection') onSelection();
       if (reason === 'project' || reason === 'floor' || reason === 'selection' || reason === 'tool' || reason === 'remote') paintAll();
       else if (reason === 'view') requestAnimationFrame(() => { placeHandles(); placeToolbar(); });
@@ -1188,7 +1371,9 @@
     const svg = $('canvas');
     svg.addEventListener('pointerdown', () => { dragging = true; if (tbEl) tbEl.style.visibility = 'hidden'; });
     window.addEventListener('pointerup', () => { if (dragging) { dragging = false; requestAnimationFrame(placeToolbar); } });
-    window.addEventListener('resize', () => { paintAll(); });
+    window.addEventListener('resize', () => { applyPalWidth(); paintAll(); });
+    $('xpal').after(palGrip());
+    applyPalWidth();
     /* The bar's width, and anything in it whose text changes (the save state,
      * a renamed floor), can change whether one row fits. */
     if (window.ResizeObserver) new ResizeObserver(queueFit).observe($('xnav'));
