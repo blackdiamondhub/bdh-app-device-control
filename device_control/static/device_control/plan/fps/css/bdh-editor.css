@@ -207,7 +207,7 @@ button.li { cursor: pointer; }
 .chk.amb .bx { background: #3a2c14; color: #ffc46b; } .chk.dim .bx { background: #1a212d; color: #8492a8; }
 .chk .tx { flex: 1; } .chk small { display: block; color: var(--muted); font-size: 14.5px; margin-top: 2px; }
 .chk .pbtn { min-height: 48px; font-size: 16px; padding: 0 12px; }
-.icgrid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.icgrid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .ict { min-height: 118px; border-radius: 14px; border: 1px solid #33435c; background: #0f1622; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; font-size: 15.5px; color: #c9d6e6 !important; position: relative; padding: 8px 4px; cursor: pointer; }
 .ict[aria-pressed=true] { border-color: var(--accent2); background: #13233a; box-shadow: 0 0 0 2px rgba(124,196,255,.35); }
 .ict .sug { position: absolute; top: 6px; right: 6px; font-size: 11.5px; padding: 2px 7px; border-radius: 9px; background: #173326; color: var(--ok); }
@@ -225,6 +225,20 @@ button.li { cursor: pointer; }
   .icgrid .ict { min-height: 88px; gap: 4px; padding: 6px 4px; font-size: 14px; line-height: 1.2; }
   .ict .gi.big { width: 44px; height: 44px; } .ict .gi.big svg { width: 28px; height: 28px; }
   .xmodal { gap: 10px; }
+}
+/* Narrow screens (a phone): the picker keeps to the screen. Three columns,
+   the preview note under the icons, the buttons wrapped, no sideways
+   scroll (#55 review). */
+@media (max-width: 700px) {
+  .xmodal:has(.icgrid) { padding: 20px 16px; }
+  .xmodal:has(.icgrid) .icfoot { margin: 0 -16px -20px; padding: 10px 16px 20px; bottom: -20px; }
+  .icgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .icfoot .pvrow { flex-wrap: wrap; gap: 10px; }
+  .icfoot .pvwhy { margin-left: 0; max-width: none; flex-basis: 100%; text-align: left; }
+  .icfoot .row { flex-wrap: wrap; }
+  .icfoot .row .grow { display: none; }
+  .icfoot .row .pbtn { flex: 1 1 auto; }
+  .icfoot .row .pbtn:first-child { flex-basis: 100%; }
 }
 .frow { display: flex; align-items: center; gap: 8px; min-height: 68px; border-radius: 12px; background: #0f1622; padding: 8px 10px; }
 .frow.cur { box-shadow: inset 0 0 0 2px var(--accent); }
@@ -274,7 +288,7 @@ button.li { cursor: pointer; }
 .xpalgrip:hover::before, .xpalgrip.drag::before, .xpalgrip:focus-visible::before,
 .xpalgrip:hover::after, .xpalgrip.drag::after, .xpalgrip:focus-visible::after { background: var(--accent2); }
 .xpalgrip:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
-@media (min-width: 1301px) { body.pal-on .xpalgrip { display: block; } }
+@media (min-width: 1301px) { body.pal-on:not(.xtool-armed) .xpalgrip { display: block; } }
 /* The On plan list's floor and room filters (#55). */
 .xfilt { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .xfilt.one { grid-template-columns: 1fr; }

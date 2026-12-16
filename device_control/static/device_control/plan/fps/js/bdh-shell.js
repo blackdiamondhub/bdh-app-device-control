@@ -393,7 +393,7 @@
         const areas = [...new Set(notPlaced.map((e) => e.area || ''))];
         if (devArea !== 'all' && !areas.includes(devArea)) areas.push(devArea);
         areas.sort((a, b) => (a ? 0 : 1) - (b ? 0 : 1) || a.localeCompare(b));
-        if (areas.some(Boolean)) {
+        if (areas.some(Boolean) || devArea !== 'all') {
           list.append(h('div', { class: 'xfilt one' }, filterSelect('Home Assistant area', [['all', 'All areas'], ...areas.map((a) => [a, a || 'No area'])],
             devArea, (v) => { devArea = v; paintList(); })));
         }
@@ -1221,6 +1221,10 @@
     paintUndo();
     paintCoach();
     Panels.renderInspector();
+    /* With nothing selected the old item's toolbar goes now, not a frame
+     * later: a tap that frame landed on its buttons, not the plan (CI: a
+     * door's Delete over the next wall; #55). */
+    if (tbEl && !S().selection) { tbEl.remove(); tbEl = null; }
     requestAnimationFrame(() => { placeHandles(); placeToolbar(); });
   }
 
@@ -1346,6 +1350,9 @@
        * see dragEl. */
       if (handleDrag && (reason === 'floor' || reason === 'remote' || reason === 'project')) handleDrag.stop();
       if (reason === 'tool' && pend && !pend.shade && S().tool !== 'place') { pend = null; }
+      // The palette's width tab sits over the plan's edge: while a tool is
+      // armed (room, door, pin...) every tap there belongs to the plan.
+      if (reason === 'tool') document.body.classList.toggle('xtool-armed', S().tool !== 'select');
       if (reason === 'project' || reason === 'remote') refreshPending();
       if (reason === 'selection') onSelection();
       if (reason === 'project' || reason === 'floor' || reason === 'selection' || reason === 'tool' || reason === 'remote') paintAll();

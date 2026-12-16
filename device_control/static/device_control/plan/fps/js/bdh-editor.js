@@ -573,7 +573,7 @@
     const sug = offered.includes(suggestedIcon(d.entity, kind)) ? suggestedIcon(d.entity, kind) : offered[0];
     let pick = offered.includes(d.b.icon) ? d.b.icon : sug;
     const many = d.pins.length > 1;
-    modal('Icon for ' + (d.name || 'this device'), (box, done) => {
+    const m = modal('Icon for ' + (d.name || 'this device'), (box, done) => {
       box.append(note(many ? 'Every pin uses it, here and on the guest plan.' : 'Used here and on the guest plan.'));
       const grids = h('div', { class: 'icgroups' });
       const pv = h('div', { class: 'pvrow' });
@@ -610,11 +610,20 @@
         done();
       });
       paint();
-      // The preview and buttons stay in view when the grid scrolls (#55).
-      box.append(grids, h('div', { class: 'icfoot' }, pv, h('div', { class: 'row' },
+      // The preview and buttons stay in view when the grid scrolls (#55);
+      // a tile scrolled to (by keyboard or code) stops above them.
+      const foot = h('div', { class: 'icfoot' }, pv, h('div', { class: 'row' },
         btn('pbtn', 'undo', 'Use suggested (' + ICON_NAME[sug].split(' /')[0] + ')', () => { setDevice(d.id, { icon: null }, 'suggested icon'); done(); }),
-        h('span', { class: 'grow' }), btn('pbtn', null, 'Cancel', done), use)));
+        h('span', { class: 'grow' }), btn('pbtn', null, 'Cancel', done), use));
+      box.append(grids, foot);
+      if (window.ResizeObserver) new ResizeObserver(() => padFoot(box)).observe(foot);
     }, { width: tablet() ? 680 : 760 });
+    padFoot(m.box);
+  }
+  /* A tile scrolled to stops above the sticky preview and buttons. */
+  function padFoot(box) {
+    const foot = box && box.querySelector('.icfoot');
+    if (foot) box.style.scrollPaddingBottom = foot.offsetHeight + 'px';
   }
 
   function iconRow(d) {

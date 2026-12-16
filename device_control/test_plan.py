@@ -2823,6 +2823,76 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertLessEqual(got["lastTile"], got["footTop"] + 0.5, got)
                 self.assertLessEqual(got["useBottom"], got["vh"], got)
 
+    def test_the_picker_keeps_to_a_narrow_screen(self):
+        """#55 review: at 390 px the 5-column grid needed 365 px of a 300 px
+        box, and Use started off the screen. The grid reflows, nothing
+        scrolls sideways, and the last tile and Use are on screen and take
+        the tap, at 390 and on the 1180 tablet."""
+        for w, h in ((390, 844), (1180, 820)):
+            with self.subTest(size=(w, h)):
+                b = Doc()
+                self._open_doc(b.build(), w, h)
+                got = self.browser.execute_script("""
+                    BDHEditor.iconPicker(BDHEditor.deviceById(arguments[0]));
+                    const box = document.querySelector('.xmodal'), vw = innerWidth, vh = innerHeight;
+                    const grid = box.querySelector('.icgrid');
+                    const tiles = [...box.querySelectorAll('.ict')], last = tiles[tiles.length - 1];
+                    last.scrollIntoView({block: 'nearest'});
+                    const hits = (el) => { const r = el.getBoundingClientRect();
+                      const e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                      return {r: [r.left, r.top, r.right, r.bottom], inView: r.left >= 0 && r.right <= vw && r.top >= 0 && r.bottom <= vh,
+                              takes: !!(e && el.contains(e))}; };
+                    const use = box.querySelector('.pbtn.pri');
+                    return {sideways: [box.scrollWidth - box.clientWidth, grid.scrollWidth - grid.clientWidth,
+                                       document.documentElement.scrollWidth - vw],
+                            last: hits(last), use: hits(use), cols: getComputedStyle(grid).gridTemplateColumns.split(' ').length};
+                """, b.dev["switch_hidden"])
+                self.browser.execute_script("BDHUI.closeModal()")
+                self.assertTrue(all(x <= 0 for x in got["sideways"]), got)
+                for key in ("last", "use"):
+                    self.assertTrue(got[key]["inView"] and got[key]["takes"], (key, got))
+                self.assertEqual(got["cols"], 3 if w < 700 else 5, got)
+
+    GRIP_HIT_JS = """
+        const g = document.getElementById('xpalGrip');
+        const r = g.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const e = document.elementFromPoint(x, y);
+        return {shown: getComputedStyle(g).display !== 'none' && r.width > 0, x, y,
+                hit: e ? e.tagName + (e.id ? '#' + e.id : '') : null, onCanvas: !!(e && e.closest('#canvas'))};
+    """
+
+    def test_an_armed_tool_gets_the_plan_under_the_width_tab(self):
+        """#55 review: the palette's width tab lies over the plan's edge, and
+        in door placement a tap there hit the tab, not the wall under it
+        (CI's L-shaped room door test caught it). While any tool is armed
+        the plan under the tab takes the tap; back on Select the tab
+        returns."""
+        b = Doc()
+        self._open_doc(b.build(), 1440, 900)
+        self._seg("On plan")
+        idle = self.browser.execute_script(self.GRIP_HIT_JS)
+        self.assertTrue(idle["shown"], idle)
+        self.assertEqual(idle["hit"], "DIV#xpalGrip", idle)
+        arm = {
+            "door": "Store.S.openingType = 'door'; Store.setTool('aperture');",
+            "room": "Store.setTool('rect');",
+            "shape": "Store.setTool('poly');",
+            "pin": "BDHShell.addPin(BDHEditor.deviceById(arguments[0]));",
+        }
+        for name, js in arm.items():
+            with self.subTest(tool=name):
+                self.browser.execute_script("Store.select(null);" + js, b.dev["light"])
+                self._until("return Store.S.tool !== 'select'")
+                # The point the tab covered, now on the plan.
+                e = self.browser.execute_script(
+                    "const e = document.elementFromPoint(arguments[0], arguments[1]); return !!(e && e.closest('#canvas'));",
+                    idle["x"], idle["y"])
+                self.assertTrue(e, name)
+                self.browser.execute_script("BDHShell.stopPlacing && BDHShell.stopPlacing(); Store.setTool('select');")
+                self._until("return Store.S.tool === 'select'")
+                back = self.browser.execute_script(self.GRIP_HIT_JS)
+                self.assertTrue(back["shown"] and back["hit"] == "DIV#xpalGrip", back)
+
     def _seg(self, label):
         self.browser.execute_script(
             "[...document.querySelectorAll('#xrail button')].find((b) => /Devices/.test(b.textContent)).click();"
@@ -3155,6 +3225,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         states = [
             {"entity_id": "light.k1", "state": "off", "attributes": {"friendly_name": "Kitchen island"}},
             {"entity_id": "light.g1", "state": "off", "attributes": {"friendly_name": "Garage bench"}},
+            {"entity_id": "light.u1", "state": "off", "attributes": {"friendly_name": "Utility hook"}},
         ]
         reg = {"entities": [{"entity_id": "light.k1", "area_id": "kitchen", "device_id": None},
                             {"entity_id": "light.g1", "area_id": "garage", "device_id": None}],
@@ -3176,6 +3247,26 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                     note: [...document.querySelectorAll('#xpal .note')].map((n) => n.textContent).join(' ')};""")
         self.assertEqual((got["area"], got["rows"]), ("Kitchen", 0), got)
         self.assertIn("Nothing in Kitchen matches \u201cbench\u201d", got["note"])
+        # The same with "No area": a search that finds only devices without
+        # an area kept the filter but hid its dropdown, so it couldn't be
+        # cleared.
+        search = """
+            const i = document.querySelector('#xpal input[aria-label="Search devices"]');
+            i.value = arguments[0]; i.dispatchEvent(new Event('input'));"""
+        self.browser.execute_script(search, "")
+        self._until("return [...document.querySelectorAll('#xpal .list .li')].some((r) => /Kitchen island/.test(r.textContent))")
+        self._pick("Home Assistant area", "No area")
+        self.browser.execute_script(search, "hook")
+        # The server's search is back when Kitchen and Garage leave the
+        # options (or, without the fix, the dropdown goes).
+        self._until("""const s = document.querySelector('#xpal select[aria-label="Home Assistant area"]');
+            return !s || ![...s.options].some((o) => o.value === 'Kitchen')""", msg="the search never came back")
+        self._until("return [...document.querySelectorAll('#xpal .list .li')].some((r) => /Utility hook/.test(r.textContent))")
+        got = self.browser.execute_script("""
+            const s = document.querySelector('#xpal select[aria-label="Home Assistant area"]');
+            return {area: s && s.value, shown: !!(s && s.offsetWidth),
+                    rows: [...document.querySelectorAll('#xpal .list .li')].map((r) => r.textContent)};""")
+        self.assertEqual((got["area"], got["shown"], len(got["rows"])), ("", True, 1), got)
 
     def test_furniture_hugs_inner_wall_face(self):
         """A square-on piece dropped near a wall lands on the wall's inner face,
@@ -5225,7 +5316,8 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     POLY_AT_JS = """
         const p = Canvas.screenOf(arguments[0], arguments[1]);
         const e = document.elementFromPoint(p.x, p.y);
-        return {x: p.x, y: p.y, onCanvas: !!(e && e.closest && e.closest('#canvas'))};
+        return {x: p.x, y: p.y, onCanvas: !!(e && e.closest && e.closest('#canvas')),
+                hit: e ? e.tagName + (e.id ? '#' + e.id : '') + (e.getAttribute('class') ? '.' + e.getAttribute('class') : '') : null};
     """
     SHAPE = [(5, 5), (15, 5), (15, 12), (5, 12)]
 
@@ -5669,6 +5761,35 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self._until("return (Store.floor().openings || []).length > arguments[0]", n0,
                     msg="no %s was added at (%s, %s)" % (kind, x, y))
         self.browser.execute_script("Store.setTool('select')")
+
+    def test_a_deselected_items_toolbar_does_not_take_the_next_tap(self):
+        """#55 CI: the last door's floating toolbar stayed up for a frame after
+        the selection was cleared, and the next door tapped on the wall under
+        its Delete button hit the button, not the plan. Clearing the selection
+        takes the toolbar away at once, for a door and for a room."""
+        d = store.ensure_draft()
+        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        b = self.browser
+        self._place_opening(28.25, 35.5, "door")
+        for kind in ("opening", "room"):
+            b.execute_script("""
+                const f = Store.floor(), k = arguments[0];
+                Store.select(k, k === 'room' ? f.rooms[0].id : f.openings[f.openings.length - 1].id);""", kind)
+            self._until("return !!document.querySelector('.xtb')", msg="no toolbar for the %s" % kind)
+            got = b.execute_script("""
+                const r = document.querySelector('.xtb button').getBoundingClientRect();
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                Store.select(null); Store.S.openingType = 'door'; Store.setTool('aperture');
+                const e = document.elementFromPoint(x, y);
+                const svg = document.getElementById('canvas');
+                Store.setTool('select');
+                return {bar: !!document.querySelector('.xtb'), plan: !!(e && (e === svg || svg.contains(e))),
+                        hit: e && (e.tagName + '#' + e.id + '.' + e.getAttribute('class'))};""")
+            self.assertFalse(got["bar"], "the %s's toolbar outlived its selection: %r" % (kind, got))
+            self.assertTrue(got["plan"], "a tap under the %s's old toolbar missed the plan: %r" % (kind, got))
 
     def test_wall_letters_and_doors_on_an_l_shaped_room(self):
         """#27: the notched side of an L-shaped room was lettered from the
