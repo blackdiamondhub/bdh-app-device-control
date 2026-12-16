@@ -352,10 +352,13 @@ def _entity_row(s, areas=None):
     attrs = s.get("attributes") or {}
     eid = s.get("entity_id", "")
     area = (areas or {}).get(eid) or attrs.get("area_id") or ""
+    # The icon guess reads the name (and the rarely set state attribute) as
+    # before; the registry area is for the area filter only, so a plain
+    # switch in "Porch" isn't guessed a flood light and placed as one (#55).
     return {"entity_id": eid, "domain": eid.split(".", 1)[0],
             "name": attrs.get("friendly_name") or eid, "state": s.get("state"),
             "area": area,
-            "icon": schema.guess_icon(attrs.get("friendly_name") or "", area, eid)}
+            "icon": schema.guess_icon(attrs.get("friendly_name") or "", attrs.get("area_id") or "", eid)}
 
 
 AREA_TTL = 300

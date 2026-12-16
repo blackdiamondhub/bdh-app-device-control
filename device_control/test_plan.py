@@ -188,8 +188,10 @@ class IconGuessTests(TestCase):
             ("Dining chandelier", "", "light.d", "chandelier"),
             ("Dining ring chandelier", "", "light.d2", "chandelier_ring"),
             ("Dining LED rings", "", "light.d3", "chandelier_ring"),
-            ("Ring light", "", "switch.r", "chandelier_ring"),
-            ("Spring garden", "", "light.sg", "ceiling"),  # "ring" is a whole word only
+            ("Ring pendant", "", "light.rp", "chandelier_ring"),
+            ("Ring doorbell", "", "switch.rd", "switch"),  # a bare "ring" is not a light
+            ("Ring doorbell", "", "light.rd", "ceiling"),
+            ("Spring garden", "", "light.sg", "ceiling"),
             ("Hall wall lights", "", "light.h", "sconce"),
             ("Hallway", "", "light.hw", "ceiling"),      # "wall" is a whole word only
             ("Track", "", "light.t", "track"),
@@ -505,16 +507,29 @@ class EntityListTests(PlanTestBase):
         "areas": [{"area_id": "kitchen", "name": "Kitchen"}, {"area_id": "garage", "name": "Garage"}],
     }
 
-    def _rows(self, registry=None, **kw):
+    def _rows(self, registry=None, q="", **kw):
         if not get_user_model().objects.filter(username="plan_admin").exists():
             admin_client(self)
         d = store.ensure_draft()
         store.save_draft(self.doc, d.revision)
         reg = patch("device_control.plan_views.get_registry", return_value=registry, **kw)
         with patch("device_control.plan_views.get_all_states", return_value=self.STATES), reg as got:
-            r = self.client.get(reverse("device_control_plan_entities") + "?q=")
+            r = self.client.get(reverse("device_control_plan_entities") + "?q=" + q)
             self.assertEqual(r.status_code, 200)
             return {x["entity_id"]: x for x in r.json()["entities"]}, got
+
+    def test_area_names_never_change_the_icon_guess(self):
+        """A plain switch in an area called Porch is still a switch: area
+        names are for the filter, and "porch" would guess a flood light,
+        which the editor then places as a light (#55 review)."""
+        reg = {"entities": [{"entity_id": "switch.unrelated", "area_id": "porch", "device_id": None},
+                            {"entity_id": "light.kitchen", "area_id": "porch", "device_id": None}],
+               "devices": [], "areas": [{"area_id": "porch", "name": "Porch"}]}
+        rows, _ = self._rows(reg, q="pump")
+        self.assertEqual((rows["switch.unrelated"]["area"], rows["switch.unrelated"]["icon"]), ("Porch", "switch"))
+        plan_views._area_cache.update(at=0.0, map={})
+        rows, _ = self._rows(reg)
+        self.assertEqual((rows["light.kitchen"]["area"], rows["light.kitchen"]["icon"]), ("Porch", "ceiling"))
 
     def test_rows_carry_home_assistant_area_names(self):
         """#55: the Not placed area filter needs each entity's area. States
@@ -2783,6 +2798,31 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(got["icons"], names)
         self.assertIn("Ring chandelier", names)
 
+    def test_the_relay_picker_fits_short_screens_without_scrolling(self):
+        """#55 UX: at 1280 x 800 and on the 1180 x 820 tablet the relay's
+        picker (two groups, three rows) scrolled, hiding the last row
+        behind the preview. Every tile, the preview and both buttons fit."""
+        for w, h in ((1280, 800), (1180, 820)):
+            with self.subTest(size=(w, h)):
+                b = Doc()
+                self._open_doc(b.build(), w, h)
+                got = self.browser.execute_script("""
+                    BDHEditor.iconPicker(BDHEditor.deviceById(arguments[0]));
+                    const box = document.querySelector('.xmodal');
+                    const vh = window.innerHeight, r = box.getBoundingClientRect();
+                    const tiles = [...box.querySelectorAll('.ict')];
+                    const lastTile = Math.max(...tiles.map((t) => t.getBoundingClientRect().bottom));
+                    const foot = box.querySelector('.icfoot').getBoundingClientRect();
+                    const use = box.querySelector('.pbtn.pri').getBoundingClientRect();
+                    return {scrolls: box.scrollHeight > box.clientHeight + 1, tiles: tiles.length,
+                            lastTile, footTop: foot.top, useBottom: use.bottom, boxBottom: r.bottom, vh};
+                """, b.dev["switch_hidden"])
+                self.browser.execute_script("BDHUI.closeModal()")
+                self.assertFalse(got["scrolls"], got)
+                self.assertEqual(got["tiles"], 13, got)
+                self.assertLessEqual(got["lastTile"], got["footTop"] + 0.5, got)
+                self.assertLessEqual(got["useBottom"], got["vh"], got)
+
     def _seg(self, label):
         self.browser.execute_script(
             "[...document.querySelectorAll('#xrail button')].find((b) => /Devices/.test(b.textContent)).click();"
@@ -2808,11 +2848,24 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertIn(long + "\n" + CATALOG_LIGHT, titles)
         r = self.browser.execute_script("""
             const row = [...document.querySelectorAll('#xpal .list .li')].find((x) => x.title.startsWith(arguments[0]));
-            const tx = row.querySelector('.tx');
-            return {cut: tx.scrollWidth > tx.clientWidth,
+            const nm = row.querySelector('.tx .nm'), sm = row.querySelector('.tx small');
+            const lh = parseFloat(getComputedStyle(nm).lineHeight);
+            return {lines: Math.round(nm.clientHeight / lh), cut: nm.scrollHeight > nm.clientHeight + 1,
+                    smallCut: sm.scrollWidth > sm.clientWidth + 1 || sm.scrollHeight > sm.clientHeight + 1,
+                    breaks: [...document.querySelectorAll('#xpal .list .li .tx small')].some((s) => s.querySelector('wbr')),
                     same: BDHUI.devRow({name: 'light.a', entity: 'light.a', kind: 'light', status: 'ok'}).title};""", long)
-        self.assertTrue(r["cut"], "the test name should be too long for the row")
+        # The name wraps to two lines, then is cut; the small line never is.
+        self.assertEqual(r["lines"], 2, r)
+        self.assertTrue(r["cut"], "the test name should be too long for two lines")
+        self.assertFalse(r["smallCut"], r)
+        self.assertTrue(r["breaks"], "entity ids should offer breaks after '.' and '_'")
         self.assertEqual(r["same"], "light.a")
+        # A long entity id wraps at its own breaks, whole, at the narrowest list.
+        parts = self.browser.execute_script("""
+            const row = BDHUI.devRow({name: 'X', entity: 'switch.great_room_ceiling_lights_over_the_table', kind: 'switch', status: 'ok'},
+                                     'switch.great_room_ceiling_lights_over_the_table \u00b7 Great room');
+            return [...row.querySelector('small').childNodes].map((n) => n.nodeType === 3 ? n.textContent : '|');""")
+        self.assertEqual("".join(parts), "switch.|great_|room_|ceiling_|lights_|over_|the_|table| \u00b7 Great room")
 
     def test_on_plan_filters_by_floor_and_room(self):
         """#55: On plan can be narrowed to a floor and a room. A pin counts
@@ -2836,9 +2889,16 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.assertIn("Shade\ncover.living_shade", living)
         self._pick("Floor", "all")
         self.assertEqual(self.browser.execute_script(self.ROWS_JS), every)
-        opts = self.browser.execute_script(
-            "return [...document.querySelectorAll('#xpal select[aria-label=Room] option')].map((o) => o.textContent)")
-        self.assertIn("Office \u00b7 Main floor", opts)
+        # Under All floors the rooms are grouped by floor, by their own
+        # names; picking one narrows the floor to its own.
+        groups = self.browser.execute_script("""
+            return [...document.querySelectorAll('#xpal select[aria-label=Room] optgroup')]
+              .map((g) => [g.label, [...g.querySelectorAll('option')].map((o) => o.textContent)]);""")
+        self.assertEqual(groups, [["Main floor", ["Living", "Office"]]])
+        self._pick("Room", b.room_b)
+        self.assertEqual(self.browser.execute_script(
+            "return document.querySelector('#xpal select[aria-label=Floor]').value"), b.floor)
+        self.assertEqual(self.browser.execute_script(self.ROWS_JS), ["Heater\nswitch.patio_deck_heaters"])
 
     def test_not_placed_filters_by_home_assistant_area(self):
         """#55: Not placed can be narrowed to a Home Assistant area (names
@@ -2922,12 +2982,200 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.open_editor(1440, 900)
         self._wait_project()
         self.assertEqual(round(self.browser.execute_script(self.PAL_JS)["pal"]), 1440 - 84 - 390 - 520)
+        # The first key press starts from the width on screen, not the
+        # saved 600 the window caps (#55 review).
+        self.browser.execute_script(
+            "document.getElementById('xpalGrip').dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}))")
+        g = self.browser.execute_script(self.PAL_JS)
+        self.assertEqual((round(g["pal"]), g["saved"]), (1440 - 84 - 390 - 520 - 16, str(1440 - 84 - 390 - 520 - 16)))
         self.open_editor(1180, 820)
         self._wait_project()
         g = self.browser.execute_script(self.PAL_JS + "")
         self.assertFalse(g["shown"])
         self.assertEqual(self.browser.execute_script(
             "return getComputedStyle(document.documentElement).getPropertyValue('--pal').trim()"), "320px")
+
+    GRIP_JS = """
+        const g = document.getElementById('xpalGrip').getBoundingClientRect();
+        const pal = document.getElementById('xpal').getBoundingClientRect();
+        const cw = document.getElementById('canvasWrap').getBoundingClientRect();
+        const bar = document.querySelector('.statusbar').getBoundingClientRect();
+        const gap = (r) => Math.max(r.left - g.right, g.left - r.right, r.top - g.bottom, g.top - r.bottom);
+        const near = [document.getElementById('bdhSnapChip'), ...document.querySelectorAll('#xpal .li .ib')]
+          .filter((e) => e && e.offsetParent).map((e) => gap(e.getBoundingClientRect()));
+        const label = document.getElementById('xpalGrip').getAttribute('aria-label');
+        return {w: g.width, h: g.height, left: g.left, palRight: pal.right, mid: (g.top + g.bottom) / 2,
+                planMid: (cw.top + bar.top) / 2, nearest: Math.min(...near), label};
+    """
+
+    def test_palette_grip_is_a_touch_sized_tab_clear_of_the_list(self):
+        """#55 UX: the grip is a 48 x 96 tab, halfway down the plan, on the
+        plan's side of the palette edge, so it never covers the list's
+        scrollbar or a row's ⋯ button and keeps 8 px from Snap."""
+        self._open_doc(Doc().build(), 1920, 1080)
+        self._seg("Not placed")
+        for width in (330, 600):
+            with self.subTest(width=width):
+                self.browser.execute_script(
+                    "document.getElementById('xpalGrip').dispatchEvent(new KeyboardEvent('keydown', {key: arguments[0], bubbles: true}))",
+                    "Home" if width == 330 else "End")
+                g = self.browser.execute_script(self.GRIP_JS)
+                self.assertGreaterEqual(g["w"], 48, g)
+                self.assertGreaterEqual(g["h"], 96, g)
+                self.assertGreaterEqual(g["left"], g["palRight"] - 1.5, g)
+                self.assertLess(abs(g["mid"] - g["planMid"]), 2, g)
+                self.assertGreaterEqual(g["nearest"], 8, g)
+                self.assertEqual(g["label"], "Side panel width")
+
+    def test_relay_with_a_saved_shade_icon_never_becomes_a_shade(self):
+        """#55 review: a b5 plan could give a relay the Shade icon. Its
+        picker now starts on an icon it offers, and Use never makes the
+        relay a shade (which the server refuses)."""
+        b = Doc()
+        doc = b.build()
+        device_by(doc, b.dev["switch_hidden"])["icon"] = "shade"
+        schema.validate(copy.deepcopy(doc))  # a valid b5 plan
+        self._open_doc(doc)
+        got = self.browser.execute_script("""
+            BDHEditor.iconPicker(BDHEditor.deviceById(arguments[0]));
+            const box = document.querySelector('.xmodal');
+            const on = [...box.querySelectorAll('.ict[aria-pressed=true]')].map((x) => x.lastChild.textContent);
+            const use = box.querySelector('.pbtn.pri').textContent;
+            box.querySelector('.pbtn.pri').click();
+            return {on, use, saved: BDHAdapter.fromFps(JSON.parse(JSON.stringify(Store.S.project)), API.state.doc)};
+        """, b.dev["switch_hidden"])
+        self.assertEqual(len(got["on"]), 1, got["on"])
+        self.assertNotIn("Shade", got["use"])
+        dev = device_by(got["saved"], b.dev["switch_hidden"])
+        self.assertNotEqual(dev["kind"], "shade")
+        self.assertNotEqual(dev["icon"], "shade")
+        schema.validate(got["saved"])
+
+    def test_undo_while_a_pin_is_armed_keeps_one_device(self):
+        """#55 review: make a relay a light, Add pin, undo the change, then
+        place the pin. The new pin follows the device as it is now, so the
+        relay is still one switch device with two pins."""
+        b = Doc()
+        self._open_doc(b.build())
+        r = self.browser.execute_script("""
+            const id = arguments[0], S = Store.S;
+            BDHEditor.setDevice(id, {kind: 'light', icon: 'chandelier_ring', in_floor_off: true}, 'make it a light');
+            BDHShell.addPin(BDHEditor.deviceById(id));
+            const armedLight = S.armed && S.armed.typeKey;
+            Store.undo();
+            const armedAfter = S.armed && S.armed.typeKey;
+            Canvas.placeType(S.armed.typeKey, {x: 6, y: 6});
+            BDHShell.stopPlacing();
+            const doc = BDHAdapter.fromFps(JSON.parse(JSON.stringify(S.project)), API.state.doc);
+            const devs = doc.devices.filter((x) => x.entity_id === arguments[1]);
+            return {armedLight, armedAfter, devs, pins: doc.pins.filter((p) => devs.some((x) => x.id === p.device)).length, doc};
+        """, b.dev["switch_hidden"], CATALOG_SWITCH)
+        self.assertNotEqual(r["armedLight"], r["armedAfter"], "undo should re-arm the relay's own pin type")
+        self.assertEqual([(x["id"], x["kind"]) for x in r["devs"]], [(b.dev["switch_hidden"], "switch")])
+        self.assertEqual(r["pins"], 2)
+        schema.validate(r["doc"])
+        # A device that undo removes outright stops an Add pin.
+        gone = self.browser.execute_script("""
+            const S = Store.S;
+            BDHShell._test.startPlacing({entity_id: 'light.fresh_lamp', name: 'Fresh lamp'}, 'light');
+            Canvas.placeType(S.armed.typeKey, {x: 9, y: 9});
+            BDHShell.stopPlacing();
+            const dev = BDHEditor.allDevices().find((x) => x.entity === 'light.fresh_lamp');
+            BDHShell.addPin(dev);
+            Store.undo();
+            return {pending: !!BDHShell.pending(), tool: S.tool,
+                    left: BDHEditor.allDevices().filter((x) => x.entity === 'light.fresh_lamp').length};""")
+        self.assertEqual(gone, {"pending": False, "tool": "select", "left": 0})
+
+    def test_on_plan_row_opens_the_pin_in_the_chosen_place(self):
+        """#55 review: with a floor or room chosen, a device's row opens its
+        pin there (switching floors if needed), not its first pin."""
+        b = Doc()
+        doc = b.build()
+        office = {"id": U(), "device": b.dev["heater"], "floor": b.floor, "x": 180, "y": 30}
+        upstairs = {"id": U(), "device": b.dev["light"], "floor": b.floor2, "x": 40, "y": 40}
+        doc["pins"] += [office, upstairs]
+        self._open_doc(doc)
+        self._seg("On plan")
+        where = """
+            const sel = Store.S.selection && Store.S.selection.id;
+            const f = Store.S.project.floors.find((x) => (x.items || []).some((i) => i.id === sel));
+            const it = f && f.items.find((i) => i.id === sel);
+            return {floor: f && f.id, active: Store.S.activeFloorId, device: it && it.props.bdh.device,
+                    room: it ? (PlanScene.roomAt(f, ...(it.at || [it.x, it.y])) || {}).id || null : null};"""
+        click = "[...document.querySelectorAll('#xpal .list .li')].find((x) => x.title.startsWith(arguments[0])).click()"
+        self._pick("Floor", b.floor)
+        self._pick("Room", b.room_b)
+        self.browser.execute_script(click, "Heater")
+        got = self.browser.execute_script(where)
+        self.assertEqual((got["device"], got["room"]), (b.dev["heater"], b.room_b), got)
+        self._seg("On plan")
+        self._pick("Floor", b.floor2)
+        self.browser.execute_script("Store.S.activeFloorId = arguments[0]; Store.emit('floor');", b.floor)
+        self.browser.execute_script(click, "Light")
+        got = self.browser.execute_script(where)
+        self.assertEqual((got["device"], got["floor"], got["active"]), (b.dev["light"], b.floor2, b.floor2), got)
+
+    def test_on_plan_filters_survive_deletes_and_moves(self):
+        """#55 review: deleting the chosen room or floor sends that filter
+        back to All, and a pin moved outside every room leaves the room's
+        list but stays on its floor's."""
+        b = Doc()
+        self._open_doc(b.build())
+        self._seg("On plan")
+        self._pick("Floor", b.floor)
+        self._pick("Room", b.room_a)
+        self.assertIn("Light\n" + CATALOG_LIGHT, self.browser.execute_script(self.ROWS_JS))
+        self.browser.execute_script("""
+            Store.mutate((p) => { for (const f of p.floors) for (const it of f.items || [])
+              if (it.props && it.props.bdh && it.props.bdh.device === arguments[0]) {
+                if (it.at) it.at = [9999, 9999]; else { it.x = 9999; it.y = 9999; } } }, 'move');""", b.dev["light"])
+        self.assertNotIn("Light\n" + CATALOG_LIGHT, self.browser.execute_script(self.ROWS_JS))
+        self._pick("Room", "all")
+        self.assertIn("Light\n" + CATALOG_LIGHT, self.browser.execute_script(self.ROWS_JS))
+        self._pick("Room", b.room_b)
+        self.browser.execute_script("""
+            Store.mutate((p) => { for (const f of p.floors) f.rooms = (f.rooms || []).filter((r) => r.id !== arguments[0]); }, 'del room');""",
+                                    b.room_b)
+        sel = self.browser.execute_script(
+            "return [document.querySelector('#xpal select[aria-label=Floor]').value, document.querySelector('#xpal select[aria-label=Room]').value]")
+        self.assertEqual(sel, [b.floor, "all"])
+        self._pick("Floor", b.floor2)
+        self.browser.execute_script(
+            "Store.mutate((p) => { p.floors = p.floors.filter((f) => f.id !== arguments[0]); }, 'del floor');", b.floor2)
+        sel = self.browser.execute_script(
+            "return document.querySelector('#xpal select[aria-label=Floor]').value")
+        self.assertEqual(sel, "all")
+        self.assertTrue(self.browser.execute_script(self.ROWS_JS))
+
+    def test_a_chosen_area_stays_chosen_while_searching(self):
+        """#55 review: with Kitchen chosen, a search that finds only Garage
+        devices kept Kitchen out of the options and fell back to All areas.
+        Kitchen stays chosen, the list is empty and says why."""
+        states = [
+            {"entity_id": "light.k1", "state": "off", "attributes": {"friendly_name": "Kitchen island"}},
+            {"entity_id": "light.g1", "state": "off", "attributes": {"friendly_name": "Garage bench"}},
+        ]
+        reg = {"entities": [{"entity_id": "light.k1", "area_id": "kitchen", "device_id": None},
+                            {"entity_id": "light.g1", "area_id": "garage", "device_id": None}],
+               "devices": [], "areas": [{"area_id": "kitchen", "name": "Kitchen"}, {"area_id": "garage", "name": "Garage"}]}
+        p = patch("device_control.plan_views.get_registry", return_value=reg)
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(Doc().build(), states, 1440, 900)
+        self._seg("Not placed")
+        self._until("return document.querySelector('#xpal select[aria-label=\"Home Assistant area\"]')")
+        self._pick("Home Assistant area", "Kitchen")
+        self.browser.execute_script("""
+            const i = document.querySelector('#xpal input[aria-label="Search devices"]');
+            i.value = 'bench'; i.dispatchEvent(new Event('input'));""")
+        self._until("return [...document.querySelectorAll('#xpal .note')].some((n) => /bench/.test(n.textContent))")
+        got = self.browser.execute_script("""
+            return {area: document.querySelector('#xpal select[aria-label="Home Assistant area"]').value,
+                    rows: [...document.querySelectorAll('#xpal .list .li')].length,
+                    note: [...document.querySelectorAll('#xpal .note')].map((n) => n.textContent).join(' ')};""")
+        self.assertEqual((got["area"], got["rows"]), ("Kitchen", 0), got)
+        self.assertIn("Nothing in Kitchen matches \u201cbench\u201d", got["note"])
 
     def test_furniture_hugs_inner_wall_face(self):
         """A square-on piece dropped near a wall lands on the wall's inner face,

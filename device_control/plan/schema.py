@@ -83,12 +83,14 @@ KIND_DOMAINS = {
 # Rules run in order, first match wins. Words match whole words with an
 # optional plural "s", in the device name first, then its area.
 # Fan and heater words come before the light words, so "Porch fan" is a fan
-# and "Patio heater" is a heater, not a flood light.
+# and "Patio heater" is a heater, not a flood light. The ring chandelier comes
+# before the pendant, so "Ring pendant" is a ring chandelier. A bare "ring" is
+# not a keyword: "Ring doorbell" is not a light.
 ICON_KEYWORDS = (
     ("fan", ("fan", "exhaust")),
     ("heater", ("heater",)),
+    ("chandelier_ring", ("ring chandelier", "ring pendant", "led ring")),
     ("pendant", ("pendant", "island")),
-    ("chandelier_ring", ("ring chandelier", "led ring", "ring")),
     ("chandelier", ("chandelier",)),
     ("sconce", ("sconce", "wall")),
     ("track", ("track",)),

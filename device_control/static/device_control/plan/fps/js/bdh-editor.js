@@ -131,8 +131,19 @@
     const full = [...new Set([d.name, d.entity].filter(Boolean))].join('\n') || null;
     return h(onclick ? 'button' : 'div', { type: onclick ? 'button' : null, class: 'li' + (cls ? ' ' + cls : ''), onclick, title: full },
       h('span', { class: icCls, html: BDHPlanIcons.svg(d.icon || 'switch', '') }),
-      h('div', { class: 'tx' }, d.name || d.entity || 'Device', h('small', null, sub != null ? sub : (d.entity || 'Not linked to Home Assistant'))),
+      h('div', { class: 'tx' }, h('span', { class: 'nm' }, d.name || d.entity || 'Device'),
+        h('small', null, breakable(sub != null ? sub : (d.entity || 'Not linked to Home Assistant')))),
       tail || null);
+  }
+  /* The small line wraps where an id or a list breaks naturally: after a
+   * '.' or '_' and before ' · ', never in the middle of a word (#55). */
+  function breakable(t) {
+    const out = [];
+    for (const part of String(t).split(/(?<=[._])|(?= \u00b7 )/)) {
+      if (out.length) out.push(h('wbr'));
+      out.push(part);
+    }
+    return out;
   }
 
   /* A modal over the editor: returns {box, close}. */
@@ -556,8 +567,11 @@
     const groups = mixed ? [['Lights', LIGHT_ICONS.filter(allowed)], ['Switch, fan or heater', OTHER_ICONS.filter(allowed)]]
       : [[null, kind === 'light' ? LIGHT_ICONS : OTHER_ICONS]];
     const kindOf = (g) => (mixed ? iconKind(g) : kind);
-    const sug = suggestedIcon(d.entity, kind);
-    let pick = d.b.icon || sug;
+    /* Only what is on offer can be picked or kept: a relay given the Shade
+     * icon by the old picker starts on its suggestion instead (#55). */
+    const offered = groups.flatMap(([, pool]) => pool);
+    const sug = offered.includes(suggestedIcon(d.entity, kind)) ? suggestedIcon(d.entity, kind) : offered[0];
+    let pick = offered.includes(d.b.icon) ? d.b.icon : sug;
     const many = d.pins.length > 1;
     modal('Icon for ' + (d.name || 'this device'), (box, done) => {
       box.append(note(many ? 'Every pin uses it, here and on the guest plan.' : 'Used here and on the guest plan.'));
@@ -571,8 +585,12 @@
             g === sug ? h('span', { class: 'sug' }, 'Suggested') : null,
             h('span', { class: 'gi big' + sqOf(g), html: BDHPlanIcons.svg(g, '') }), ICON_NAME[g])))]).flat().filter(Boolean));
         const to = kindOf(pick);
-        const why = to !== kind ? (to === 'light' ? 'It becomes a light: round, and one of this floor\u2019s lights.'
-          : 'It becomes ' + KIND_WORD[to] + ': square, and not one of this floor\u2019s lights.')
+        const where = d.b.counts_as === 'outside' ? 'outside' : (d.floor && d.floor.bdh && d.floor.bdh.kind) || 'indoor';
+        const offBy = '\u201cTurn off ' + lc((d.floor && d.floor.name) || 'floor') + ' lights\u201d';
+        const why = to !== kind ? (to === 'light'
+          ? (BDHAdapter.defaultInFloorOff(to, pick, where) ? 'It becomes a light: a round pin, turned off by ' + offBy + '.'
+            : 'It becomes a light: a round pin, left alone by the floor\u2019s Turn off button.')
+          : 'It becomes ' + KIND_WORD[to] + ': a square pin, not turned off with the floor\u2019s lights.')
           : kind === 'light' && !mixed ? 'Shades, fans, heaters and switches have their own icons.' : null;
         pv.replaceChildren(h('span', null, 'Guests see'), h('span', { class: 'gi big' + sqOf(pick), html: BDHPlanIcons.svg(pick, '') }), h('span', null, 'off'),
           h('span', { class: 'gi big on' + sqOf(pick), html: BDHPlanIcons.svg(pick, '') }), h('span', null, 'on'),
@@ -580,7 +598,9 @@
         use.innerHTML = ic('check') + esc('Use ' + ICON_NAME[pick].split(' /')[0]);
       };
       use.addEventListener('click', () => {
+        if (!offered.includes(pick)) return;
         const to = kindOf(pick);
+        if (to !== kind && !(KIND_DOMAINS[to] || []).includes(dom)) return;
         if (to !== kind) {
           // A new kind: the icon is kept as chosen (the suggestion is per
           // kind) and Floor off starts from the new kind's default.
@@ -590,9 +610,10 @@
         done();
       });
       paint();
-      box.append(grids, pv, h('div', { class: 'row' },
+      // The preview and buttons stay in view when the grid scrolls (#55).
+      box.append(grids, h('div', { class: 'icfoot' }, pv, h('div', { class: 'row' },
         btn('pbtn', 'undo', 'Use suggested (' + ICON_NAME[sug].split(' /')[0] + ')', () => { setDevice(d.id, { icon: null }, 'suggested icon'); done(); }),
-        h('span', { class: 'grow' }), btn('pbtn', null, 'Cancel', done), use));
+        h('span', { class: 'grow' }), btn('pbtn', null, 'Cancel', done), use)));
     }, { width: tablet() ? 680 : 760 });
   }
 

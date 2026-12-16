@@ -36,8 +36,8 @@ it belongs to the device, so all its pins use it.
 |---|---|
 | fan, exhaust | fan |
 | heater | heater |
+| ring chandelier, ring pendant, led ring | chandelier_ring |
 | pendant, island | pendant |
-| ring chandelier, led ring, ring | chandelier_ring |
 | chandelier | chandelier |
 | sconce, wall | sconce |
 | track | track |
