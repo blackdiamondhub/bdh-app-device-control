@@ -211,7 +211,9 @@ button.li { cursor: pointer; }
 .chk.amb .bx { background: #3a2c14; color: #ffc46b; } .chk.dim .bx { background: #1a212d; color: #8492a8; }
 .chk .tx { flex: 1; } .chk small { display: block; color: var(--muted); font-size: 14.5px; margin-top: 2px; }
 .chk .pbtn { min-height: 48px; font-size: 16px; padding: 0 12px; }
-.icgrid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+/* Six across: eleven light icons in two rows, so a relay's picker (lights,
+   then switch, fan and heater) is three rows, and fits short screens. */
+.icgrid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
 .ict { min-height: 118px; border-radius: 14px; border: 1px solid #33435c; background: #0f1622; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; font-size: 15.5px; color: #c9d6e6 !important; position: relative; padding: 8px 4px; cursor: pointer; }
 .ict[aria-pressed=true] { border-color: var(--accent2); background: #13233a; box-shadow: 0 0 0 2px rgba(124,196,255,.35); }
 .ict .sug { position: absolute; top: 6px; right: 6px; font-size: 11.5px; padding: 2px 7px; border-radius: 9px; background: #173326; color: var(--ok); }

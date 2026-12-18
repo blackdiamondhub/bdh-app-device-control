@@ -2914,7 +2914,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 """, b.dev["switch_hidden"])
                 self.browser.execute_script("BDHUI.closeModal()")
                 self.assertFalse(got["scrolls"], got)
-                self.assertEqual(got["tiles"], 13, got)
+                self.assertEqual(got["tiles"], 14, got)   # 11 lights (with the stair tread) + switch, fan, heater
                 self.assertLessEqual(got["lastTile"], got["footTop"] + 0.5, got)
                 self.assertLessEqual(got["useBottom"], got["vh"], got)
 
@@ -2946,7 +2946,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 self.assertTrue(all(x <= 0 for x in got["sideways"]), got)
                 for key in ("last", "use"):
                     self.assertTrue(got[key]["inView"] and got[key]["takes"], (key, got))
-                self.assertEqual(got["cols"], 3 if w < 700 else 5, got)
+                self.assertEqual(got["cols"], 3 if w < 700 else 6, got)
 
     GRIP_HIT_JS = """
         const g = document.getElementById('xpalGrip');
@@ -7142,7 +7142,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
 
     # ---- #68: the on-screen keyboard and the link dialog ----
 
-    PICKER_JS = """
+    LINK_PICKER_JS = """
         const m = document.querySelector('.xmodal'), kb = document.querySelector('.hub-kb');
         if (!m) return null;
         const r = (e) => { if (!e) return null; const q = e.getBoundingClientRect(); return [q.top, q.bottom]; };
@@ -7190,17 +7190,17 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         b.execute_script("Store.select('opening', arguments[0])", oid)
         self._until("return [...document.querySelectorAll('#inspector button')].some((x) => x.textContent.trim() === 'Change');")
         b.execute_script("[...document.querySelectorAll('#inspector button')].find((x) => x.textContent.trim() === 'Change').click()")
-        got = self._until("const r = (" + "() => {" + self.PICKER_JS + "})(); return r && r.row && r;",
+        got = self._until("const r = (" + "() => {" + self.LINK_PICKER_JS + "})(); return r && r.row && r;",
                           msg="the picker never listed a shade")
         # A tap on the field, as on the wall, brings the hub keyboard up (the
         # picker's own focus() doesn't: the SDK opens it only after a tap).
         x = b.execute_script("const q = document.querySelector('.xmodal .xsearch input').getBoundingClientRect();"
                              " return q.left + q.width / 2;")
         self._click(x, (got["input"][0] + got["input"][1]) / 2)
-        got = self._until("const r = (" + "() => {" + self.PICKER_JS + "})(); return r && r.kb && r.row && r;",
+        got = self._until("const r = (" + "() => {" + self.LINK_PICKER_JS + "})(); return r && r.kb && r.row && r;",
                           msg="the hub keyboard never came up for the picker's search field")
         time.sleep(0.4)   # the dialog's move up has finished
-        got = b.execute_script(self.PICKER_JS)
+        got = b.execute_script(self.LINK_PICKER_JS)
         self.assertTrue(got["kbh"] and got["kbh"] != "0px", got)
         kb_top = got["kb"][0]
         self.assertGreater(kb_top, 300, got)          # a real keyboard, not the whole screen
