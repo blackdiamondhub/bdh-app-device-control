@@ -7676,8 +7676,9 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
         self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
-        # Mirror is remembered per screen; every test starts unmirrored.
-        b.get(self.live_server_url + reverse("device_control"))
+        # Mirror is remembered per screen; every test starts unmirrored
+        # (any page on the origin clears it; the plan loads in _open_guest).
+        b.get(self.live_server_url + "/")
         b.execute_script("localStorage.clear()")
         return b
 
@@ -7798,6 +7799,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {"supported_features": 11}}
         rev = store.published().revision
         b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
         self._open_guest(b)
         wait = WebDriverWait(b, 15)
         before = b.execute_script(self.VIEW_JS)
