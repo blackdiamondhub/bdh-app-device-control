@@ -7131,6 +7131,17 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
+        # The app runtime serves the SDK's keyboard on a hub; this test hub
+        # doesn't, so the page gets the installed SDK's own files.
+        if not b.execute_script("return !!window.hubKeyboard"):
+            import bdh_sdk
+            kb = os.path.join(os.path.dirname(bdh_sdk.__file__), "runtime", "static", "bdh")
+            with open(os.path.join(kb, "keyboard.css"), encoding="utf-8") as f:
+                b.execute_script("const s = document.createElement('style'); s.textContent = arguments[0];"
+                                 " document.head.appendChild(s);", f.read())
+            with open(os.path.join(kb, "keyboard.js"), encoding="utf-8") as f:
+                b.execute_script(f.read())
+        self.assertTrue(b.execute_script("return !!window.hubKeyboard"), "the SDK keyboard didn't load")
         left = next(d["id"] for d in doc["devices"] if d["entity_id"] == "cover.deck_left")
         oid = next(o["id"] for o in doc["openings"] if o["device"] == left)
         b.execute_script("Store.select('opening', arguments[0])", oid)
