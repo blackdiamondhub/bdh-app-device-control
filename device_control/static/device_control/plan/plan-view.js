@@ -134,9 +134,11 @@ function mount(root) {
     var rooms = [];           // this floor's rooms: {id, name, pts}
     // Mirror: this screen shows the plan flipped left to right (how the house
     // looks from where the screen hangs). View only: the plan is untouched,
-    // and it is remembered on this display, not in the plan.
+    // and it is remembered on this display, not in the plan. Controls only:
+    // the editor's Preview shows the plan as drawn, with no toggle, and never
+    // reads or writes the setting.
     var MIRROR_KEY = 'dc.plan.mirror';
-    var mirror = (function () { try { return localStorage.getItem(MIRROR_KEY) === '1'; } catch (e) { return false; } })();
+    var mirror = !PREVIEW && (function () { try { return localStorage.getItem(MIRROR_KEY) === '1'; } catch (e) { return false; } })();
     function setMirror(on) {
         mirror = on;
         try { if (on) localStorage.setItem(MIRROR_KEY, '1'); else localStorage.removeItem(MIRROR_KEY); } catch (e) { /* private mode */ }
@@ -179,17 +181,7 @@ function mount(root) {
         ui.floorTabs = el('div', 'dcp-card dcp-seg dcp-floors');
         ui.tabsRow.appendChild(ui.seg);
         ui.tabsRow.appendChild(ui.floorTabs);
-        ui.viewOpts = el('div', 'dcp-card dcp-seg dcp-viewopts');
-        ui.mirror = el('button', 'dcp-seg-btn dcp-mirror');
-        ui.mirror.type = 'button';
-        ui.mirror.title = 'Flip the plan left to right on this screen';
-        ui.mirror.innerHTML = '<svg class="dcp-mirror-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"' +
-            ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18" stroke-dasharray="2 3"/>' +
-            '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></svg>';
-        ui.mirror.appendChild(el('span', '', 'Mirror'));
-        ui.mirror.addEventListener('click', function () { setMirror(!mirror); });
-        ui.viewOpts.appendChild(ui.mirror);
-        ui.tabsRow.appendChild(ui.viewOpts);
+        if (!PREVIEW) buildViewOpts();
         paintMirror();
         ui.summary = el('div', 'dcp-card dcp-summary');
         ui.more = el('button', 'dcp-card dcp-more');
@@ -218,6 +210,20 @@ function mount(root) {
         else if (!resizeObs) { window.addEventListener('resize', layout); resizeObs = { disconnect: function () { window.removeEventListener('resize', layout); } }; }
         if (PHONE.addEventListener && !phoneHooked) { PHONE.addEventListener('change', onPhoneChange); phoneHooked = true; }
     }
+    // The Mirror toggle, in the tabs row. Controls only (not built in Preview).
+    function buildViewOpts() {
+        ui.viewOpts = el('div', 'dcp-card dcp-seg dcp-viewopts');
+        ui.mirror = el('button', 'dcp-seg-btn dcp-mirror');
+        ui.mirror.type = 'button';
+        ui.mirror.title = 'Flip the plan left to right on this screen';
+        ui.mirror.innerHTML = '<svg class="dcp-mirror-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"' +
+            ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18" stroke-dasharray="2 3"/>' +
+            '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></svg>';
+        ui.mirror.appendChild(el('span', '', 'Mirror'));
+        ui.mirror.addEventListener('click', function () { setMirror(!mirror); });
+        ui.viewOpts.appendChild(ui.mirror);
+        ui.tabsRow.appendChild(ui.viewOpts);
+    }
     var resizeObs = null;
     var phoneHooked = false;
     function onPhoneChange() { if (plan) { zoomRoom = null; renderAll(); } }
@@ -241,7 +247,7 @@ function mount(root) {
         row(lamp, { state: 'on', brightness: 60, dimmable: true },
             "Tap a light that's off to turn it on. Tap a light that's on to dim it or turn it off. The ring shows how bright.", 'dcp-wide-only');
         row({ id: '', label: '', kind: 'fan', icon: 'fan' }, { state: 'on' },
-            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down.');
+            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down. A shade that can stop part way also gets a slider.');
         row(null, null, 'Tap a room to zoom in.', 'dcp-phone-only');
         return c;
     }

@@ -6919,6 +6919,45 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         with self.assertRaises(AssertionError):
             self._assert_same_buttons([a, s], [a])
 
+    def test_the_preview_has_no_mirror_and_leaves_the_controls_setting_alone(self):
+        """#61: Mirror is for Controls only. The editor's Preview shows the
+        draft as drawn, with no Mirror toggle, even on a display that has
+        Controls mirrored. It never reads or changes that setting (it is
+        per origin, so Preview shares it with Controls in this browser)."""
+        ha = FakeHA({"light.great_room": on(), "light.den": {"state": "off", "attributes": {}}})
+        p = patch("device_control.plan_views.get_entity_states", side_effect=ha)
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(self._preview_doc(), [], 1920, 1080)
+        b = self.browser
+        self.addCleanup(lambda: b.execute_script("localStorage.removeItem('dc.plan.mirror')"))
+        for stored in ("1", None):
+            if stored:
+                b.execute_script("localStorage.setItem('dc.plan.mirror', arguments[0])", stored)
+            else:
+                b.execute_script("localStorage.removeItem('dc.plan.mirror')")
+            b.execute_script("document.getElementById('bdhModePreview').click()")
+            self._until(self.PREVIEW_READY_JS, 2, timeout=15, msg="the preview never drew the draft")
+            got = b.execute_script("""
+                const r = document.querySelector('.pvwrap .dcp');
+                const at = (label) => { const x = [...r.querySelectorAll('.dcp-layer .dcp-btn')]
+                    .find((e) => (e.getAttribute('aria-label') || '').toLowerCase().includes(label));
+                    return x ? x.getBoundingClientRect().left : null; };
+                return {toggles: document.querySelectorAll('.dcp-mirror, .dcp-viewopts').length,
+                        mirrored: r.classList.contains('dcp-mirrored'),
+                        flip: r.querySelectorAll('.dcp-flip').length,
+                        great: at('great'), den: at('den'),
+                        stored: localStorage.getItem('dc.plan.mirror')};""")
+            self.assertEqual(got["toggles"], 0, "the preview shows a Mirror toggle (stored=%r)" % stored)
+            self.assertFalse(got["mirrored"], "the preview is mirrored (stored=%r)" % stored)
+            self.assertEqual(got["flip"], 0, "the preview drew a flipped plan (stored=%r)" % stored)
+            self.assertLess(got["great"], got["den"], "the preview drew the plan flipped (stored=%r)" % stored)
+            self.assertEqual(got["stored"], stored, "the preview changed the Controls Mirror setting")
+            if stored:
+                self._shot("i61-preview-with-controls-mirrored-1920.png")
+            b.execute_script("document.getElementById('bdhModeEdit').click()")
+            self._until("return !document.querySelector('.pvwrap .dcp');", msg="Back to editing left the preview up")
+
     def test_the_preview_banner_covers_no_control(self):
         """#49: at 390 x 844 the floating "Preview of your draft" banner sat
         over the floor's "Turn off main floor lights" button. The banner is a
