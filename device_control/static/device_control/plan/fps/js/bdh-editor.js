@@ -1125,18 +1125,57 @@
    * with the device's icon, plus its state marks. Sizes are screen pixels,
    * so they're divided by the zoom. */
   function pinNodes(item, P, zoom) {
-    const z = zoom || 1;
-    const F = (px) => px / z;
     const b = (item.props && item.props.bdh) || {};
-    const kind = b.kind || kindOfItem(item);
-    const icon = shownIcon(Object.assign({ kind }, b), item.entity);
-    const st = deviceStatus(item.entity);
     const sel = S().selection;
     const selItem = sel && sel.kind === 'item' ? (S().project.floors || []).flatMap((f) => f.items || []).find((x) => x.id === sel.id) : null;
     const selDev = selItem && selItem.props && selItem.props.bdh && selItem.props.bdh.device;
     const isSel = selItem && (selItem.id === item.id || (selDev && selDev === b.device));
     const fade = selItem && !isSel && selItem.kind !== 'furniture';
-    const x = P.X(item.at[0]), y = P.Y(item.at[1]);
+    return deviceNodes({ b, kind: b.kind || kindOfItem(item), entity: item.entity, at: item.at, isSel, fade, countPins: true }, P, zoom);
+  }
+
+  /* Where the editor draws a shade bound to a window or door (op.bdh.shade,
+   * a device with no pin): the middle of the opening, in feet. The guest
+   * view (plan-view.js shadeSpots) puts it at the same point, the opening's
+   * offset on its wall; a shade over several windows is drawn on each. */
+  function openingShadeSpots(floor) {
+    const out = [];
+    for (const op of (floor && floor.openings) || []) {
+      const sh = op.bdh && op.bdh.shade;
+      if (!sh || !sh.entity_id) continue;
+      const room = (floor.rooms || []).find((r) => r.id === op.room);
+      const edge = room && PlanScene.openingEdgeOf(room, op);
+      if (!edge) continue;
+      const w = Number(op.w) || 2.5;
+      out.push({ op, sh, at: PlanScene.pointOn(edge, (Number(op.at) || 0) + w / 2) });
+    }
+    return out;
+  }
+
+  /* The shade's button on its window, drawn like a pin of the same shade. */
+  function openingShadeNodes(floor, P, zoom) {
+    const sel = S().selection;
+    const selItem = sel && sel.kind === 'item' ? (S().project.floors || []).flatMap((f) => f.items || []).find((x) => x.id === sel.id) : null;
+    const selDev = selItem && selItem.props && selItem.props.bdh && selItem.props.bdh.device;
+    const out = [];
+    for (const { op, sh, at } of openingShadeSpots(floor)) {
+      const isSel = (sel && sel.kind === 'opening' && sel.id === op.id) || (!!selDev && selDev === sh.device);
+      const fade = selItem && !isSel && selItem.kind !== 'furniture';
+      out.push(...deviceNodes({ b: sh, kind: 'shade', entity: sh.entity_id, at, isSel, fade, opening: op.id }, P, zoom));
+    }
+    return out;
+  }
+
+  /* One device's button: a pin, or a shade on its window. */
+  function deviceNodes(o, P, zoom) {
+    const z = zoom || 1;
+    const F = (px) => px / z;
+    const b = o.b || {};
+    const kind = o.kind;
+    const icon = shownIcon(Object.assign({ kind }, b), o.entity);
+    const st = deviceStatus(o.entity);
+    const isSel = o.isSel, fade = o.fade;
+    const x = P.X(o.at[0]), y = P.Y(o.at[1]);
     const r = F(pinRadius()), sq = kind !== 'light';
     const kids = [];
     if (isSel) {
@@ -1145,7 +1184,7 @@
     }
     const stroke = st === 'missing' ? '#ff6b6b' : st === 'unavailable' ? '#ffb44a' : '#6b7c96';
     const body = { fill: '#121925', stroke, 'stroke-width': F(2.5) };
-    if (!item.entity) body['stroke-dasharray'] = F(5) + ' ' + F(4);
+    if (!o.entity) body['stroke-dasharray'] = F(5) + ' ' + F(4);
     kids.push(sq ? { tag: 'rect', attrs: Object.assign({ x: x - r, y: y - r, width: 2 * r, height: 2 * r, rx: F(12) }, body) }
       : { tag: 'circle', attrs: Object.assign({ cx: x, cy: y, r }, body) });
     const s = (r * 1.2) / 24;
@@ -1159,7 +1198,7 @@
     };
     if (st === 'missing') badge('#ff6b6b', '#2a0d0d', '!');
     else if (st === 'unavailable') badge('#ffb44a', '#2a1a04', '?');
-    else if (isSel && b.device) {
+    else if (o.countPins && isSel && b.device) {
       const n = (S().project.floors || []).reduce((a, f) => a + (f.items || []).filter((i) => i.props && i.props.bdh && i.props.bdh.device === b.device).length, 0);
       if (n > 1) {
         const bx = x + r * 0.85, by = y - r * 0.85;
@@ -1167,7 +1206,13 @@
         kids.push({ tag: 'text', attrs: { x: bx, y: by + F(5), 'text-anchor': 'middle', 'font-size': F(14), fill: '#7cc4ff', 'font-family': 'Arial' }, text: '\u00d7' + n });
       }
     }
-    return [{ tag: 'g', attrs: { opacity: b.hidden ? 0.45 : fade ? 0.55 : 1 }, children: kids }];
+    // What is drawn where, for the editor/guest view drift test: the device,
+    // its icon and the spot in plan inches (the guest view's units).
+    const attrs = { opacity: b.hidden ? 0.45 : fade ? 0.55 : 1, 'data-bdh-icon': icon,
+      'data-bdh-at': Math.round(o.at[0] * 12) + ',' + Math.round(o.at[1] * 12) };
+    if (b.device) attrs['data-bdh-device'] = b.device;
+    if (o.opening) attrs['data-bdh-opening'] = String(o.opening);
+    return [{ tag: 'g', attrs, children: kids }];
   }
 
   /* The trace photo, under everything, only while editing. */
@@ -1184,7 +1229,7 @@
   /* The wall-screen marker, and the trace photo's frame while adjusting it. */
   function overlayNodes(floor, P, zoom) {
     const z = zoom || 1, F = (px) => px / z;
-    const out = [];
+    const out = openingShadeNodes(floor, P, zoom);
     const ws = floor && floor.bdh && floor.bdh.wall_screen;
     if (ws) {
       const x = P.X(ws[0]), y = P.Y(ws[1]);
@@ -1293,6 +1338,7 @@
     saveRetrying,
     pinNodes,
     pinRadius,
+    openingShadeSpots,
     backdropNodes,
     overlayNodes,
     placing,

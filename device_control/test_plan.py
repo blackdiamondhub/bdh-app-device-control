@@ -6822,6 +6822,103 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         time.sleep(6)   # longer than the guest view's 5 s poll
         self.assertEqual(len(ha.calls), n, "the preview kept polling after Back to editing")
 
+    # ---- #59: a shade on its window shows in the editor as in Controls ----
+
+    def _deck_doc(self):
+        """Sun Peaks' deck: four roller shades on the deck's windows, one of
+        them over two windows, a door in, and lights in the great room."""
+        doc = self.rooms_doc(
+            [("Great room", 0, 0, 30, 16), ("Deck", 0, 16, 30, 10)],
+            pins=[("light.great_room", 8, 8), ("light.den", 22, 8)],
+            openings=[(1, 3, 2, 6, "window", "cover.deck_left"), (1, 1, 2, 6, "window", "cover.deck_right"),
+                      (1, 2, 3, 6, "window", "cover.deck_bbq"), (1, 2, 12, 5, "window", "cover.deck_side"),
+                      (0, 2, 4, 3, "door", None)])
+        doc["rooms"][1]["outdoor"] = True
+        side = next(o for o in doc["openings"] if o["device"] and
+                    next(d for d in doc["devices"] if d["id"] == o["device"])["entity_id"] == "cover.deck_side")
+        doc["openings"].append(dict(side, id=U(), offset=side["offset"] + 7 * 12))   # one shade, two windows
+        return doc
+
+    DECK_HA = {"light.great_room": on(), "light.den": {"state": "off", "attributes": {}},
+               "cover.deck_left": {"state": "open", "attributes": {}}, "cover.deck_right": {"state": "closed", "attributes": {}},
+               "cover.deck_bbq": {"state": "open", "attributes": {}}, "cover.deck_side": {"state": "open", "attributes": {}}}
+
+    # Every device button each view draws: device, spot (plan inches) and the
+    # glyph's markup. The editor's from its canvas, the guest view's (the
+    # Controls code, in Preview) from its buttons.
+    EDITOR_BUTTONS_JS = """
+        const glyph = (name) => { const t = document.createElement('div'); t.innerHTML = BDHPlanIcons.svg(name, '');
+                                  return t.firstChild.innerHTML; };
+        return [...document.querySelectorAll('g[data-bdh-device]')]
+          .map((g) => ({device: g.dataset.bdhDevice, at: g.dataset.bdhAt.split(',').map(Number),
+                        glyph: glyph(g.dataset.bdhIcon), opening: g.dataset.bdhOpening || null}));"""
+    GUEST_BUTTONS_JS = """
+        return [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn[data-device]')].map((b) => ({
+          device: b.dataset.device, at: [b._pos.x, b._pos.y], glyph: b.querySelector('svg.dcp-ico').innerHTML}));"""
+
+    def _assert_same_buttons(self, editor, guest):
+        """Each view's buttons match the other's one for one: same device,
+        same glyph, within an inch."""
+        left = list(editor)
+        for g in guest:
+            hit = next((e for e in left if e["device"] == g["device"] and e["glyph"] == g["glyph"] and
+                        abs(e["at"][0] - g["at"][0]) <= 1 and abs(e["at"][1] - g["at"][1]) <= 1), None)
+            self.assertIsNotNone(hit, "Controls draws %r; the editor doesn't (editor: %r)" % (g, editor))
+            left.remove(hit)
+        self.assertEqual(left, [], "the editor draws these; Controls doesn't")
+
+    def test_a_shade_on_its_window_is_drawn_in_the_editor_as_in_controls(self):
+        """#59: the deck's roller shades are bound to their windows (no pin).
+        Controls drew a shade button on each window; the editor drew only the
+        window, so Stefan couldn't find them. Both views now draw the same
+        buttons: every device, glyph and spot one view draws, the other draws
+        too (pins and shades on windows; a shade over two windows on each).
+        Tapping the shade's button in the editor selects its window, whose
+        panel shows the shade."""
+        b = self.browser
+        doc = self._deck_doc()
+        states = [{"entity_id": e, "state": s["state"], "attributes": dict(s["attributes"], friendly_name=e.split(".")[1])}
+                  for e, s in self.DECK_HA.items()]
+        p = patch("device_control.plan_views.get_entity_states", side_effect=FakeHA(self.DECK_HA))
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, states, 1920, 1080)
+        editor = self._until("const x = (" + "() => {" + self.EDITOR_BUTTONS_JS + "})(); return x.length >= 7 && x;",
+                             msg="the editor never drew the plan's buttons")
+        shades = [e for e in editor if e["opening"]]
+        self.assertEqual(len(shades), 5, editor)   # four shades, one over two windows
+        self._shot("i59-editor-1920.png")
+        # Tap the deck's left shade: its window is selected and its panel shows the shade.
+        left = next(d["id"] for d in doc["devices"] if d["entity_id"] == "cover.deck_left")
+        r = b.execute_script("""
+            const g = [...document.querySelectorAll('g[data-bdh-device="' + arguments[0] + '"][data-bdh-opening]')][0];
+            const q = g.getBoundingClientRect();
+            return {x: q.left + q.width / 2, y: q.top + q.height / 2, opening: g.dataset.bdhOpening};""", left)
+        self._mouse("mouseMoved", r["x"], r["y"], 0)
+        self._click(r["x"], r["y"])
+        sel = self._until("const s = Store.S.selection; return s && s.kind === 'opening' && s;",
+                          msg="tapping the shade's button selected nothing")
+        self.assertEqual(sel["id"], r["opening"])
+        self.assertIn("cover.deck_left", self._until(
+            "const t = document.getElementById('inspector').innerText; return /deck_left/.test(t) && t;"))
+        b.execute_script("Store.select(null)")
+        self._settled()
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 7, timeout=15, msg="the preview never drew the deck")
+        guest = b.execute_script(self.GUEST_BUTTONS_JS)
+        self._shot("i59-controls-1920.png")
+        self._assert_same_buttons(editor, guest)
+
+    def test_the_editor_and_controls_drift_check_catches_a_missing_shade(self):
+        """The check above fails when either view leaves a shade out."""
+        a = {"device": "d1", "at": [10, 10], "glyph": "<path/>"}
+        s = {"device": "d2", "at": [60, 0], "glyph": "<path/>"}
+        self._assert_same_buttons([a, s], [a, s])
+        with self.assertRaises(AssertionError):
+            self._assert_same_buttons([a], [a, s])
+        with self.assertRaises(AssertionError):
+            self._assert_same_buttons([a, s], [a])
+
     def test_the_preview_banner_covers_no_control(self):
         """#49: at 390 x 844 the floating "Preview of your draft" banner sat
         over the floor's "Turn off main floor lights" button. The banner is a
