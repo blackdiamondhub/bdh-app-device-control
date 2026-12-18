@@ -7078,7 +7078,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                              msg="the editor never drew the lights")
         stair = b.execute_script(
             "const t = document.createElement('div'); t.innerHTML = BDHPlanIcons.svg('stair', ''); return t.firstChild.innerHTML;")
-        self.assertIn("M14 11.5V19h8", stair)   # the stair glyph, not the 'switch' fallback
+        self.assertIn("M12 12v7.5h10", stair)   # the stair glyph, not the 'switch' fallback
         ids = {d["entity_id"]: d["id"] for d in doc["devices"]}
         for e, *_r, icon in ents:
             got = next(x for x in editor if x["device"] == ids[e])
@@ -7105,7 +7105,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         const r = (e) => { if (!e) return null; const q = e.getBoundingClientRect(); return [q.top, q.bottom]; };
         const inp = m.querySelector('.xsearch input'), row = m.querySelector('.list > :not(.note)');
         return {input: r(inp), row: r(row), modal: r(m), focused: document.activeElement === inp,
-                kb: kb && kb.offsetParent !== null && getComputedStyle(kb).visibility !== 'hidden' ? r(kb) : null,
+                kb: kb && window.hubKeyboard && hubKeyboard.isOpen() && kb.getClientRects().length ? r(kb) : null,
                 kbh: getComputedStyle(document.documentElement).getPropertyValue('--hub-kb-h').trim(),
                 nav: document.querySelector('nav, .topbar, #bdhTop') ? r(document.querySelector('nav, .topbar, #bdhTop'))[1] : 62};"""
 
@@ -7138,12 +7138,11 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         b.execute_script("[...document.querySelectorAll('#inspector button')].find((x) => x.textContent.trim() === 'Change').click()")
         got = self._until("const r = (" + "() => {" + self.PICKER_JS + "})(); return r && r.row && r;",
                           msg="the picker never listed a shade")
-        if not got["kb"]:
-            # A real tap on the field (as on the wall) brings the keyboard up.
-            mid = (got["input"][0] + got["input"][1]) / 2
-            x = b.execute_script("const q = document.querySelector('.xmodal .xsearch input').getBoundingClientRect();"
-                                 " return q.left + q.width / 2;")
-            self._click(x, mid)
+        # A tap on the field, as on the wall, brings the hub keyboard up (the
+        # picker's own focus() doesn't: the SDK opens it only after a tap).
+        x = b.execute_script("const q = document.querySelector('.xmodal .xsearch input').getBoundingClientRect();"
+                             " return q.left + q.width / 2;")
+        self._click(x, (got["input"][0] + got["input"][1]) / 2)
         got = self._until("const r = (" + "() => {" + self.PICKER_JS + "})(); return r && r.kb && r.row && r;",
                           msg="the hub keyboard never came up for the picker's search field")
         time.sleep(0.4)   # the dialog's move up has finished
