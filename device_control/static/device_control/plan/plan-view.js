@@ -15,6 +15,92 @@
 (function () {
     'use strict';
 
+// Lay the tappable pins out on screen (positions in the plan stay put)
+// so every hit area keeps GAP px from its neighbours and never covers
+// another pin's centre. Hit areas are boxes, so distances are box to box.
+//
+// Pins whose spots clash form a group. Each pin in a group tries spots
+// on a grid around its own position (half a pin apart, out to one pin
+// plus GAP in each direction, so 2-D: up to 9 pins at one spot), nearest
+// first, inside the plan area and clear of everything already placed.
+// Pins that still find no clear spot join the nearest placed pin of
+// their group, which becomes one cluster pin showing a count; tapping
+// it opens a picker. So the result never overlaps, however dense.
+var GAP = 8;
+function arrange(items, fixed, bounds) {
+    // items: {sx, sy, h (half the hit box), el}; fixed: {sx, sy, h} that
+    // pins must keep clear of (drawn but not tappable), or {sx, sy, hw, hh}
+    // for a box that isn't square (the zoomed room's "Whole floor" button).
+    // Returns units {sx, sy, h, members: [items]} that keep GAP from each
+    // other. Also the editor's, for the shades it draws on their windows.
+    function clash(x, y, h, o) {
+        return Math.abs(x - o.sx) < h + (o.hw != null ? o.hw : o.h) + GAP - 0.01 &&
+            Math.abs(y - o.sy) < h + (o.hh != null ? o.hh : o.h) + GAP - 0.01;
+    }
+    function inB(x, y, h) {
+        return !bounds || (x - h >= bounds.l - 0.01 && x + h <= bounds.r + 0.01 &&
+            y - h >= bounds.t - 0.01 && y + h <= bounds.b + 0.01);
+    }
+    function clampIn(p, h) {
+        if (!bounds) return;
+        p.sx = Math.max(bounds.l + h, Math.min(bounds.r - h, p.sx));
+        p.sy = Math.max(bounds.t + h, Math.min(bounds.b - h, p.sy));
+    }
+    var taken = fixed.slice(), units = [];
+    function spot(x0, y0, h, reach) {
+        var step = h + GAP / 2, cands = [];
+        for (var i = -reach; i <= reach; i++) for (var j = -reach; j <= reach; j++) cands.push([i, j]);
+        cands.sort(function (p, q) {
+            return (p[0] * p[0] + p[1] * p[1]) - (q[0] * q[0] + q[1] * q[1]) ||
+                p[1] - q[1] || p[0] - q[0];
+        });
+        for (var k = 0; k < cands.length; k++) {
+            var x = x0 + cands[k][0] * step, y = y0 + cands[k][1] * step;
+            if (!inB(x, y, h)) continue;
+            if (taken.some(function (o) { return clash(x, y, h, o); })) continue;
+            return { sx: x, sy: y };
+        }
+        return null;
+    }
+    items.forEach(function (i) { clampIn(i, i.h); });
+    // Groups: pins whose own spots clash, transitively.
+    var group = items.map(function (_, k) { return k; });
+    function root(k) { while (group[k] !== k) k = group[k] = group[group[k]]; return k; }
+    for (var a = 0; a < items.length; a++) for (var b = a + 1; b < items.length; b++) {
+        if (clash(items[a].sx, items[a].sy, items[a].h, items[b])) group[root(a)] = root(b);
+    }
+    var groups = {};
+    items.forEach(function (i, k) { (groups[root(k)] = groups[root(k)] || []).push(i); });
+    var list = Object.keys(groups).map(function (k) { return groups[k]; });
+    list.sort(function (p, q) { return q.length - p.length; });
+    list.forEach(function (g) {
+        // Each pin takes the nearest clear spot around its own position.
+        var mine = [], left = [];
+        g.forEach(function (i) {
+            var s = spot(i.sx, i.sy, i.h, 2);
+            if (!s) { left.push(i); return; }
+            var u = { sx: s.sx, sy: s.sy, h: i.h, members: [i] };
+            taken.push(u); mine.push(u);
+        });
+        // Pins left without a clear spot can't be separated: each joins
+        // the nearest placed pin of its group, which becomes a cluster
+        // showing a count (no new spot needed, so nothing can overlap).
+        left.forEach(function (i) {
+            var pool = mine.length ? mine : units, near = null, best = Infinity;
+            pool.forEach(function (u) {
+                var dd = Math.pow(u.sx - i.sx, 2) + Math.pow(u.sy - i.sy, 2);
+                if (dd < best) { best = dd; near = u; }
+            });
+            if (near) { near.members.push(i); return; }
+            var s = spot(i.sx, i.sy, i.h, 4) || { sx: i.sx, sy: i.sy };
+            var u = { sx: s.sx, sy: s.sy, h: i.h, members: [i] };
+            taken.push(u); mine.push(u);
+        });
+        units = units.concat(mine);
+    });
+    return units;
+}
+
 function mount(root) {
     var dead = false;         // destroy() ran: late responses and timers do nothing
 
@@ -152,6 +238,7 @@ function mount(root) {
         if (!ui.mirror) return;
         ui.mirror.classList.toggle('active', mirror);
         ui.mirror.setAttribute('aria-pressed', mirror ? 'true' : 'false');
+        ui.mirrorState.textContent = mirror ? 'On' : 'Off';
     }
 
     function buildShell() {
@@ -220,6 +307,9 @@ function mount(root) {
             ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18" stroke-dasharray="2 3"/>' +
             '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></svg>';
         ui.mirror.appendChild(el('span', '', 'Mirror'));
+        // Its state in words, so Off reads as a setting, not a dimmed button.
+        ui.mirrorState = el('span', 'dcp-mirror-state', 'Off');
+        ui.mirror.appendChild(ui.mirrorState);
         ui.mirror.addEventListener('click', function () { setMirror(!mirror); });
         ui.viewOpts.appendChild(ui.mirror);
         ui.tabsRow.appendChild(ui.viewOpts);
@@ -247,9 +337,21 @@ function mount(root) {
         row(lamp, { state: 'on', brightness: 60, dimmable: true },
             "Tap a light that's off to turn it on. Tap a light that's on to dim it or turn it off. The ring shows how bright.", 'dcp-wide-only');
         row({ id: '', label: '', kind: 'fan', icon: 'fan' }, { state: 'on' },
-            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down. A shade that can stop part way also gets a slider.');
+            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down.');
+        // Only while a shade on the plan shown can be set part way (paintLegend).
+        row(null, null, 'Drag the slider to set how far the shade opens.', 'dcp-legend-slider');
+        ui.legendSlider = c.lastChild;
+        ui.legendSlider.hidden = true;
         row(null, null, 'Tap a room to zoom in.', 'dcp-phone-only');
         return c;
+    }
+    function paintLegend() {
+        if (!ui.legendSlider) return;
+        ui.legendSlider.hidden = !(plan && floorId && plan.pins.filter(function (p) { return p.floor === floorId; })
+            .concat(shadeSpots()).some(function (sp) {
+                var d = devById[sp.device];
+                return d && d.kind === 'shade' && (states[d.id] || {}).positionable;
+            }));
     }
 
     function renderSegments() {
@@ -678,88 +780,7 @@ function mount(root) {
         return 56;
     }
 
-    // Lay the tappable pins out on screen (positions in the plan stay put)
-    // so every hit area keeps GAP px from its neighbours and never covers
-    // another pin's centre. Hit areas are boxes, so distances are box to box.
-    //
-    // Pins whose spots clash form a group. Each pin in a group tries spots
-    // on a grid around its own position (half a pin apart, out to one pin
-    // plus GAP in each direction, so 2-D: up to 9 pins at one spot), nearest
-    // first, inside the plan area and clear of everything already placed.
-    // Pins that still find no clear spot join the nearest placed pin of
-    // their group, which becomes one cluster pin showing a count; tapping
-    // it opens a picker. So the result never overlaps, however dense.
-    var GAP = 8;
     var LOOSE_HIT = 48;       // a loose phone dot's hit box (CSS .dcp-btn.dot.loose::before)
-    function arrange(items, fixed, bounds) {
-        // items: {sx, sy, h (half the hit box), el}; fixed: {sx, sy, h} that
-        // pins must keep clear of (drawn but not tappable). Returns units
-        // {sx, sy, h, members: [items]} that keep GAP from each other.
-        function clash(x, y, h, o) {
-            return Math.max(Math.abs(x - o.sx), Math.abs(y - o.sy)) < h + o.h + GAP - 0.01;
-        }
-        function inB(x, y, h) {
-            return !bounds || (x - h >= bounds.l - 0.01 && x + h <= bounds.r + 0.01 &&
-                y - h >= bounds.t - 0.01 && y + h <= bounds.b + 0.01);
-        }
-        function clampIn(p, h) {
-            if (!bounds) return;
-            p.sx = Math.max(bounds.l + h, Math.min(bounds.r - h, p.sx));
-            p.sy = Math.max(bounds.t + h, Math.min(bounds.b - h, p.sy));
-        }
-        var taken = fixed.slice(), units = [];
-        function spot(x0, y0, h, reach) {
-            var step = h + GAP / 2, cands = [];
-            for (var i = -reach; i <= reach; i++) for (var j = -reach; j <= reach; j++) cands.push([i, j]);
-            cands.sort(function (p, q) {
-                return (p[0] * p[0] + p[1] * p[1]) - (q[0] * q[0] + q[1] * q[1]) ||
-                    p[1] - q[1] || p[0] - q[0];
-            });
-            for (var k = 0; k < cands.length; k++) {
-                var x = x0 + cands[k][0] * step, y = y0 + cands[k][1] * step;
-                if (!inB(x, y, h)) continue;
-                if (taken.some(function (o) { return clash(x, y, h, o); })) continue;
-                return { sx: x, sy: y };
-            }
-            return null;
-        }
-        items.forEach(function (i) { clampIn(i, i.h); });
-        // Groups: pins whose own spots clash, transitively.
-        var group = items.map(function (_, k) { return k; });
-        function root(k) { while (group[k] !== k) k = group[k] = group[group[k]]; return k; }
-        for (var a = 0; a < items.length; a++) for (var b = a + 1; b < items.length; b++) {
-            if (clash(items[a].sx, items[a].sy, items[a].h, items[b])) group[root(a)] = root(b);
-        }
-        var groups = {};
-        items.forEach(function (i, k) { (groups[root(k)] = groups[root(k)] || []).push(i); });
-        var list = Object.keys(groups).map(function (k) { return groups[k]; });
-        list.sort(function (p, q) { return q.length - p.length; });
-        list.forEach(function (g) {
-            // Each pin takes the nearest clear spot around its own position.
-            var mine = [], left = [];
-            g.forEach(function (i) {
-                var s = spot(i.sx, i.sy, i.h, 2);
-                if (!s) { left.push(i); return; }
-                var u = { sx: s.sx, sy: s.sy, h: i.h, members: [i] };
-                taken.push(u); mine.push(u);
-            });
-            // Pins left without a clear spot can't be separated: each joins
-            // the nearest placed pin of its group, which becomes a cluster
-            // showing a count (no new spot needed, so nothing can overlap).
-            left.forEach(function (i) {
-                var pool = mine.length ? mine : units, near = null, best = Infinity;
-                pool.forEach(function (u) {
-                    var dd = Math.pow(u.sx - i.sx, 2) + Math.pow(u.sy - i.sy, 2);
-                    if (dd < best) { best = dd; near = u; }
-                });
-                if (near) { near.members.push(i); return; }
-                var s = spot(i.sx, i.sy, i.h, 4) || { sx: i.sx, sy: i.sy };
-                var u = { sx: s.sx, sy: s.sy, h: i.h, members: [i] };
-                taken.push(u); mine.push(u);
-            });
-            units = units.concat(mine);
-        });        return units;
-    }
     function overlap(a, b) {
         var w = Math.min(a.r, b.r) - Math.max(a.l, b.l), h = Math.min(a.b, b.b) - Math.max(a.t, b.t);
         return w > 0 && h > 0 ? w * h : 0;
@@ -842,6 +863,13 @@ function mount(root) {
         var tappable = pins.filter(function (i) { return !overview || i.el.classList.contains('loose'); });
         var fixed = pins.filter(function (i) { return tappable.indexOf(i) < 0; })
             .map(function (i) { return { sx: i.sx, sy: i.sy, h: 0 }; });
+        // A zoomed room's "Whole floor" button sits over the plan's corner:
+        // no pin goes under it (mirrored, a room's pins can land there).
+        if (!ui.back.hidden) {
+            var bk = ui.back.getBoundingClientRect();
+            if (bk.width) fixed.push({ sx: bk.left + bk.width / 2 - lr.left, sy: bk.top + bk.height / 2 - lr.top,
+                hw: bk.width / 2, hh: bk.height / 2 });
+        }
         tappable.forEach(function (i) { i.h = overview ? LOOSE_HIT / 2 : size / 2; });
         var units = arrange(tappable, fixed, bounds);
         units.forEach(function (u) {
@@ -949,9 +977,14 @@ function mount(root) {
         ui.layer.querySelectorAll('.dcp-cluster').forEach(paintCluster);
         renderSegments();
         renderSummary();
+        paintLegend();
         updateBadge();
-        if (openPanel) fillPanel();
+        // A slider under a finger stays mounted: rebuilding the panel would
+        // drop the track holding the pointer, and the drag would end with no
+        // command. The panel is rebuilt when the finger lifts (act repaints).
+        if (openPanel && !(held && openPanel.el.contains(held))) fillPanel();
     }
+    var held = null;          // the panel slider being dragged, if any
 
     // With a plan the Lights tab shows no count (bdh-ux: one count only).
     // The summary's "N lights on, <floor>" is the count; a whole-house badge
@@ -1005,7 +1038,8 @@ function mount(root) {
             // slider (0 = down, 100 = up) above Up / Stop / Down.
             if (s.positionable && !pending(d.id) && !isDead(d.id)) {
                 var at = s.position != null ? s.position : (isOn(d.id) ? 100 : 0);
-                addSlider(p, d, at, { label: 'Position', min: 0, action: 'set_position', text: shadePosText });
+                addSlider(p, d, at, { label: 'Position', min: 0, action: 'set_position', text: shadePosText,
+                    top: 'Fully open', bottom: 'Closed' });
             }
             [['Up', 'open'], ['Stop', 'stop'], ['Down', 'close']].forEach(function (x) {
                 var b = el('button', 'dcp-panel-btn', x[0]);
@@ -1056,7 +1090,12 @@ function mount(root) {
         var fill = el('div', 'dcp-slider-fill');
         fill.style.height = pct + '%';
         track.appendChild(fill);
-        p.appendChild(track);
+        if (o.top) {
+            // The ends named outside the track, so its touch area keeps its size.
+            p.appendChild(el('div', 'dcp-slider-end', o.top));
+            p.appendChild(track);
+            p.appendChild(el('div', 'dcp-slider-end', o.bottom));
+        } else p.appendChild(track);
         wireSlider(track, fill, d, o);
     }
 
@@ -1075,6 +1114,7 @@ function mount(root) {
         }
         track.addEventListener('pointerdown', function (ev) {
             dragging = true;
+            held = track;
             track.setPointerCapture(ev.pointerId);
             busy[d.id] = Date.now() + 60000;
             last = valueAt(ev);
@@ -1088,10 +1128,16 @@ function mount(root) {
         function end() {
             if (!dragging) return;
             dragging = false;
+            if (held === track) held = null;
             if (last != null) act(d, o.action, last);
         }
         track.addEventListener('pointerup', end);
         track.addEventListener('pointercancel', end);
+        // The panel closed under the finger (another pin, a new plan): no
+        // command, and nothing left holding the panel open.
+        track.addEventListener('lostpointercapture', function () {
+            if (!track.isConnected) { dragging = false; if (held === track) held = null; }
+        });
         track.addEventListener('keydown', function (ev) {
             var cur = parseInt(track.getAttribute('aria-valuenow'), 10) || 0;
             var step = { ArrowUp: 10, ArrowRight: 10, ArrowDown: -10, ArrowLeft: -10 }[ev.key];
@@ -1167,6 +1213,7 @@ function mount(root) {
     }
 
     function closePanel() {
+        held = null;
         if (!openPanel) return;
         openPanel.anchor.classList.remove('selected');
         openPanel.el.remove();
@@ -1448,6 +1495,7 @@ function mount(root) {
         renderSegments();
         renderButtons();
         renderSummary();
+        paintLegend();
     }
 
     function showMessage(text, retry) {
@@ -1573,7 +1621,7 @@ function mount(root) {
     return { destroy: destroy };
 }
 
-    window.BDHPlanView = { mount: mount };
+    window.BDHPlanView = { mount: mount, arrange: arrange };
     var guest = document.getElementById('dc-plan');
     if (guest) mount(guest);
 })();

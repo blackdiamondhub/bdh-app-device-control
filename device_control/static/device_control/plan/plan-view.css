@@ -171,6 +171,8 @@
     background: linear-gradient(to top, var(--dcp-amber), var(--dcp-amber-2));
     border-top: 4px solid #fff;
 }
+/* a shade's slider: its ends named above and below the track */
+.dcp-slider-end { color: var(--dcp-muted); font-size: .95rem; line-height: 1.2; margin: -4px 0; }
 .dcp-panel-btn, .dcp-floor-off, .dcp-sheet-close {
     min-height: 52px; border-radius: 10px; font-size: 1.05rem;
     background: #172238; color: var(--dcp-text); border: 1px solid rgba(200, 215, 240, .3);
@@ -222,6 +224,7 @@
 .dcp-more-chev { font-size: 1.6rem; color: var(--dcp-muted); }
 .dcp-legend { padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
 .dcp-legend-row { display: flex; align-items: center; gap: 16px; color: var(--dcp-text); font-size: 1rem; line-height: 1.3; }
+.dcp-legend-row[hidden] { display: none; }
 .dcp-legend-btn { --dcp-btn: 48px; flex: none; pointer-events: none; margin: 4px 9px; }
 .dcp-legend-btn:disabled { opacity: 1; }
 .dcp-phone-only { display: none !important; }
@@ -229,8 +232,14 @@
 .dcp-tabsrow { display: contents; }
 .dcp-short { display: none; }
 /* Mirror: a view option for this screen (flips the plan left to right) */
-.dcp-mirror { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+.dcp-mirror { display: inline-flex; align-items: center; justify-content: center; gap: 10px; color: var(--dcp-text); }
 .dcp-mirror-ic { width: 22px; height: 22px; flex: none; }
+/* On / Off pill: Off is outlined in full text colour (not muted), On is filled */
+.dcp-mirror-state {
+    min-width: 48px; padding: 3px 10px; border-radius: 999px; font-size: 1rem; font-weight: 700;
+    border: 2px solid currentColor; line-height: 1.2;
+}
+.dcp-mirror.active .dcp-mirror-state { background: var(--dcp-blue); border-color: var(--dcp-blue); color: #0b1322; }
 
 /* More controls sheet */
 .dcp-sheet-back {
