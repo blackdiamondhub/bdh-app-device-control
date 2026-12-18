@@ -337,7 +337,7 @@ function mount(root) {
         row(lamp, { state: 'on', brightness: 60, dimmable: true },
             "Tap a light that's off to turn it on. Tap a light that's on to dim it or turn it off. The ring shows how bright.", 'dcp-wide-only');
         row({ id: '', label: '', kind: 'fan', icon: 'fan' }, { state: 'on' },
-            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down.');
+            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade icon for Up, Stop and Down.');
         // Only while a shade on the plan shown can be set part way (paintLegend).
         row(null, null, 'Drag the slider to set how far the shade opens.', 'dcp-legend-slider');
         ui.legendSlider = c.lastChild;
