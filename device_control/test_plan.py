@@ -2695,10 +2695,40 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     # ---- #55: floor plan editor nits ----
 
     def _open_doc(self, doc, width=1440, height=900):
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(width, height)
         self._wait_project()
+
+    # Longer than the editor's save deadline (api.js saveDeadlineMs, 15 s):
+    # leaving the page doesn't stop a PUT already sent.
+    LEAVE_WAIT_S = 20
+
+    def _leave_editor(self):
+        """Unload any open editor before the test writes the store itself.
+        An open editor autosaves 600 ms after an edit, and a save landing
+        between reading the draft's revision and writing it made the write
+        Stale (CI on main after 2.7.0b7). Wait until the editor's last edit
+        is acknowledged, or its save has ended in a conflict or a refusal
+        (nothing more will be sent), then navigate away. A save still
+        unresolved after the deadline fails the test."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self.browser
+        if not b.execute_script("return !!window.FPSMain"):
+            return
+        state = "return {acked: !FPSMain.unsaved(), state: window.BDHEditor ? BDHEditor.saveStateNow : null}"
+        try:
+            WebDriverWait(b, self.LEAVE_WAIT_S, poll_frequency=0.05).until(
+                lambda x: (lambda s: s["acked"] or s["state"] in ("stale", "error"))(x.execute_script(state)))
+        except TimeoutException:
+            self.fail("the open editor's save didn't resolve before the test wrote the draft: %r" % b.execute_script(state))
+        b.execute_script("if (window.Store && Store.S) Store.S.leaving = true")
+        b.get("about:blank")
+
+    def _write_draft(self, doc):
+        """The draft becomes `doc`, read and written with no editor open."""
+        self._leave_editor()
+        return store.save_draft(doc, store.ensure_draft().revision)
 
     # Select an item (a device's pin, or the furniture) and count the
     # handles drawn for it, two frames later.
@@ -3327,8 +3357,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = b.build()
         for key in ("light", "shade"):
             device_by(doc, b.dev[key])["in_more_controls"] = True
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         WebDriverWait(self.browser, 15).until(
             lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length)"))
@@ -3369,8 +3398,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         main, upper = doc["floors"][0]["id"], doc["floors"][1]["id"]
         for order in (("main", "upper"), ("upper", "main")):
             with self.subTest(order=order):
-                d = store.ensure_draft()
-                store.save_draft(copy.deepcopy(doc), d.revision)
+                self._write_draft(copy.deepcopy(doc))
                 self.open_editor(1440, 900)
                 WebDriverWait(self.browser, 15).until(
                     lambda br: br.execute_script("return !!(window.Store && Store.S.project && Store.S.project.floors.length)"))
@@ -3436,13 +3464,12 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         drop = {p.dev["unlinked"], p.dev["nopin"]}
         pub["devices"] = [d for d in pub["devices"] if d["id"] not in drop]
         pub["pins"] = [x for x in pub["pins"] if x["device"] not in drop]
-        d = store.ensure_draft()
-        store.publish(store.save_draft(pub, d.revision).revision)
+        store.publish(self._write_draft(pub).revision)
         draft = copy.deepcopy(pub)
         gone = p.dev["more"]
         draft["devices"] = [x for x in draft["devices"] if x["id"] != gone]
         draft["pins"] = [x for x in draft["pins"] if x["device"] != gone]
-        store.save_draft(draft, store.draft().revision)
+        store.save_draft(draft, store.draft().revision)   # still no editor open (just written above)
         ha = FakeHA({e: on() for e in PublishCheckApiTests.LIVE})
         with patch("device_control.plan_views.get_entity_states", side_effect=ha):
             self.browser.get_log("browser")  # drop earlier tests' entries
@@ -3492,8 +3519,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     """
 
     def _empty_plan(self):
-        d = store.ensure_draft()
-        store.save_draft(schema.empty_doc(), d.revision)
+        self._write_draft(schema.empty_doc())
 
     def _wait_project(self):
         from selenium.webdriver.support.ui import WebDriverWait
@@ -3563,8 +3589,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         applies the same rule, even after a zoom by hand: a floor with
         content fits it, and an empty floor opens centred on its grid."""
         p = Doc()
-        d = store.ensure_draft()
-        store.save_draft(p.build(), d.revision)
+        self._write_draft(p.build())
         for w, h in self.VIEW_SIZES:
             with self.subTest(width=w):
                 self.open_editor(w, h)
@@ -3707,8 +3732,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         )
         tol = {"room": 0.51, "pin": 1.0, "furniture": 1.0, "wall screen": 0.6}
         for kind in ("room", "pin", "furniture", "wall screen"):
-            d = store.ensure_draft()
-            store.save_draft(self.drag_doc(), d.revision)
+            self._write_draft(self.drag_doc())
             self.open_editor(1440, 900)
             self._wait_project()
             for name, legs, moves_x, moves_y in paths:
@@ -3801,8 +3825,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         offset from the room through a mouse drag, the arrow keys and a
         group drag, and undo puts all of it back; ones outside stay put
         (unless they are part of the group)."""
-        d = store.ensure_draft()
-        store.save_draft(self.drag_doc(), d.revision)
+        self._write_draft(self.drag_doc())
         self.open_editor(1440, 900)
         self._wait_project()
         inside, outside = ("lamp", "sofa"), ("porch", "stool", "den")
@@ -3910,8 +3933,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                                "kind": "shade", "floor": doc["floors"][0]["id"], "counts_as": "inside",
                                "in_floor_off": False, "hidden": False, "in_more_controls": False})
         doc["openings"][0]["device"] = shade
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         w0 = self.browser.execute_script(self.WALL_JS, [0, 0])
@@ -3986,8 +4008,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         dragged across x = 0 jumped (-4 ft read as -8). Several pointer
         moves before any paint, then more after one: after each, the room
         is exactly where the pointer put it."""
-        d = store.ensure_draft()
-        store.save_draft(self.drag_doc(), d.revision)
+        self._write_draft(self.drag_doc())
         self.open_editor(1440, 900)
         self._wait_project()
         self.browser.execute_script("Store.select(null)")
@@ -4023,8 +4044,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         positions."""
         for finish in ("pointerup", "pointercancel"):
             with self.subTest(finish=finish):
-                d = store.ensure_draft()
-                store.save_draft(self.drag_doc(), d.revision)
+                self._write_draft(self.drag_doc())
                 self.open_editor(1440, 900)
                 self._wait_project()
                 self._settled()
@@ -4079,8 +4099,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     def test_the_wall_screen_marker_moves_with_an_off_centre_grab(self):
         """Grabbed near its corner rather than its centre, the wall-screen
         marker moves by exactly the pointer's travel, on one axis at a time."""
-        d = store.ensure_draft()
-        store.save_draft(self.drag_doc(), d.revision)
+        self._write_draft(self.drag_doc())
         self.open_editor(1440, 900)
         self._wait_project()
         for name, legs in (("sideways", [(96, 0)]), ("up-down", [(0, 72)])):
@@ -4109,8 +4128,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         whole pane, behind both panels. Fit always uses the uncovered
         area, however narrow; with nothing selected the inspector is
         collapsed and the drawing gets the room back."""
-        d = store.ensure_draft()
-        store.save_draft(self.drag_doc(), d.revision)
+        self._write_draft(self.drag_doc())
         self.open_editor(820, 1180)
         self._wait_project()
         shown = "return [...arguments[0]].map((s) => { const el = document.querySelector(s); return !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0; })"
@@ -4250,8 +4268,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                              openings=[(0, "top", 2, 3, "window", "cover.drag_shade"),
                                        (0, "top", 7, 3, "window", None),
                                        (0, "bottom", 8, 3, "door", None)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         w0 = self.browser.execute_script(self.OPS_JS, "Great room")
@@ -4336,8 +4353,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         recovery dropped a room drag without an undo step, so the next save
         carried a move nobody could undo. However a drag loses its pointer,
         it ends as one undo step, then autosave runs with that state."""
-        d = store.ensure_draft()
-        store.save_draft(self.drag_doc(), d.revision)
+        self._write_draft(self.drag_doc())
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -4443,8 +4459,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("A", 0, 0, 4, 6), ("B", 6, 0, 8, 6), ("C", 20, 0, 10, 6)],
                              pins=[("light.a", 2, 3), ("light.b", 10, 3), ("light.c", 25, 3)],
                              furniture=[(1, 0.5, 2, 2)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         for mode in ("centerX", "left", "right"):
@@ -4471,8 +4486,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         a 100 ft floor still drew 44 px wide at Fit's 2 % floor, behind the
         panels. Fit reaches whatever zoom the strip needs."""
         doc = self.rooms_doc([("Hall", 0, 0, 100, 40), ("Den", 60, 40, 40, 20)], pins=[("light.hall", 50, 20)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(768, 1024)
         self._wait_project()
         self._assert_in_view(self.browser.execute_script(self.VIEW_JS, None), label="768, nothing selected")
@@ -4502,8 +4516,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("Studio", corners)],
                              openings=[(0, 0, 2, 3, "window", "cover.drag_shade"),
                                        (0, 0, 7, 3, "window", None)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         w0 = self.browser.execute_script(self.OPS_JS, "Studio")
@@ -4569,8 +4582,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         A drag is committed where it was last drawn, on its own floor,
         before the floor changes; nothing after that moves anything. The
         same holds for a room drag on the canvas."""
-        d = store.ensure_draft()
-        store.save_draft(self.two_floor_doc(), d.revision)
+        self._write_draft(self.two_floor_doc())
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -4722,8 +4734,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                 if w == 1440:
                     self._shot("b3-1440-new-plan-scrollbars.png")
             with self.subTest(width=w, case="rooms, then one dragged past the origin"):
-                d = store.ensure_draft()
-                store.save_draft(self.drag_doc(), d.revision)
+                self._write_draft(self.drag_doc())
                 self.open_editor(w, h)
                 self._wait_project()
                 self._assert_board(self.browser.execute_script(self.BOARD_JS), True, "rooms at %d" % w)
@@ -4771,8 +4782,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         the pointer goes, snapped on each axis on its own: diagonal,
         sideways and up-down, on a rectangle and on a polygon."""
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15), ("Studio", [(40, 0), (60, 0), (60, 15), (45, 15), (40, 10)])])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         w0 = self.browser.execute_script(self.OPS_JS, "Great room")
@@ -4800,8 +4810,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
         doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 24, "y": 24, "w": 240, "h": 120,
                                           "rotation": 0, "opacity": 0.4, "locked": False, "visible": True}
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self.browser.execute_script("BDHShell.openTrace()")
@@ -4862,8 +4871,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         step, and nothing moves after that: an undo mid-drag takes the move
         back and redo restores it; a second edit mid-drag lands after the
         move, and undoing twice takes both back."""
-        d = store.ensure_draft()
-        store.save_draft(self.drag_doc(), d.revision)
+        self._write_draft(self.drag_doc())
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -4959,8 +4967,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("Wedge", [(10, 0), (20, 10), (20, 20), (40, 20)])],
                              openings=[(0, 0, 2, 2, "window", "cover.drag_shade"),
                                        (0, 0, 6, 2, "window", None)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self.browser.execute_script("Canvas.zoomStep(0.6)")
@@ -5016,9 +5023,8 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         both on the same revision. With a save held by the drag and a slow
         server, there is never more than one save in flight, and the draft
         ends with the room where it started and the earlier edit kept."""
-        d = store.ensure_draft()
         doc0 = self.drag_doc()
-        store.save_draft(doc0, d.revision)
+        self._write_draft(doc0)
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -5120,8 +5126,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
         doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 0, "y": 0, "w": 1200, "h": 120,
                                           "rotation": 90, "opacity": 0.4, "locked": False, "visible": True}
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -5151,8 +5156,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
         doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 24, "y": 24, "w": 240, "h": 120,
                                           "rotation": 0, "opacity": 0.4, "locked": False, "visible": True}
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -5231,8 +5235,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         under the pointer, at the same offset, all through a diagonal drag
         (it used to jump to the pointer on the first move)."""
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         with self.subTest(width=1440):
             self.open_editor(1440, 900)
             self._wait_project()
@@ -5409,8 +5412,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         Esc drops the outline with no room and no undo step, and Backspace
         takes back the last corner."""
         doc = self.rooms_doc([])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -5522,8 +5524,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         double-tap on the last corner finishes too, and Cancel drops the
         outline with no room and no undo step."""
         doc = self.rooms_doc([])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
         try:
             self.open_editor(1180, 820)
@@ -5597,8 +5598,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
 
     def _open_empty_1440(self):
         doc = self.rooms_doc([])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -5767,8 +5767,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         the selection was cleared, and the next door tapped on the wall under
         its Delete button hit the button, not the plan. Clearing the selection
         takes the toolbar away at once, for a door and for a room."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self._write_draft(self.rooms_doc([self.L_ENTRY]))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -5798,8 +5797,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         and landed on the short south-facing step, off any wall, and every
         save after it was refused. Each side is lettered from the room's
         inside, and a door goes on the edge that was tapped and saves."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self._write_draft(self.rooms_doc([self.L_ENTRY]))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -5846,8 +5844,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         the width takes 2' 10", 81 cm and the like, common widths are one
         tap, Narrower/Wider step between real sizes, and nothing wider than
         the wall is kept."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self._write_draft(self.rooms_doc([self.L_ENTRY]))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -5931,8 +5928,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         the entry could be typed out to 12 ft; the save was refused and
         every later edit was stuck. Typed widths, Wider and the presets are
         all held to the stretch, and it saves."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self._write_draft(self.rooms_doc(self.HALL_ROOMS))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -5971,8 +5967,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         then was past the join: the door jumped onto the hall's stretch with
         the stairs. A type change keeps the door's centre on the stretch it
         is on and fits it there."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self._write_draft(self.rooms_doc(self.HALL_ROOMS))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -6006,8 +6001,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         ("... is used twice"). Two sessions, each adding a room and a door
         the way the admin does; both save, with no id used twice."""
         doc = self.rooms_doc([("Den", 0, 0, 10, 10), ("Far", 30, 0, 10, 10)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         b = self.browser
         for session, (x0, delete_den) in enumerate(((14, False), (1, True)), 1):
             with self.subTest(session=session):
@@ -6051,8 +6045,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         L-shaped entry with a door on each of its six walls (the long wall
         and both notch walls among them) saves, opens again with every
         door where it was, and saves again after another door is added."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc([self.L_ENTRY]), d.revision)
+        self._write_draft(self.rooms_doc([self.L_ENTRY]))
         doors = [((28.25, 35.5), ((26, 35.5), (30.5, 35.5))), ((30.5, 33.25), ((30.5, 31), (30.5, 35.5))),
                  ((35, 31), ((30.5, 31), (40, 31))), ((40, 37), ((40, 31), (40, 42.5))),
                  ((33, 42.5), ((26, 42.5), (40, 42.5))), ((26, 39), ((26, 35.5), (26, 42.5)))]
@@ -6121,8 +6114,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         side shared with several rooms, or with one along part of it, gets
         a control per stretch, and each keeps its own kind after saving and
         reopening."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self._write_draft(self.rooms_doc(self.HALL_ROOMS))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -6173,8 +6165,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         entry's outside wall. The kinds belong to the stretch between the
         same two rooms and move with them, and a save puts them on the
         walls where the rooms are now."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc(self.HALL_ROOMS), d.revision)
+        self._write_draft(self.rooms_doc(self.HALL_ROOMS))
         self.open_editor(1920, 1080)
         self._wait_project()
         self._settled()
@@ -6207,8 +6198,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         controls entry left on the deleted floor moved onto the unrelated
         new one. Every new floor has its own id; the entry goes to the
         first floor."""
-        d = store.ensure_draft()
-        store.save_draft(self.rooms_doc([("Den", 0, 0, 10, 10)]), d.revision)
+        self._write_draft(self.rooms_doc([("Den", 0, 0, 10, 10)]))
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -6221,6 +6211,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         saved = store.draft().doc
         main, first = [f["id"] for f in saved["floors"]]
         # A More controls entry (no pin) on the new floor.
+        self._leave_editor()
         d = store.draft()
         doc = d.doc
         doc["devices"].append({"id": U(), "entity_id": "light.loose", "label": "Loose", "icon": "ceiling", "kind": "light", "floor": first,
@@ -6258,8 +6249,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         # room dragged out there lies on the photo, clear of the bubble.
         doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": -24, "y": -24, "w": 288, "h": 420,
                                           "rotation": 0, "opacity": 0.9, "locked": True, "visible": True}
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         b = self.browser
@@ -6299,8 +6289,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
     ]
 
     def _open_with_ha(self, doc, states, width=1920, height=1080):
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         p = patch("device_control.plan_views.get_all_states", return_value=states)
         p.start()
         self.addCleanup(p.stop)
@@ -6442,8 +6431,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         is given, and saved as a BDH fireplace."""
         from selenium.webdriver.support.ui import WebDriverWait
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         b = self.browser
@@ -6492,8 +6480,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         doc = self.rooms_doc([("Great room", 0, 0, 20, 15)])
         doc["floors"][0]["background"] = {"media_id": str(m.pk), "x": 0, "y": 0, "w": 480, "h": 240,
                                           "rotation": 0, "opacity": 0.4, "locked": True, "visible": True}
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         got = self.browser.execute_script("""
@@ -6546,8 +6533,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         couldn't be reached. It sits at the bottom of the plan now, and only
         its buttons take a tap."""
         doc = self.rooms_doc([("Deck", 0, 0, 28, 10)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1920, 1080)
         self._wait_project()
         b = self.browser
@@ -6586,8 +6572,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         unavailable ...") covered the bubble and its Done button. The bubble
         rises above any toast, at every width."""
         doc = self.rooms_doc([("Deck", 0, 0, 28, 10)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         b = self.browser
         for w, h in ((390, 844), (760, 900), (1280, 800), (1920, 1080)):
             with self.subTest(width=w):
@@ -6633,8 +6618,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         the door tool's bubble up, the bubble, the toast and the door's
         toolbar never overlap."""
         doc = self.rooms_doc([("Deck", 0, 0, 28, 10)], openings=[(0, "bottom", 12, 3, "door", None)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         b = self.browser
         for w, h in ((900, 900), (1280, 800), (1400, 900), (1920, 1080)):
             with self.subTest(width=w):
@@ -6688,8 +6672,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         cases += [(3, w, h) for w, h in ((761, 900), (768, 900), (900, 900), (1024, 768), (1280, 800))]
         for floors, w, h in cases:
             with self.subTest(width=w, floors=floors):
-                d = store.ensure_draft()
-                store.save_draft(three if floors == 3 else doc, d.revision)
+                self._write_draft(three if floors == 3 else doc)
                 self.open_editor(w, h)
                 self._wait_project()
                 self._settled()
@@ -7275,8 +7258,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
 
     def _open_one_room(self):
         doc = self.rooms_doc([("Den", 0, 0, 10, 10)])
-        d = store.ensure_draft()
-        store.save_draft(doc, d.revision)
+        self._write_draft(doc)
         self.open_editor(1440, 900)
         self._wait_project()
         self._settled()
@@ -8812,3 +8794,25 @@ class GuestBrowserTestLoadsTests(TestCase):
         helper = [ln for ln in raw if "states are held" not in ln]
         self.assertEqual(len(helper), 1, raw)   # _open_guest itself; the rest hold the states on purpose
         self.assertGreaterEqual(len(raw), 2, raw)
+
+class EditorBrowserTestWritesTests(TestCase):
+    """An editor browser test that writes the draft itself does it with no
+    editor open (_write_draft / _leave_editor): an open editor's autosave
+    landing between the read and the write made it Stale on CI. _elsewhere
+    writes under an open editor on purpose (a conflict)."""
+
+    def test_editor_tests_write_the_draft_with_no_editor_open(self):
+        import re
+        src = open(__file__, encoding="utf-8").read()
+        body = src.split("class EditorBrowserTests", 1)[1].split("class GuestPhoneBrowserTests", 1)[0]
+        bad = []
+        for fn in re.split(r"\n    def ", body)[1:]:
+            name = fn.split("(", 1)[0]
+            if name in ("_write_draft", "_elsewhere"):
+                continue
+            for m in re.finditer(r"store\.save_draft\(", fn):
+                before = fn[:m.start()]
+                if "self._leave_editor()" not in before and "self._write_draft(" not in before:
+                    bad.append(name)
+        self.assertEqual(bad, [])
+        self.assertIn("def _elsewhere", body)
