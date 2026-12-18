@@ -228,6 +228,9 @@
 /* Inside/Outside and the floor tabs: two cards on wide screens, one row on a phone */
 .dcp-tabsrow { display: contents; }
 .dcp-short { display: none; }
+/* Mirror: a view option for this screen (flips the plan left to right) */
+.dcp-mirror { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+.dcp-mirror-ic { width: 22px; height: 22px; flex: none; }
 
 /* More controls sheet */
 .dcp-sheet-back {
@@ -280,6 +283,8 @@
     .dcp-tabsrow > .dcp-seg { flex: 1 1 0; min-width: 0; padding: 4px; gap: 4px; }
     .dcp-tabsrow > .dcp-seg[hidden] { display: none; }
     .dcp-tabsrow .dcp-seg-btn { padding: 0 4px; min-width: 0; }
+    .dcp-tabsrow > .dcp-viewopts { flex: none; }
+    .dcp-tabsrow .dcp-mirror { padding: 0 12px; gap: 6px; }
     .dcp-long { display: none; }
     .dcp-short { display: inline; }
     .dcp-cell { order: 2; display: block; }

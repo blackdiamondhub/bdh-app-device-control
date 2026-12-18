@@ -132,6 +132,25 @@ function mount(root) {
     var KIOSK = ('BDHDisplay' in window) || /\bBDHDisplay\//.test(navigator.userAgent || '');
     var zoomRoom = null;      // phone: the room zoomed into, or null for the whole floor
     var rooms = [];           // this floor's rooms: {id, name, pts}
+    // Mirror: this screen shows the plan flipped left to right (how the house
+    // looks from where the screen hangs). View only: the plan is untouched,
+    // and it is remembered on this display, not in the plan.
+    var MIRROR_KEY = 'dc.plan.mirror';
+    var mirror = (function () { try { return localStorage.getItem(MIRROR_KEY) === '1'; } catch (e) { return false; } })();
+    function setMirror(on) {
+        mirror = on;
+        try { if (on) localStorage.setItem(MIRROR_KEY, '1'); else localStorage.removeItem(MIRROR_KEY); } catch (e) { /* private mode */ }
+        paintMirror();
+        closePanel();
+        drawFloor();
+        renderButtons();
+    }
+    function paintMirror() {
+        root.classList.toggle('dcp-mirrored', mirror);
+        if (!ui.mirror) return;
+        ui.mirror.classList.toggle('active', mirror);
+        ui.mirror.setAttribute('aria-pressed', mirror ? 'true' : 'false');
+    }
 
     function buildShell() {
         root.textContent = '';
@@ -160,6 +179,18 @@ function mount(root) {
         ui.floorTabs = el('div', 'dcp-card dcp-seg dcp-floors');
         ui.tabsRow.appendChild(ui.seg);
         ui.tabsRow.appendChild(ui.floorTabs);
+        ui.viewOpts = el('div', 'dcp-card dcp-seg dcp-viewopts');
+        ui.mirror = el('button', 'dcp-seg-btn dcp-mirror');
+        ui.mirror.type = 'button';
+        ui.mirror.title = 'Flip the plan left to right on this screen';
+        ui.mirror.innerHTML = '<svg class="dcp-mirror-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"' +
+            ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18" stroke-dasharray="2 3"/>' +
+            '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></svg>';
+        ui.mirror.appendChild(el('span', '', 'Mirror'));
+        ui.mirror.addEventListener('click', function () { setMirror(!mirror); });
+        ui.viewOpts.appendChild(ui.mirror);
+        ui.tabsRow.appendChild(ui.viewOpts);
+        paintMirror();
         ui.summary = el('div', 'dcp-card dcp-summary');
         ui.more = el('button', 'dcp-card dcp-more');
         ui.more.type = 'button';
@@ -315,10 +346,15 @@ function mount(root) {
             patternTransform: 'rotate(45)' }, defs);
         svg('line', { x1: 0, y1: 0, x2: 0, y2: 12, 'class': 'dcp-hatch-line' }, hatch);
 
-        var gRooms = svg('g', { 'class': 'dcp-rooms' }, s);
-        var gFurn = svg('g', { 'class': 'dcp-furn' }, s);
-        var gWalls = svg('g', { 'class': 'dcp-walls' }, s);
-        var gOpen = svg('g', { 'class': 'dcp-openings' }, s);
+        // Mirrored: the drawing flips about the view's middle. Names and pins
+        // are HTML placed through toScreen(), which flips the same way, so
+        // text and icons stay readable.
+        var flip = svg('g', { 'class': 'dcp-flip' }, s);
+        if (mirror) flip.setAttribute('transform', 'matrix(-1 0 0 1 ' + (2 * view.minX + view.w) + ' 0)');
+        var gRooms = svg('g', { 'class': 'dcp-rooms' }, flip);
+        var gFurn = svg('g', { 'class': 'dcp-furn' }, flip);
+        var gWalls = svg('g', { 'class': 'dcp-walls' }, flip);
+        var gOpen = svg('g', { 'class': 'dcp-openings' }, flip);
 
         rooms = [];
         floorRooms.forEach(function (r) {
@@ -583,11 +619,15 @@ function mount(root) {
         if (s.state === 'missing' || s.state === 'unavailable' || s.state === 'offline') return 'Not responding right now';
         if (s.state === 'needs_permission') return 'Needs permission';
         if (d.kind === 'shade') {
-            if (s.position != null) return s.position >= 95 ? 'Up' : s.position <= 5 ? 'Down' : s.position + '% open';
+            if (s.position != null) return shadePosText(s.position);
             return { open: 'Up', closed: 'Down', opening: 'Going up', closing: 'Going down' }[s.state] || s.state;
         }
         if (s.state === 'on') return d.kind === 'light' && s.brightness != null ? 'On · ' + s.brightness + '%' : 'On';
         return s.state === 'off' ? 'Off' : s.state;
+    }
+
+    function shadePosText(p) {
+        return p >= 95 ? 'Up' : p <= 5 ? 'Down' : p + '% open';
     }
 
     // ── layout: fit, pins, names ───────────────────────────────────────
@@ -614,11 +654,14 @@ function mount(root) {
         var r = ui.layer.getBoundingClientRect();
         var sc = Math.min(r.width / view.w, r.height / view.h);
         var ox = (r.width - view.w * sc) / 2, oy = (r.height - view.h * sc) / 2;
+        // Mirrored: x flips about the view's middle (the same flip as the
+        // drawing's), both ways, so plan points and taps stay paired.
+        var mx = mirror ? function (x) { return 2 * view.minX + view.w - x; } : function (x) { return x; };
         return {
             sc: sc, rect: r,
-            x: function (x) { return ox + (x - view.minX) * sc; },
+            x: function (x) { return ox + (mx(x) - view.minX) * sc; },
             y: function (y) { return oy + (y - view.minY) * sc; },
-            px: function (sx) { return (sx - ox) / sc + view.minX; },
+            px: function (sx) { return mx((sx - ox) / sc + view.minX); },
             py: function (sy) { return (sy - oy) / sc + view.minY; }
         };
     }
@@ -739,7 +782,9 @@ function mount(root) {
                     if (!inside({ x: T.px(c[0]), y: T.py(c[1]) }, r.pts)) { cost += w * h * 2; out++; }
                 });
                 // Corners inside but a wall across it (an L-shaped room).
-                if (!out && !rectInside({ l: T.px(box.l), r: T.px(box.r), t: T.py(box.t), b: T.py(box.b) }, r.pts)) {
+                // (Mirrored, the box's left edge is the plan's larger x.)
+                var pl = T.px(box.l), pr = T.px(box.r);
+                if (!out && !rectInside({ l: Math.min(pl, pr), r: Math.max(pl, pr), t: T.py(box.t), b: T.py(box.b) }, r.pts)) {
                     cost += w * h * 2; out++;
                 }
                 if (box.l < 0 || box.t < 0 || box.r > T.rect.width || box.b > T.rect.height) cost += w * h * 100;
@@ -950,6 +995,12 @@ function mount(root) {
         p.appendChild(el('div', 'dcp-panel-name', d.label));
         if (d.kind === 'shade') {
             p.appendChild(el('div', 'dcp-panel-value', stateText(d)));
+            // A shade that reports it can be positioned gets the light's
+            // slider (0 = down, 100 = up) above Up / Stop / Down.
+            if (s.positionable && !pending(d.id) && !isDead(d.id)) {
+                var at = s.position != null ? s.position : (isOn(d.id) ? 100 : 0);
+                addSlider(p, d, at, { label: 'Position', min: 0, action: 'set_position', text: shadePosText });
+            }
             [['Up', 'open'], ['Stop', 'stop'], ['Down', 'close']].forEach(function (x) {
                 var b = el('button', 'dcp-panel-btn', x[0]);
                 b.type = 'button';
@@ -976,18 +1027,7 @@ function mount(root) {
             return;
         }
         p.appendChild(el('div', 'dcp-panel-value', on ? pct + '%' : 'Off'));
-        var track = el('div', 'dcp-slider');
-        track.setAttribute('role', 'slider');
-        track.setAttribute('aria-label', 'Brightness');
-        track.setAttribute('aria-valuemin', '1');
-        track.setAttribute('aria-valuemax', '100');
-        track.setAttribute('aria-valuenow', String(pct));
-        track.tabIndex = 0;
-        var fill = el('div', 'dcp-slider-fill');
-        fill.style.height = pct + '%';
-        track.appendChild(fill);
-        p.appendChild(track);
-        wireSlider(track, fill, d);
+        addSlider(p, d, pct, BRIGHTNESS);
         var off = el('button', 'dcp-panel-btn', on ? 'Turn off' : 'Turn on');
         off.type = 'button';
         off.addEventListener('click', function () {
@@ -997,18 +1037,35 @@ function mount(root) {
         p.appendChild(off);
     }
 
-    function wireSlider(track, fill, d) {
+    // The panel's slider: a light's brightness, or a shade's position.
+    var BRIGHTNESS = { label: 'Brightness', min: 1, action: 'on', text: function (v) { return v + '%'; } };
+    function addSlider(p, d, pct, o) {
+        var track = el('div', 'dcp-slider');
+        track.setAttribute('role', 'slider');
+        track.setAttribute('aria-label', o.label);
+        track.setAttribute('aria-valuemin', String(o.min));
+        track.setAttribute('aria-valuemax', '100');
+        track.setAttribute('aria-valuenow', String(pct));
+        track.tabIndex = 0;
+        var fill = el('div', 'dcp-slider-fill');
+        fill.style.height = pct + '%';
+        track.appendChild(fill);
+        p.appendChild(track);
+        wireSlider(track, fill, d, o);
+    }
+
+    function wireSlider(track, fill, d, o) {
         var dragging = false, last = null;
+        function clamp(v) { return Math.max(o.min, Math.min(100, v)); }
         function valueAt(ev) {
             var r = track.getBoundingClientRect();
-            var v = Math.round(((r.bottom - ev.clientY) / r.height) * 100);
-            return Math.max(1, Math.min(100, v));
+            return clamp(Math.round(((r.bottom - ev.clientY) / r.height) * 100));
         }
         function show(v) {
             fill.style.height = v + '%';
             track.setAttribute('aria-valuenow', String(v));
             var val = openPanel && openPanel.el.querySelector('.dcp-panel-value');
-            if (val) val.textContent = v + '%';
+            if (val) val.textContent = o.text(v);
         }
         track.addEventListener('pointerdown', function (ev) {
             dragging = true;
@@ -1025,7 +1082,7 @@ function mount(root) {
         function end() {
             if (!dragging) return;
             dragging = false;
-            if (last != null) act(d, 'on', last);
+            if (last != null) act(d, o.action, last);
         }
         track.addEventListener('pointerup', end);
         track.addEventListener('pointercancel', end);
@@ -1034,9 +1091,9 @@ function mount(root) {
             var step = { ArrowUp: 10, ArrowRight: 10, ArrowDown: -10, ArrowLeft: -10 }[ev.key];
             if (!step) return;
             ev.preventDefault();
-            var v = Math.max(1, Math.min(100, cur + step));
+            var v = clamp(cur + step);
             show(v);
-            act(d, 'on', v);
+            act(d, o.action, v);
         });
     }
 
@@ -1115,6 +1172,7 @@ function mount(root) {
         var s = states[d.id] = states[d.id] || {};
         if (action === 'on') { s.state = 'on'; if (value != null) s.brightness = value; }
         else if (action === 'off') s.state = 'off';
+        else if (action === 'set_position') s.position = value;
         busy[d.id] = Date.now() + 4000;
         repaint();
         // Always the revision this device was drawn from, never the current

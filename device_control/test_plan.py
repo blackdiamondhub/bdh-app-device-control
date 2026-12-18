@@ -7669,6 +7669,183 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         e.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window,
                                                  clientX: arguments[0], clientY: arguments[1]}));"""
 
+    # ── #60: a shade's position slider; #61: Mirror ─────────────────────
+
+    def _wide(self):
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        # Mirror is remembered per screen; every test starts unmirrored.
+        b.get(self.live_server_url + reverse("device_control"))
+        b.execute_script("localStorage.clear()")
+        return b
+
+    def _dev(self, entity):
+        return next(d["id"] for d in self.doc["devices"] if d["entity_id"] == entity)
+
+    def _shots(self, name):
+        out = os.environ.get("DC_SHOTS")
+        if out:
+            self.browser.save_screenshot(os.path.join(out, name))
+
+    # The shade's button on its window (the one at the top wall), clicked.
+    OPEN_SHADE_JS = """
+        const bs = [...document.querySelectorAll('.dcp-layer .dcp-btn[data-device="' + arguments[0] + '"]')]
+          .filter(e => e.style.display !== 'none');
+        if (!bs.length) return false;
+        bs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        bs[0].click(); return true;"""
+    SHADE_PANEL_JS = """
+        const p = document.querySelector('.dcp-panel');
+        if (!p) return null;
+        const s = p.querySelector('.dcp-slider');
+        return {name: p.querySelector('.dcp-panel-name').textContent.trim(),
+                value: p.querySelector('.dcp-panel-value').textContent.trim(),
+                buttons: [...p.querySelectorAll('.dcp-panel-btn')].map(e => e.textContent.trim()),
+                slider: s && {now: s.getAttribute('aria-valuenow'), min: s.getAttribute('aria-valuemin'),
+                              label: s.getAttribute('aria-label')}};"""
+
+    def test_a_shade_that_reports_a_position_gets_a_position_slider(self):
+        """#60: a positionable cover (supported_features 15, the Lutron
+        shades) shows the light's slider at its reported position, above
+        Up / Stop / Down; dragging it sends set_position with that value."""
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {
+            "supported_features": 15, "current_position": 40}}
+        b = self._wide()
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        shade = self._dev("cover.living_shade")
+        wait.until(lambda x: x.execute_script(self.OPEN_SHADE_JS, shade))
+        panel = wait.until(lambda x: x.execute_script(self.SHADE_PANEL_JS))
+        self.assertEqual(panel["value"], "40% open", panel)
+        self.assertEqual(panel["buttons"], ["Up", "Stop", "Down"], panel)
+        self.assertEqual(panel["slider"], {"now": "40", "min": "0", "label": "Position"}, panel)
+        self._shots("i60-positionable-1920.png")
+        self.call.assert_not_called()
+        # Press three quarters of the way up the track and let go.
+        track = b.find_element("css selector", ".dcp-panel .dcp-slider")
+        h = track.size["height"]
+        ActionChains(b).move_to_element_with_offset(track, 0, -round(h * 0.25)).click_and_hold().release().perform()
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("cover", "set_cover_position", "cover.living_shade"))
+        pos = self.call.call_args.kwargs["extra_data"]["position"]
+        self.assertTrue(72 <= pos <= 78, pos)
+        # The panel shows the chosen position until HA reports back.
+        self.assertEqual(b.execute_script(self.SHADE_PANEL_JS)["value"], "%d%% open" % pos)
+        # The keys step it too (and 0, fully down, is a position).
+        b.execute_script("document.querySelector('.dcp-panel .dcp-slider').focus()")
+        for _ in range(10):
+            b.execute_script("""document.activeElement.dispatchEvent(
+                new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true, cancelable: true}))""")
+        wait.until(lambda x: self.call.call_args.kwargs.get("extra_data") == {"position": 0})
+        # Up / Stop / Down are still there and still work.
+        b.execute_script("""[...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]
+            .find(e => e.textContent.trim() === 'Stop').click()""")
+        wait.until(lambda x: self.call.call_args.args[1] == "stop_cover")
+
+    def test_a_shade_that_cannot_be_positioned_gets_no_slider(self):
+        """#60: a cover without the position feature (supported_features 11,
+        the deck roller shades) keeps Up / Stop / Down only."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.ha.states["cover.living_shade"] = {"state": "closed", "attributes": {"supported_features": 11}}
+        b = self._wide()
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script(self.OPEN_SHADE_JS, self._dev("cover.living_shade")))
+        panel = wait.until(lambda x: x.execute_script(self.SHADE_PANEL_JS))
+        self.assertEqual(panel["value"], "Down", panel)
+        self.assertEqual(panel["buttons"], ["Up", "Stop", "Down"], panel)
+        self.assertIsNone(panel["slider"], panel)
+        self._shots("i60-not-positionable-1920.png")
+        b.execute_script("""[...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]
+            .find(e => e.textContent.trim() === 'Up').click()""")
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("cover", "open_cover", "cover.living_shade"))
+        self.assertNotIn("position", self.call.call_args.kwargs.get("extra_data") or {})
+
+    # Where everything sits: each device's buttons (layer coordinates),
+    # each room name, and any mirrored transform on a name, an icon or
+    # anything above them.
+    VIEW_JS = """
+        const layer = document.querySelector('.dcp-layer').getBoundingClientRect();
+        const flipped = e => { for (; e && e.nodeType === 1; e = e.parentNode) {
+            const t = getComputedStyle(e).transform;
+            if (t && t !== 'none' && parseFloat(t.replace(/^matrix\\(/, '')) < 0) return true; } return false; };
+        const btns = [...document.querySelectorAll('.dcp-layer .dcp-btn[data-device]')]
+          .filter(e => e.style.display !== 'none').map(e => { const r = e.getBoundingClientRect();
+            return {device: e.dataset.device, x: r.left + r.width / 2 - layer.left, y: r.top + r.height / 2 - layer.top,
+                    cx: r.left + r.width / 2, cy: r.top + r.height / 2,
+                    flipped: flipped(e) || flipped(e.querySelector('svg'))}; });
+        const names = [...document.querySelectorAll('.dcp-room-name')].filter(e => !e.hidden).map(e => {
+            const r = e.getBoundingClientRect();
+            return {text: e.textContent, x: r.left + r.width / 2 - layer.left, flipped: flipped(e)}; });
+        return {width: layer.width, btns: btns, names: names,
+                mirrored: document.getElementById('dc-plan').classList.contains('dcp-mirrored'),
+                stored: localStorage.getItem('dc.plan.mirror'),
+                pressed: document.querySelector('.dcp-mirror').getAttribute('aria-pressed')};"""
+    MIRROR_JS = "document.querySelector('.dcp-mirror').click()"
+
+    def test_mirror_flips_the_plan_but_not_its_text_and_taps_hit_the_right_device(self):
+        """#61: Mirror flips the plan left to right on this screen only. Pins
+        and the shade on its window move with the drawing, names and icons
+        stay readable, a tap on a mirrored pin acts on that pin's device, it
+        survives a reload, and the plan itself is untouched."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.ha.states["switch.patio_deck_heaters"] = {"state": "off", "attributes": {}}
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {"supported_features": 11}}
+        rev = store.published().revision
+        b = self._wide()
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        before = b.execute_script(self.VIEW_JS)
+        self.assertFalse(before["mirrored"])
+        self.assertEqual(before["pressed"], "false")
+        self._shots("i61-normal-1920.png")
+        b.execute_script(self.MIRROR_JS)
+        wait.until(lambda x: x.execute_script(self.VIEW_JS)["mirrored"])
+        after = b.execute_script(self.VIEW_JS)
+        self.assertEqual((after["stored"], after["pressed"]), ("1", "true"))
+        self._shots("i61-mirrored-1920.png")
+        # Every device's button lands on the mirror image of where it was
+        # (pins one button's width either way for the layout's nudges; the
+        # shade on its window exactly).
+        w = before["width"]
+        shade = self._dev("cover.living_shade")
+        self.assertEqual(sorted(x["device"] for x in before["btns"]), sorted(x["device"] for x in after["btns"]))
+        for dev in {x["device"] for x in before["btns"]}:
+            was = sorted((round(w - x["x"]), round(x["y"])) for x in before["btns"] if x["device"] == dev)
+            now = sorted((round(x["x"]), round(x["y"])) for x in after["btns"] if x["device"] == dev)
+            tol = 2 if dev == shade else 64
+            for (wx, wy), (nx, ny) in zip(was, now):
+                self.assertLessEqual(abs(wx - nx), tol, (dev, was, now))
+                self.assertLessEqual(abs(wy - ny), tol, (dev, was, now))
+        # Names: swapped sides, never drawn mirrored; nor is any icon.
+        names = lambda v: {n["text"]: n["x"] for n in v["names"]}  # noqa: E731
+        self.assertLess(names(before)["Living"], names(before)["Office"])
+        self.assertGreater(names(after)["Living"], names(after)["Office"])
+        for x in after["names"] + after["btns"]:
+            self.assertFalse(x["flipped"], x)
+        # A tap at the heater's mirrored spot switches the heater, not a neighbour.
+        heater = self._dev("switch.patio_deck_heaters")
+        spot = next(x for x in after["btns"] if x["device"] == heater)
+        b.execute_script(self.CLICK_AT_JS, spot["cx"], spot["cy"])
+        wait.until(lambda x: self.call.call_count == 1)
+        self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_on", "switch.patio_deck_heaters"))
+        # And the shade on its mirrored window opens that shade's panel.
+        spot = min((x for x in after["btns"] if x["device"] == shade), key=lambda x: x["y"])
+        b.execute_script(self.CLICK_AT_JS, spot["cx"], spot["cy"])
+        self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Shade")
+        # Remembered on this screen; off again clears it. The plan never changed.
+        self._open_guest(b)
+        self.assertTrue(b.execute_script(self.VIEW_JS)["mirrored"])
+        b.execute_script(self.MIRROR_JS)
+        wait.until(lambda x: not x.execute_script(self.VIEW_JS)["mirrored"])
+        self.assertIsNone(b.execute_script(self.VIEW_JS)["stored"])
+        self.assertEqual(store.published().revision, rev)
+
     # Every tappable pin on screen: its hit box (the element, or the loose
     # dot's ::before) is at least 48x48 px, and the pin at its own centre and
     # at eight points 23 px out is the pin itself (nothing else covers it).
