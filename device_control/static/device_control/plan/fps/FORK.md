@@ -50,7 +50,9 @@ and that this list and the manifest agree.
 - `js/canvas.js`: only furniture has size handles (and a keyboard size)
   and a rotate knob; device pins are drawn upright at one fixed size by
   `BDHEditor.pinNodes` and save no turn, so the upstream fixture/device
-  resize and rotate are off.
+  resize and rotate are off. A shade bound to a window or door gets a
+  48 px hit circle on the button `BDHEditor.overlayNodes` draws there,
+  which selects the opening (#59).
   After the upstream align snap, dragged furniture calls
   `BDHSnap.hug` so it sits against a wall's inner face, not its centreline.
   Moving a room, item or group follows the pointer on both axes (grid snap

@@ -463,6 +463,15 @@ window.Canvas = (function () {
         stroke: 'transparent', 'stroke-width': 14, class: 'hit item-hit', 'data-opening': String(op.id),
       } });
     }
+    /* BDH: a shade on its window is drawn as a button there (bdh-editor.js
+     * openingShadeNodes); tapping it selects the window, whose panel shows
+     * the shade. The same 48 px circle as a device pin. */
+    if (window.BDHEditor && BDHEditor.openingShadeSpots) {
+      for (const { op, at } of BDHEditor.openingShadeSpots(floor)) {
+        out.push({ tag: 'circle', attrs: { cx: P.X(at[0]), cy: P.Y(at[1]), r: 24 / S.view.zoom, fill: 'transparent',
+          class: 'hit item-hit', 'data-opening': String(op.id) } });
+      }
+    }
     for (const chip of scene.chips || []) {
       out.push({ tag: 'rect', attrs: { x: chip.x, y: chip.y, width: chip.width, height: chip.height,
         transform: chip.rot, fill: 'transparent', class: 'hit room-label-hit', style: 'cursor:move',
