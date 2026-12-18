@@ -7765,11 +7765,16 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(panel["slider"], {"now": "40", "min": "0", "label": "Position"}, panel)
         # bdh-ux: the track's ends are named, outside it (its 96 x 200 touch
         # area is the light's), and the legend says what the slider does.
+        # This plan is wide and shallow: the panel stays on it, the track
+        # giving up height (never under 120) rather than running off.
         ends = b.execute_script(self.SLIDER_ENDS_JS)
         self.assertEqual([e["text"] for e in ends["ends"]], ["Fully open", "Closed"], ends)
         self.assertLessEqual(ends["ends"][0]["bottom"], ends["track"]["top"] + 0.5, ends)
         self.assertGreaterEqual(ends["ends"][1]["top"], ends["track"]["bottom"] - 0.5, ends)
-        self.assertEqual((round(ends["track"]["width"]), round(ends["track"]["height"])), (96, 200), ends)
+        self.assertEqual(round(ends["track"]["width"]), 96, ends)
+        self.assertTrue(120 <= round(ends["track"]["height"]) <= 200, ends)
+        self.assertGreaterEqual(ends["panel"]["top"], ends["stage"]["top"] - 0.5, ends)
+        self.assertLessEqual(ends["panel"]["bottom"], ends["stage"]["bottom"] + 0.5, ends)
         self.assertEqual(b.execute_script(self.LEGEND_SLIDER_JS), "Drag the slider to set how far the shade opens.")
         self._shots("i60-positionable-1920.png")
         self.call.assert_not_called()
@@ -7820,7 +7825,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
     SLIDER_ENDS_JS = """
         const p = document.querySelector('.dcp-panel'), r = (e) => e.getBoundingClientRect().toJSON();
         return {ends: [...p.querySelectorAll('.dcp-slider-end')].map(e => Object.assign(r(e), {text: e.textContent.trim()})),
-                track: r(p.querySelector('.dcp-slider'))};"""
+                track: r(p.querySelector('.dcp-slider')), panel: r(p), stage: r(p.parentNode)};"""
     # The legend's slider line, if it is shown.
     LEGEND_SLIDER_JS = """
         const e = document.querySelector('.dcp-legend-slider');
@@ -7906,6 +7911,10 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         self.assertIn("Shade: not responding right now", toast)
         panel = wait.until(lambda x: (lambda p: p if p and p["value"] == "40% open" else None)(x.execute_script(self.SHADE_PANEL_JS)))
         self.assertEqual(panel["slider"]["now"], "40", panel)
+        # The rebuilt panel is fitted again: it stays on this short plan.
+        ends = b.execute_script(self.SLIDER_ENDS_JS)
+        self.assertLessEqual(ends["panel"]["bottom"], ends["stage"]["bottom"] + 0.5, ends)
+        self.assertTrue(120 <= round(ends["track"]["height"]) <= 200, ends)
         self._shots("r4-refused-position-1920.png")
 
     # Where everything sits: each device's buttons (layer coordinates),

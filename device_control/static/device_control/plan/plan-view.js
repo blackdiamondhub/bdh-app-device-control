@@ -982,7 +982,8 @@ function mount(root) {
         // A slider under a finger stays mounted: rebuilding the panel would
         // drop the track holding the pointer, and the drag would end with no
         // command. The panel is rebuilt when the finger lifts (act repaints).
-        if (openPanel && !(held && openPanel.el.contains(held))) fillPanel();
+        // A rebuilt panel is placed (and its slider fitted) again.
+        if (openPanel && !(held && openPanel.el.contains(held))) { fillPanel(); placePanel(); }
     }
     var held = null;          // the panel slider being dragged, if any
 
@@ -1154,6 +1155,15 @@ function mount(root) {
     function placePanel() {
         var p = openPanel.el, b = openPanel.anchor;
         var host = p.parentNode.getBoundingClientRect(), br = b.getBoundingClientRect();
+        // A short plan (a wide, shallow house) can't fit a slider panel's
+        // full height: the slider gives up height (never under 120 px)
+        // rather than the panel running off the plan.
+        var track = p.querySelector('.dcp-slider');
+        if (track && track !== held && p.parentNode === ui.stage) {
+            track.style.height = '';
+            var over = p.offsetHeight - (host.height - 16);
+            if (over > 0) track.style.height = Math.max(120, track.offsetHeight - over) + 'px';
+        }
         var pw = p.offsetWidth, ph = p.offsetHeight, gap = 16;
         var bx = br.left - host.left + br.width / 2, by = br.top - host.top + br.height / 2;
         var arrow = p.querySelector('.dcp-panel-arrow');
