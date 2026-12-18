@@ -197,7 +197,14 @@ class IconGuessTests(TestCase):
             ("Track", "", "light.t", "track"),
             ("Under-cabinet", "", "light.u", "strip"),
             ("Under cabinet lights", "", "light.u2", "strip"),
-            ("Stair steps", "", "light.s", "strip"),
+            ("Stair steps", "", "light.s", "stair"),
+            ("Stair", "", "light.s1", "stair"),
+            ("Basement stairs", "", "light.s2", "stair"),
+            ("Tread lights", "", "light.s3", "stair"),
+            ("Step lights", "", "light.s4", "stair"),
+            ("Shelf strip", "", "light.s5", "strip"),
+            ("Lights", "stairs", "light.s6", "stair"),
+            ("Stairwell", "", "light.s7", "ceiling"),    # whole words only
             ("Reading lamp", "", "light.l", "lamp"),
             ("Fireplace embers", "", "light.f", "fireplace"),
             ("Porch", "", "light.p", "flood"),
@@ -220,6 +227,35 @@ class IconGuessTests(TestCase):
             self.assertIn(icon, schema.ICONS)
         for eid in ("light.a", "switch.a", "cover.a", "fan.a"):
             self.assertIn(schema.guess_icon("x", "", eid), schema.ICONS)
+
+    def test_the_stair_tread_light_comes_before_the_strip(self):
+        """#69: "step" was a strip word; the stair tread light has it now,
+        and its rule runs first. The picker shows it after the strip as
+        "Stair tread", as a light."""
+        names = [icon for icon, _w in schema.ICON_KEYWORDS]
+        self.assertLess(names.index("stair"), names.index("strip"))
+        self.assertNotIn("step", dict(schema.ICON_KEYWORDS)["strip"])
+        self.assertEqual(set(dict(schema.ICON_KEYWORDS)["stair"]), {"stair", "stairs", "tread", "step"})
+        self.assertEqual(schema.ICONS[schema.ICONS.index("strip") + 1], "stair")
+        ed = self._ed_src()
+        self.assertIn("stair: 'Stair tread'", ed)
+        lights = re.findall(r"'([a-z_]+)'", re.search(r"const LIGHT_ICONS = \[(.*?)\];", ed, re.S).group(1))
+        self.assertEqual(lights[lights.index("strip") + 1], "stair")
+
+    def _ed_src(self):
+        p = os.path.join(os.path.dirname(__file__), "static", "device_control", "plan", "fps", "js", "bdh-editor.js")
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_device_keeps_the_icon_it_was_saved_with(self):
+        """#69: a light saved with the strip icon (named "Step lights" before
+        "step" moved to the stair tread) keeps it: guests get the stored icon."""
+        p = Doc()
+        doc = p.build()
+        device_by(doc, p.dev["light"]).update(label="Step lights", icon="strip")
+        schema.validate(doc)
+        got = plan_views._guest_doc(doc, 1)
+        self.assertEqual(next(d for d in got["devices"] if d["id"] == p.dev["light"])["icon"], "strip")
 
 class ValidatorTests(TestCase):
     def setUp(self):
@@ -251,6 +287,35 @@ class ValidatorTests(TestCase):
     def test_unknown_field_rejected(self):
         self.doc["devices"][0]["onclick"] = "x"
         self.assertInvalid(self.doc, "$.devices[0].onclick")
+
+    def test_a_shade_button_moved_off_its_window(self):
+        """#67: a window's shade button can sit off the window: shade_offset,
+        whole inches from the window's middle. Optional (old plans have
+        none); only on a window with a shade; x and y only, integers."""
+        op = next(o for o in self.doc["openings"] if o["id"] == self.p.window)
+        i = self.doc["openings"].index(op)
+        op["shade_offset"] = {"x": 18, "y": -24}
+        schema.validate(self.doc)
+        op["shade_offset"] = None
+        schema.validate(self.doc)
+        for bad, where in (({"x": 1.5, "y": 0}, ".shade_offset.x"), ({"x": 1}, ".shade_offset.y"),
+                           ({"x": 1, "y": 2, "z": 3}, ".shade_offset.z"), ([1, 2], ".shade_offset")):
+            with self.subTest(bad=bad):
+                op["shade_offset"] = bad
+                self.assertInvalid(copy.deepcopy(self.doc), "$.openings[%d]%s" % (i, where))
+        op["shade_offset"] = {"x": 18, "y": 0}
+        op["device"] = None
+        self.assertInvalid(self.doc, "$.openings[%d].shade_offset" % i)
+
+    def test_guests_get_a_moved_shade_button_only_with_its_shade(self):
+        op = next(o for o in self.doc["openings"] if o["id"] == self.p.window)
+        op["shade_offset"] = {"x": 18, "y": -24}
+        got = next(o for o in plan_views._guest_doc(self.doc, 1)["openings"] if o["id"] == self.p.window)
+        self.assertEqual(got["shade_offset"], {"x": 18, "y": -24})
+        device_by(self.doc, self.p.dev["shade"])["hidden"] = True
+        got = next(o for o in plan_views._guest_doc(self.doc, 1)["openings"] if o["id"] == self.p.window)
+        self.assertIsNone(got["device"])
+        self.assertNotIn("shade_offset", got)
 
     def test_hidden_and_more_controls_rejected(self):
         self.doc["devices"][1]["in_more_controls"] = True
@@ -6892,6 +6957,207 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self._shot("i59-controls-1920.png")
         self._assert_same_buttons(editor, guest)
 
+    # ---- #67: drag a window's shade button ----
+
+    SHADE_BTN_JS = """
+        const g = document.querySelector('g[data-bdh-device][data-bdh-opening="' + arguments[0] + '"]');
+        if (!g) return null;
+        const q = g.getBoundingClientRect(), sh = (Store.floor().openings.find((o) => String(o.id) === arguments[0]).bdh || {}).shade;
+        return {x: q.left + q.width / 2, y: q.top + q.height / 2, at: g.dataset.bdhAt.split(',').map(Number),
+                leader: !!document.querySelector('line[data-bdh-leader="' + arguments[0] + '"]'),
+                shadeAt: sh && sh.at ? sh.at : null,
+                back: !!document.querySelector('#inspector [data-shade-back]')};"""
+
+    def _draft_opening(self, oid):
+        return next(o for o in store.ensure_draft().doc["openings"] if o["id"] == oid)
+
+    def test_a_shade_button_drags_off_its_window_and_back(self):
+        """#67: a window's shade button drags like a pin. It stays where it
+        was dropped through save and reload, with a thin line back to the
+        window, and Controls (the Preview) draws it at the same spot with the
+        same line. It travels with the window when the room moves. A tap
+        still only selects the window; "Put back on window" returns it."""
+        b = self.browser
+        doc = self._deck_doc()
+        states = [{"entity_id": e, "state": s["state"], "attributes": dict(s["attributes"], friendly_name=e.split(".")[1])}
+                  for e, s in self.DECK_HA.items()]
+        p = patch("device_control.plan_views.get_entity_states", side_effect=FakeHA(self.DECK_HA))
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, states, 1920, 1080)
+        left = next(d["id"] for d in doc["devices"] if d["entity_id"] == "cover.deck_left")
+        oid = next(o["id"] for o in doc["openings"] if o["device"] == left)
+        r0 = self._until("return (" + "() => {" + self.SHADE_BTN_JS + "})();", oid, msg="no shade button")
+        self.assertFalse(r0["leader"])
+        self.assertIsNone(r0["shadeAt"])
+        # Drag it up and to the right.
+        self._drag(r0, [(60, 0), (0, -80)])
+        r1 = b.execute_script(self.SHADE_BTN_JS, oid)
+        self.assertEqual(b.execute_script("return Store.S.selection"), {"kind": "opening", "id": oid})
+        self.assertAlmostEqual(r1["x"] - r0["x"], 60, delta=8)
+        self.assertAlmostEqual(r1["y"] - r0["y"], -80, delta=8)
+        self.assertTrue(r1["leader"], "no line back to the window")
+        self.assertTrue(r1["back"], "no Put back on window in the window's panel")
+        self._settled()
+        off = self._draft_opening(oid).get("shade_offset")
+        self.assertTrue(off and off["x"] > 0 and off["y"] < 0, off)
+        # Reload: the same spot, the same line.
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        r2 = self._until("return (" + "() => {" + self.SHADE_BTN_JS + "})();", oid, msg="no shade button after reload")
+        self.assertEqual(r2["at"], r1["at"])
+        self.assertTrue(r2["leader"])
+        b.execute_script("Store.select('opening', arguments[0])", oid)
+        self._settled()
+        self._shot("i67-editor-moved-1920.png")
+        b.execute_script("Store.select(null)")
+        self._settled()
+        editor = b.execute_script(self.EDITOR_BUTTONS_JS)
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 7, timeout=15, msg="the preview never drew the deck")
+        guest = b.execute_script(self.GUEST_BUTTONS_JS)
+        self._assert_same_buttons(editor, guest)
+        self.assertTrue(b.execute_script(
+            "return !!document.querySelector('.pvwrap .dcp-leader[data-opening=\"' + arguments[0] + '\"]')", oid),
+            "Controls draws no line back to the window")
+        self._shot("i67-controls-moved-1920.png")
+        b.execute_script("document.getElementById('bdhModeEdit').click()")
+        self._until("return !document.querySelector('.pvwrap .dcp');")
+        # The room (the whole floor) moves 2 ft right: the button goes with it.
+        moved = store.ensure_draft().doc
+        for v in moved["vertices"]:
+            v["x"] += 24
+        self._write_draft(moved)
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        r3 = self._until("return (" + "() => {" + self.SHADE_BTN_JS + "})();", oid)
+        self.assertEqual(r3["at"], [r2["at"][0] + 24, r2["at"][1]])
+        self.assertEqual(self._draft_opening(oid)["shade_offset"], off)
+        # A tap selects the window and moves nothing.
+        b.execute_script("Store.select(null)")
+        self._settled()
+        self._mouse("mouseMoved", r3["x"], r3["y"], 0)
+        self._click(r3["x"], r3["y"])
+        self._until("const s = Store.S.selection; return s && s.kind === 'opening' && s.id === arguments[0];", oid,
+                    msg="a tap on the moved button didn't select its window")
+        r4 = b.execute_script(self.SHADE_BTN_JS, oid)
+        self.assertEqual(r4["at"], r3["at"])
+        self.assertTrue(r4["back"])
+        # Put back on window: no offset, no line, the button on the window.
+        b.execute_script("document.querySelector('#inspector [data-shade-back]').click()")
+        r5 = self._until("const r = (" + "() => {" + self.SHADE_BTN_JS + "})(); return r && !r.leader && r;", oid,
+                         msg="Put back on window left the line")
+        self.assertIsNone(r5["shadeAt"])
+        self.assertFalse(r5["back"], "Put back on window is still offered")
+        self.assertEqual(r5["at"], [r0["at"][0] + 24, r0["at"][1]])
+        self._settled()
+        self.assertNotIn("shade_offset", self._draft_opening(oid))
+
+    # ---- #69: the stair tread light ----
+
+    def test_the_stair_tread_light_draws_in_the_editor_and_controls(self):
+        """#69: "Stair tread" is a light icon. The editor and Controls both
+        draw its glyph (round light button, the same on/off treatment as the
+        strip beside it)."""
+        b = self.browser
+        ents = [("light.stair_on", 4, 6, "stair"), ("light.stair_off", 9, 6, "stair"),
+                ("light.strip_on", 15, 6, "strip"), ("light.strip_off", 20, 6, "strip")]
+        doc = self.rooms_doc([("Stairs", 0, 0, 24, 12)], pins=[(e, x, y) for e, x, y, _i in ents])
+        for d in doc["devices"]:
+            d["icon"] = next(i for e, _x, _y, i in ents if e == d["entity_id"])
+        ha = {e: (on() if e.endswith("_on") else {"state": "off", "attributes": {}}) for e, *_r in ents}
+        states = [{"entity_id": e, "state": s["state"], "attributes": dict(s["attributes"], friendly_name=e.split(".")[1])}
+                  for e, s in ha.items()]
+        p = patch("device_control.plan_views.get_entity_states", side_effect=FakeHA(ha))
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, states, 1920, 1080)
+        editor = self._until("const x = (" + "() => {" + self.EDITOR_BUTTONS_JS + "})(); return x.length >= 4 && x;",
+                             msg="the editor never drew the lights")
+        stair = b.execute_script(
+            "const t = document.createElement('div'); t.innerHTML = BDHPlanIcons.svg('stair', ''); return t.firstChild.innerHTML;")
+        self.assertIn("M14 11.5V19h8", stair)   # the stair glyph, not the 'switch' fallback
+        ids = {d["entity_id"]: d["id"] for d in doc["devices"]}
+        for e, *_r, icon in ents:
+            got = next(x for x in editor if x["device"] == ids[e])
+            self.assertEqual(got["glyph"] == stair, icon == "stair", (e, got))
+        self._shot("i69-editor-1920.png")
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, 4, timeout=15, msg="the preview never drew the lights")
+        guest = b.execute_script(self.GUEST_BUTTONS_JS)
+        self._assert_same_buttons(editor, guest)
+        look = b.execute_script("""
+            return [...document.querySelectorAll('.pvwrap .dcp-layer .dcp-btn[data-device]')].map((x) => ({
+              device: x.dataset.device, round: x.classList.contains('round'), on: x.classList.contains('on')}));""")
+        for e, *_r, icon in ents:
+            got = next(x for x in look if x["device"] == ids[e])
+            self.assertTrue(got["round"], (e, got))
+            self.assertEqual(got["on"], e.endswith("_on"), (e, got))
+        self._shot("i69-controls-1920.png")
+
+    # ---- #68: the on-screen keyboard and the link dialog ----
+
+    PICKER_JS = """
+        const m = document.querySelector('.xmodal'), kb = document.querySelector('.hub-kb');
+        if (!m) return null;
+        const r = (e) => { if (!e) return null; const q = e.getBoundingClientRect(); return [q.top, q.bottom]; };
+        const inp = m.querySelector('.xsearch input'), row = m.querySelector('.list > :not(.note)');
+        return {input: r(inp), row: r(row), modal: r(m), focused: document.activeElement === inp,
+                kb: kb && kb.offsetParent !== null && getComputedStyle(kb).visibility !== 'hidden' ? r(kb) : null,
+                kbh: getComputedStyle(document.documentElement).getPropertyValue('--hub-kb-h').trim(),
+                nav: document.querySelector('nav, .topbar, #bdhTop') ? r(document.querySelector('nav, .topbar, #bdhTop'))[1] : 62};"""
+
+    def test_the_keyboard_never_covers_the_link_dialog(self):
+        """#68: on the wall display the kiosk never resizes the page for a
+        keyboard (it's full screen, so Android ignores adjustResize); the
+        keyboard is the hub's own, drawn over the bottom of the page. The
+        shade picker sat under it, the search field and its results hidden.
+        With the keyboard up, the field and at least the first result sit
+        between the top bar and the keyboard."""
+        b = self.browser
+        doc = self._deck_doc()
+        states = [{"entity_id": e, "state": s["state"], "attributes": dict(s["attributes"], friendly_name=e.split(".")[1])}
+                  for e, s in self.DECK_HA.items()]
+        p = patch("device_control.plan_views.get_entity_states", side_effect=FakeHA(self.DECK_HA))
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, states, 1920, 1080)
+        # The kiosk turns the hub keyboard on; a desktop test does it the
+        # same way the SDK lets a browser try it.
+        b.execute_script("localStorage.setItem('hub-kb', 'on')")
+        self.addCleanup(lambda: b.execute_script("try { localStorage.removeItem('hub-kb') } catch (e) {}"))
+        self.open_editor(1920, 1080)
+        self._wait_project()
+        self._settled()
+        left = next(d["id"] for d in doc["devices"] if d["entity_id"] == "cover.deck_left")
+        oid = next(o["id"] for o in doc["openings"] if o["device"] == left)
+        b.execute_script("Store.select('opening', arguments[0])", oid)
+        self._until("return [...document.querySelectorAll('#inspector button')].some((x) => x.textContent.trim() === 'Change');")
+        b.execute_script("[...document.querySelectorAll('#inspector button')].find((x) => x.textContent.trim() === 'Change').click()")
+        got = self._until("const r = (" + "() => {" + self.PICKER_JS + "})(); return r && r.row && r;",
+                          msg="the picker never listed a shade")
+        if not got["kb"]:
+            # A real tap on the field (as on the wall) brings the keyboard up.
+            mid = (got["input"][0] + got["input"][1]) / 2
+            x = b.execute_script("const q = document.querySelector('.xmodal .xsearch input').getBoundingClientRect();"
+                                 " return q.left + q.width / 2;")
+            self._click(x, mid)
+        got = self._until("const r = (" + "() => {" + self.PICKER_JS + "})(); return r && r.kb && r.row && r;",
+                          msg="the hub keyboard never came up for the picker's search field")
+        time.sleep(0.4)   # the dialog's move up has finished
+        got = b.execute_script(self.PICKER_JS)
+        self.assertTrue(got["kbh"] and got["kbh"] != "0px", got)
+        kb_top = got["kb"][0]
+        self.assertGreater(kb_top, 300, got)          # a real keyboard, not the whole screen
+        for what in ("input", "row"):
+            top, bottom = got[what]
+            self.assertGreaterEqual(top, got["nav"] - 1, "%s is under the top bar: %r" % (what, got))
+            self.assertLessEqual(bottom, kb_top + 1, "%s is under the keyboard: %r" % (what, got))
+        self.assertLessEqual(got["modal"][1], kb_top + 1, got)
+        self._shot("i68-picker-keyboard-1920.png")
+
     def test_the_editor_and_controls_drift_check_catches_a_missing_shade(self):
         """The check above fails when either view leaves a shade out."""
         a = {"device": "d1", "at": [10, 10], "glyph": "<path/>"}
@@ -7998,6 +8264,67 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         wait.until(lambda x: not x.execute_script(self.VIEW_JS)["mirrored"])
         self.assertIsNone(b.execute_script(self.VIEW_JS)["stored"])
         self.assertEqual(store.published().revision, rev)
+
+    # The shade's line back to its window, in screen px: each end, from the
+    # SVG's own transform (so Mirror's flip is in it).
+    LEADER_JS = """
+        const l = document.querySelector('.dcp-leader[data-opening="' + arguments[0] + '"]');
+        if (!l) return null;
+        const m = l.getScreenCTM(), p = (x, y) => { const q = new DOMPoint(x, y).matrixTransform(m); return [q.x, q.y]; };
+        const g = (k) => l[k].baseVal.value;
+        const s = getComputedStyle(l);
+        return {window: p(g('x1'), g('y1')), button: p(g('x2'), g('y2')), events: s.pointerEvents, width: s.strokeWidth};"""
+
+    def test_a_moved_shade_button_draws_where_the_editor_put_it_with_a_line_to_its_window(self):
+        """#67: a shade button the editor moved off its window draws at that
+        spot in Controls, with a thin line back to the window's middle that
+        never takes a tap. Mirror flips it with the pins. A tap on the button
+        opens the shade."""
+        import math
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {"supported_features": 11}}
+        shade = self._dev("cover.living_shade")
+        op = next(o for o in self.doc["openings"] if o["device"] == shade)
+        b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
+        self._open_guest(b)
+        spot = lambda: b.execute_script(  # noqa: E731
+            "const l = document.querySelector('.dcp-layer').getBoundingClientRect();"
+            " return [...document.querySelectorAll('.dcp-layer .dcp-btn[data-device=\"' + arguments[0] + '\"]')]"
+            ".filter(e => e.style.display !== 'none').map(e => { const r = e.getBoundingClientRect();"
+            " return [r.left + r.width / 2, r.top + r.height / 2]; });", shade)
+        before = spot()
+        self.assertIsNone(b.execute_script(self.LEADER_JS, op["id"]))
+        doc = json.loads(json.dumps(self.doc))
+        next(o for o in doc["openings"] if o["id"] == op["id"])["shade_offset"] = {"x": 48, "y": 60}
+        self._republish(doc)
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        for mirrored in (False, True):
+            if mirrored:
+                b.execute_script(self.MIRROR_JS)
+                wait.until(lambda x: x.execute_script(self.VIEW_JS)["mirrored"])
+            ln = wait.until(lambda x: x.execute_script(self.LEADER_JS, op["id"]))
+            self.assertEqual(ln["events"], "none", ln)
+            self.assertLessEqual(float(ln["width"].rstrip("px")), 2, ln)
+            # The line runs from the window to one of the shade's buttons, and
+            # that button is the window's: it moved down and to the right (left
+            # when mirrored) of where it was.
+            now = spot()
+            hit = min(now, key=lambda c: math.hypot(c[0] - ln["button"][0], c[1] - ln["button"][1]))
+            self.assertLess(math.hypot(hit[0] - ln["button"][0], hit[1] - ln["button"][1]), 2, (ln, now))
+            self.assertGreater(ln["button"][1], ln["window"][1] + 10, ln)
+            if mirrored:
+                self.assertLess(ln["button"][0], ln["window"][0] - 10, ln)
+            else:
+                self.assertGreater(ln["button"][0], ln["window"][0] + 10, ln)
+                self.assertNotIn([round(hit[0]), round(hit[1])], [[round(x), round(y)] for x, y in before])
+            self._shots("i67-controls%s-1920.png" % ("-mirrored" if mirrored else ""))
+            # A tap on the moved button opens the shade.
+            b.execute_script(self.CLICK_AT_JS, hit[0], hit[1])
+            self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Shade")
+            b.execute_script("document.querySelector('.dcp-stage').click()")
+            wait.until(lambda x: not x.execute_script(self.PANEL_NAME_JS))
 
     # Every tappable pin on screen: its hit box (the element, or the loose
     # dot's ::before) is at least 48x48 px, and the pin at its own centre and

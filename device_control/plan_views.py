@@ -442,7 +442,9 @@ def _guest_doc(doc, revision):
         "vertices": doc["vertices"],
         "edges": doc["edges"],
         "rooms": doc["rooms"],
-        "openings": [{**o, "device": o["device"] if o["device"] in devices else None}
+        # A shade guests don't get leaves no moved-button offset behind.
+        "openings": [{**{k: v for k, v in o.items() if k != "shade_offset" or o["device"] in devices},
+                      "device": o["device"] if o["device"] in devices else None}
                      for o in doc["openings"]],
         "furniture": doc["furniture"],
         "devices": [{k: d[k] for k in ("id", "label", "icon", "kind", "floor", "counts_as",

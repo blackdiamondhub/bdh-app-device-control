@@ -437,6 +437,7 @@ function mount(root) {
             xs.push(f.x - r, f.x + r); ys.push(f.y - r, f.y + r);
         });
         plan.pins.forEach(function (p) { if (p.floor === floorId) { xs.push(p.x); ys.push(p.y); } });
+        shadeSpots().forEach(function (p) { xs.push(p.x); ys.push(p.y); });   // a shade button moved off its window
         if (!xs.length) { xs = [0, 100]; ys = [0, 100]; }
         var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
         var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
@@ -484,6 +485,17 @@ function mount(root) {
         });
 
         openings.forEach(function (o) { drawOpening(gOpen, o, V[E[o.edge].v1], V[E[o.edge].v2]); });
+
+        // A shade's button moved off its window (#67): a thin line back to
+        // the window's middle. In the flipped group, so Mirror flips it too.
+        var gLead = svg('g', { 'class': 'dcp-leaders' }, flip);
+        openings.forEach(function (o) {
+            var so = o.shade_offset;
+            if (!o.device || !devById[o.device] || !so || (!so.x && !so.y)) return;
+            var a = V[E[o.edge].v1], b = V[E[o.edge].v2], len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+            var mx = a.x + ((b.x - a.x) * o.offset) / len, my = a.y + ((b.y - a.y) * o.offset) / len;
+            svg('line', { x1: mx, y1: my, x2: mx + so.x, y2: my + so.y, 'class': 'dcp-leader', 'data-opening': o.id }, gLead);
+        });
     }
 
     // A point inside the polygon, near its centre, for the room name.
@@ -632,14 +644,16 @@ function mount(root) {
     // ── device buttons ─────────────────────────────────────────────────
 
     function shadeSpots() {
-        // Shades bound to a window or door sit in its middle.
+        // Shades bound to a window or door sit in its middle, or where the
+        // admin dragged the button to (shade_offset, inches from the middle).
         var V = verticesById(), E = {}, out = [];
         plan.edges.forEach(function (e) { E[e.id] = e; });
         plan.openings.forEach(function (o) {
             var e = E[o.edge];
             if (!o.device || !e || e.floor !== floorId) return;
             var a = V[e.v1], b = V[e.v2], len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-            out.push({ device: o.device, x: a.x + ((b.x - a.x) * o.offset) / len, y: a.y + ((b.y - a.y) * o.offset) / len });
+            var so = o.shade_offset || { x: 0, y: 0 };
+            out.push({ device: o.device, x: a.x + ((b.x - a.x) * o.offset) / len + so.x, y: a.y + ((b.y - a.y) * o.offset) / len + so.y });
         });
         return out;
     }

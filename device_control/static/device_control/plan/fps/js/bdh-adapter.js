@@ -95,12 +95,12 @@ window.BDHAdapter = (function () {
   // BDH icon -> FPS fixture type (so the editor draws something close).
   const ICON_FIXTURE = {
     ceiling: 'spot', pendant: 'pendant', chandelier: 'chandelier', chandelier_ring: 'chandelier', sconce: 'wall_washer', track: 'linear',
-    strip: 'strip', lamp: 'floor_lamp', fireplace: 'spot', flood: 'flood', switch: 'spot',
+    strip: 'strip', stair: 'wall_washer', lamp: 'floor_lamp', fireplace: 'spot', flood: 'flood', switch: 'spot',
   };
   const KIND_TYPE = { fan: 'device.fan', heater: 'device.heater', shade: 'device.blind', switch: 'device.wall_switch' };
   const DEVICE_KINDS = ['light', 'shade', 'fan', 'heater', 'switch'];
   // The fixed icon set (schema.ICONS; test_plan checks they match).
-  const ICON_NAMES = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood',
+  const ICON_NAMES = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'stair', 'lamp', 'fireplace', 'flood',
     'shade', 'fan', 'heater', 'switch'];
 
   // Opening kinds.
@@ -393,6 +393,8 @@ window.BDHAdapter = (function () {
           at, w, h: o.kind === 'window' ? 4 : 6.75, bdh: { kind: o.kind, shade: null } };
         const shade = o.device && devById.get(o.device);
         if (shade) op.bdh.shade = Object.assign(deviceFields(shade), { entity_id: shade.entity_id, label: shade.label });
+        // A shade button moved off its window: feet from the window's middle.
+        if (shade && o.shade_offset) op.bdh.shade.at = [ft(o.shade_offset.x), ft(o.shade_offset.y)];
         if (o.kind !== 'window' && o.kind !== 'opening') {
           // swing: BDH side of v1->v2 ("left" is (dy, -dx) on screen) vs the room's inside.
           const side = o.swing === 'left' ? [uy, -ux] : [-uy, ux];
@@ -714,6 +716,12 @@ window.BDHAdapter = (function () {
             byDevice.set(did, shadeDev);   // a pin for the same shade joins it
             o.device = did;
           }
+          // The shade's button moved off the window (#67): inches from the
+          // window's middle, so it travels with the window.
+          const sa = sh && Array.isArray(sh.at) ? sh.at.map((v) => Math.round((Number(v) || 0) * IN)) : null;
+          if (o.device && sa && (sa[0] || sa[1])) o.shade_offset = { x: sa[0], y: sa[1] };
+        } else if (old && old.shade_offset && o.device && o.device === old.device) {
+          o.shade_offset = old.shade_offset;
         }
         if ((kind === 'window' || kind === 'opening') && old && old.kind === kind) {
           // Nothing in the editor sets these for a window: keep them as saved.

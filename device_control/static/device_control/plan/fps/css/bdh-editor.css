@@ -198,7 +198,11 @@ button.li { cursor: pointer; }
 
 /* ---------- modals ---------- */
 .xscrim { position: fixed; inset: var(--xnav-h) 0 0 0; background: rgba(5,8,12,.62); z-index: 40; }
-.xmodal { position: fixed; left: 50%; top: calc(50% + 31px); transform: translate(-50%, -50%); width: min(780px, calc(100vw - 32px)); max-height: calc(100vh - 100px); overflow-y: auto; background: var(--card); border: 1px solid #3b4b63; border-radius: 20px; padding: 24px 28px; z-index: 41; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.6); box-sizing: border-box; }
+.xmodal { position: fixed; left: 50%; top: calc(50% + 31px - var(--hub-kb-h, 0px) / 2); transform: translate(-50%, -50%); width: min(780px, calc(100vw - 32px)); max-height: calc(100vh - 100px - var(--hub-kb-h, 0px)); overflow-y: auto; background: var(--card); border: 1px solid #3b4b63; border-radius: 20px; padding: 24px 28px; z-index: 41; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.6); box-sizing: border-box; }
+/* The on-screen keyboard (bdh_sdk keyboard.js, a fixed panel at the bottom) sets --hub-kb-h while it is open:
+   the dialog fits in the space above it, and its list shrinks and scrolls, so the search field and the first
+   results stay in view (#68). The kiosk is full screen, so the page itself never gets shorter. */
+.xmodal .list { min-height: 0; flex-shrink: 1; }
 .xmodal h3 { margin: 0; font-size: 26px; font-weight: normal; display: flex; align-items: center; gap: 12px; }
 .xmodal h3 .ib { margin-left: auto; }
 .chk { display: flex; gap: 12px; align-items: center; border-radius: 12px; background: #0f1622; padding: 12px 14px; font-size: 16.5px; line-height: 1.4; }
