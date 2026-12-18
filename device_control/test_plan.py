@@ -7735,11 +7735,11 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         self.assertTrue(72 <= pos <= 78, pos)
         # The panel shows the chosen position until HA reports back.
         self.assertEqual(b.execute_script(self.SHADE_PANEL_JS)["value"], "%d%% open" % pos)
-        # The keys step it too (and 0, fully down, is a position).
-        b.execute_script("document.querySelector('.dcp-panel .dcp-slider').focus()")
+        # The keys step it too (and 0, fully down, is a position). Each step
+        # redraws the panel (as the light's does), so focus the new slider.
         for _ in range(10):
-            b.execute_script("""document.activeElement.dispatchEvent(
-                new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true, cancelable: true}))""")
+            b.execute_script("""const s = document.querySelector('.dcp-panel .dcp-slider'); s.focus();
+                s.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true, cancelable: true}))""")
         wait.until(lambda x: self.call.call_args.kwargs.get("extra_data") == {"position": 0})
         # Up / Stop / Down are still there and still work.
         b.execute_script("""[...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]
