@@ -6945,7 +6945,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
                     return x ? x.getBoundingClientRect().left : null; };
                 return {toggles: document.querySelectorAll('.dcp-mirror, .dcp-viewopts').length,
                         mirrored: r.classList.contains('dcp-mirrored'),
-                        flip: r.querySelectorAll('.dcp-flip').length,
+                        flip: r.querySelectorAll('.dcp-flip[transform]').length,
                         great: at('great'), den: at('den'),
                         stored: localStorage.getItem('dc.plan.mirror')};""")
             self.assertEqual(got["toggles"], 0, "the preview shows a Mirror toggle (stored=%r)" % stored)
