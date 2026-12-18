@@ -7055,6 +7055,49 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self._settled()
         self.assertNotIn("shade_offset", self._draft_opening(oid))
 
+    def test_a_shade_button_drags_by_touch_once_its_window_is_selected(self):
+        """Reviewer on #67: on a touch screen (the wall display) a drag on a
+        selected window's shade button panned the plan instead, so the
+        button could only be moved with a mouse. Tap to select the window,
+        then drag the button: it moves, like a pin's."""
+        b = self.browser
+        doc = self._deck_doc()
+        states = [{"entity_id": e, "state": s["state"], "attributes": dict(s["attributes"], friendly_name=e.split(".")[1])}
+                  for e, s in self.DECK_HA.items()]
+        p = patch("device_control.plan_views.get_entity_states", side_effect=FakeHA(self.DECK_HA))
+        p.start()
+        self.addCleanup(p.stop)
+        b.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        self.addCleanup(lambda: b.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False}))
+        self._open_with_ha(doc, states, 1920, 1080)
+        left = next(d["id"] for d in doc["devices"] if d["entity_id"] == "cover.deck_left")
+        oid = next(o["id"] for o in doc["openings"] if o["device"] == left)
+        r0 = self._until("return (" + "() => {" + self.SHADE_BTN_JS + "})();", oid, msg="no shade button")
+        b.execute_script("Store.select(null)")
+        self._settled()
+        # A tap selects the window and moves nothing.
+        self._touch("touchStart", [(0, (r0["x"], r0["y"]))])
+        self._touch("touchEnd", [])
+        self._until("const s = Store.S.selection; return s && s.kind === 'opening' && s.id === arguments[0];", oid,
+                    msg="a tap on the shade button didn't select its window")
+        time.sleep(0.5)   # not a double tap
+        self.assertEqual(b.execute_script(self.SHADE_BTN_JS, oid)["at"], r0["at"])
+        # Now a finger drag moves the button, not the plan.
+        x, y = r0["x"], r0["y"]
+        self._touch("touchStart", [(0, (x, y))])
+        for k in range(1, 11):
+            self._touch("touchMove", [(0, (x + 6 * k, y - 8 * k))])
+            time.sleep(0.02)
+        self._touch("touchEnd", [])
+        self._settled()
+        r1 = b.execute_script(self.SHADE_BTN_JS, oid)
+        self.assertNotEqual(r1["at"], r0["at"], "the finger panned the plan instead of moving the button")
+        self.assertTrue(r1["at"][0] > r0["at"][0] and r1["at"][1] < r0["at"][1], (r0, r1))
+        self.assertTrue(r1["leader"], r1)
+        off = self._draft_opening(oid).get("shade_offset")
+        self.assertTrue(off and off["x"] > 0 and off["y"] < 0, off)
+        self.assertEqual(b.execute_script("return Store.S.selection"), {"kind": "opening", "id": oid})
+
     # ---- #69: the stair tread light ----
 
     def test_the_stair_tread_light_draws_in_the_editor_and_controls(self):
@@ -8335,6 +8378,50 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Shade")
             b.execute_script("document.querySelector('.dcp-stage').click()")
             wait.until(lambda x: not x.execute_script(self.PANEL_NAME_JS))
+
+    def test_a_moved_shade_button_nudged_off_a_neighbour_keeps_its_line_on_it(self):
+        """Reviewer on #67: a shade button dragged onto the deck heater's pin
+        is nudged clear of it by the layout, and its line ended where it was
+        saved: on the heater's button. The line ends on the shade's own
+        button as laid out, mirrored or not."""
+        import math
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {"supported_features": 11}}
+        self.ha.states["switch.patio_deck_heaters"] = {"state": "off", "attributes": {}}
+        shade, heater = self._dev("cover.living_shade"), self._dev("switch.patio_deck_heaters")
+        doc = json.loads(json.dumps(self.doc))
+        op = next(o for o in doc["openings"] if o["device"] == shade)
+        V = {v["id"]: v for v in doc["vertices"]}
+        e = next(x for x in doc["edges"] if x["id"] == op["edge"])
+        a, c = V[e["v1"]], V[e["v2"]]
+        ln_ = math.hypot(c["x"] - a["x"], c["y"] - a["y"])
+        mx, my = a["x"] + (c["x"] - a["x"]) * op["offset"] / ln_, a["y"] + (c["y"] - a["y"]) * op["offset"] / ln_
+        hp = next(p for p in doc["pins"] if p["device"] == heater)
+        self.assertEqual(hp["floor"], e["floor"])
+        # Saved a few inches off the heater's pin: the two can't both draw there.
+        op["shade_offset"] = {"x": round(hp["x"] - mx) + 4, "y": round(hp["y"] - my)}
+        self._republish(doc)
+        b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        centres = lambda dev: b.execute_script(  # noqa: E731
+            "return [...document.querySelectorAll('.dcp-layer .dcp-btn[data-device=\"' + arguments[0] + '\"]')]"
+            ".filter(e => e.style.display !== 'none').map(e => { const r = e.getBoundingClientRect();"
+            " return [r.left + r.width / 2, r.top + r.height / 2, r.width]; });", dev)
+        for mirrored in (False, True):
+            if mirrored:
+                b.execute_script(self.MIRROR_JS)
+                wait.until(lambda x: x.execute_script(self.VIEW_JS)["mirrored"])
+            ln = wait.until(lambda x: x.execute_script(self.LEADER_JS, op["id"]))
+            mine, theirs = centres(shade), centres(heater)
+            self.assertEqual(len(theirs), 1, theirs)
+            hx, hy, hw = theirs[0]
+            # The layout did move the two apart (else this tests nothing)...
+            self.assertGreater(math.hypot(ln["button"][0] - hx, ln["button"][1] - hy), hw / 2, (mirrored, ln, theirs))
+            # ...and the line ends on a shade button, not on the heater.
+            near = min(math.hypot(x - ln["button"][0], y - ln["button"][1]) for x, y, _ in mine)
+            self.assertLess(near, 2, (mirrored, ln, mine, theirs))
 
     # Every tappable pin on screen: its hit box (the element, or the loose
     # dot's ::before) is at least 48x48 px, and the pin at its own centre and

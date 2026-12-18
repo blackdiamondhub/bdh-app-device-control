@@ -653,7 +653,7 @@ function mount(root) {
             if (!o.device || !e || e.floor !== floorId) return;
             var a = V[e.v1], b = V[e.v2], len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
             var so = o.shade_offset || { x: 0, y: 0 };
-            out.push({ device: o.device, x: a.x + ((b.x - a.x) * o.offset) / len + so.x, y: a.y + ((b.y - a.y) * o.offset) / len + so.y });
+            out.push({ device: o.device, opening: o.id, x: a.x + ((b.x - a.x) * o.offset) / len + so.x, y: a.y + ((b.y - a.y) * o.offset) / len + so.y });
         });
         return out;
     }
@@ -907,6 +907,22 @@ function mount(root) {
             u.lead = lead;
         });
         var boxes = [];
+        // A moved shade's line ends where its button was laid out, not where
+        // it was saved: the layout can nudge it off a neighbour (or fold it
+        // into a cluster). Back to plan units; the line's group does the flip.
+        var leadAt = {};
+        units.forEach(function (u) {
+            u.members.forEach(function (i) {
+                var op = i.el._pos && i.el._pos.opening;
+                if (op != null) leadAt[op] = { x: T.px(u.sx), y: T.py(u.sy) };
+            });
+        });
+        ui.svg.querySelectorAll('line.dcp-leader').forEach(function (l) {
+            var at = leadAt[l.getAttribute('data-opening')];
+            if (!at) return;
+            l.setAttribute('x2', at.x);
+            l.setAttribute('y2', at.y);
+        });
         items.forEach(function (i) {
             if (i.pin && tappable.indexOf(i) >= 0) return;   // placed above
             i.el.style.left = i.sx + 'px';

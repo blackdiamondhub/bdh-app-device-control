@@ -1391,6 +1391,8 @@ window.Canvas = (function () {
     if (!sel || !target.dataset) return false;
     const d = target.dataset;
     if (sel.kind === 'room') return d.vertex !== undefined || d.room === sel.id || d.roomLabel === sel.id || d.labelResize === sel.id;
+    /* BDH: a selected window's shade button is grabbed like a pin's body. */
+    if (sel.kind === 'opening') return !!d.shadeButton && d.opening === String(sel.id);
     return d.rotate === sel.id || d.resize === sel.id || d.item === sel.id;
   }
 
