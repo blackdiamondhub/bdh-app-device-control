@@ -2699,21 +2699,29 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self.open_editor(width, height)
         self._wait_project()
 
+    # Longer than the editor's save deadline (api.js saveDeadlineMs, 15 s):
+    # leaving the page doesn't stop a PUT already sent.
+    LEAVE_WAIT_S = 20
+
     def _leave_editor(self):
         """Unload any open editor before the test writes the store itself.
         An open editor autosaves 600 ms after an edit, and a save landing
         between reading the draft's revision and writing it made the write
         Stale (CI on main after 2.7.0b7). Wait until the editor's last edit
-        is acknowledged, then navigate away so it sends nothing more."""
+        is acknowledged, or its save has ended in a conflict or a refusal
+        (nothing more will be sent), then navigate away. A save still
+        unresolved after the deadline fails the test."""
         from selenium.common.exceptions import TimeoutException
         from selenium.webdriver.support.ui import WebDriverWait
         b = self.browser
         if not b.execute_script("return !!window.FPSMain"):
             return
+        state = "return {acked: !FPSMain.unsaved(), state: window.BDHEditor ? BDHEditor.saveStateNow : null}"
         try:
-            WebDriverWait(b, 10, poll_frequency=0.05).until(lambda x: x.execute_script("return !FPSMain.unsaved()"))
+            WebDriverWait(b, self.LEAVE_WAIT_S, poll_frequency=0.05).until(
+                lambda x: (lambda s: s["acked"] or s["state"] in ("stale", "error"))(x.execute_script(state)))
         except TimeoutException:
-            pass  # a conflict or a refused save: nothing more will be acknowledged
+            self.fail("the open editor's save didn't resolve before the test wrote the draft: %r" % b.execute_script(state))
         b.execute_script("if (window.Store && Store.S) Store.S.leaving = true")
         b.get("about:blank")
 
