@@ -465,11 +465,12 @@ window.Canvas = (function () {
     }
     /* BDH: a shade on its window is drawn as a button there (bdh-editor.js
      * openingShadeNodes); tapping it selects the window, whose panel shows
-     * the shade. The same 48 px circle as a device pin. */
+     * the shade, and dragging it moves the button off the window (#67).
+     * The same 48 px circle as a device pin. */
     if (window.BDHEditor && BDHEditor.openingShadeSpots) {
       for (const { op, at } of BDHEditor.openingShadeSpots(floor)) {
         out.push({ tag: 'circle', attrs: { cx: P.X(at[0]), cy: P.Y(at[1]), r: 24 / S.view.zoom, fill: 'transparent',
-          class: 'hit item-hit', 'data-opening': String(op.id) } });
+          class: 'hit item-hit', 'data-opening': String(op.id), 'data-shade-button': '1' } });
       }
     }
     for (const chip of scene.chips || []) {
@@ -1390,6 +1391,8 @@ window.Canvas = (function () {
     if (!sel || !target.dataset) return false;
     const d = target.dataset;
     if (sel.kind === 'room') return d.vertex !== undefined || d.room === sel.id || d.roomLabel === sel.id || d.labelResize === sel.id;
+    /* BDH: a selected window's shade button is grabbed like a pin's body. */
+    if (sel.kind === 'opening') return !!d.shadeButton && d.opening === String(sel.id);
     return d.rotate === sel.id || d.resize === sel.id || d.item === sel.id;
   }
 
@@ -1644,6 +1647,13 @@ window.Canvas = (function () {
     }
     if (target.dataset && target.dataset.opening) {
       Store.select('opening', target.dataset.opening);
+      /* BDH: the shade's button drags like a pin; a tap only selects. */
+      const op = target.dataset.shadeButton ? (Store.floor().openings || []).find((o) => String(o.id) === target.dataset.opening) : null;
+      const sh = op && op.bdh && op.bdh.shade;
+      if (sh) {
+        drag = { mode: 'shade', op, grabFt: raw, origin: Array.isArray(sh.at) ? sh.at.slice() : null };
+        try { svg.setPointerCapture(ev.pointerId); } catch {}
+      }
       return;
     }
     if (target.dataset && target.dataset.item) {
@@ -1812,6 +1822,18 @@ window.Canvas = (function () {
       }
       ghost(g);
       onStatus({ x: raw.x, y: raw.y, room: `${w.toFixed(2)}' × ${h.toFixed(2)}'` });
+      return;
+    }
+
+    if (drag.mode === 'shade') {
+      /* Whole inches, as the server keeps them. */
+      const sh = drag.op.bdh && drag.op.bdh.shade;
+      if (!sh) return;
+      const o = drag.origin || [0, 0];
+      const in12 = (v) => Math.round(v * 12) / 12;
+      sh.at = [in12(o[0] + raw.x - drag.grabFt.x), in12(o[1] + raw.y - drag.grabFt.y)];
+      drag.moved = true;
+      requestPaint();
       return;
     }
 
@@ -2268,6 +2290,15 @@ window.Canvas = (function () {
       const after = item.props[d.prop];
       item.props[d.prop] = d.before;
       Store.mutate(() => { item.props[d.prop] = after; }, 'resize');
+      return;
+    }
+
+    if (d.mode === 'shade' && d.moved) {
+      const sh = d.op.bdh && d.op.bdh.shade;
+      if (!sh) return;
+      const after = sh.at;
+      if (d.origin) sh.at = d.origin; else delete sh.at;
+      Store.mutate(() => { sh.at = after; }, 'move shade button');
       return;
     }
 

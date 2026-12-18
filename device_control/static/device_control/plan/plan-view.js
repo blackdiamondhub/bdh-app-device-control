@@ -337,7 +337,7 @@ function mount(root) {
         row(lamp, { state: 'on', brightness: 60, dimmable: true },
             "Tap a light that's off to turn it on. Tap a light that's on to dim it or turn it off. The ring shows how bright.", 'dcp-wide-only');
         row({ id: '', label: '', kind: 'fan', icon: 'fan' }, { state: 'on' },
-            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade on its window for Up, Stop and Down.');
+            'Square buttons are fans, heaters and shades. Tap a fan or heater to switch it. Tap a shade icon for Up, Stop and Down.');
         // Only while a shade on the plan shown can be set part way (paintLegend).
         row(null, null, 'Drag the slider to set how far the shade opens.', 'dcp-legend-slider');
         ui.legendSlider = c.lastChild;
@@ -437,6 +437,7 @@ function mount(root) {
             xs.push(f.x - r, f.x + r); ys.push(f.y - r, f.y + r);
         });
         plan.pins.forEach(function (p) { if (p.floor === floorId) { xs.push(p.x); ys.push(p.y); } });
+        shadeSpots().forEach(function (p) { xs.push(p.x); ys.push(p.y); });   // a shade button moved off its window
         if (!xs.length) { xs = [0, 100]; ys = [0, 100]; }
         var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
         var minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
@@ -484,6 +485,17 @@ function mount(root) {
         });
 
         openings.forEach(function (o) { drawOpening(gOpen, o, V[E[o.edge].v1], V[E[o.edge].v2]); });
+
+        // A shade's button moved off its window (#67): a thin line back to
+        // the window's middle. In the flipped group, so Mirror flips it too.
+        var gLead = svg('g', { 'class': 'dcp-leaders' }, flip);
+        openings.forEach(function (o) {
+            var so = o.shade_offset;
+            if (!o.device || !devById[o.device] || !so || (!so.x && !so.y)) return;
+            var a = V[E[o.edge].v1], b = V[E[o.edge].v2], len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+            var mx = a.x + ((b.x - a.x) * o.offset) / len, my = a.y + ((b.y - a.y) * o.offset) / len;
+            svg('line', { x1: mx, y1: my, x2: mx + so.x, y2: my + so.y, 'class': 'dcp-leader', 'data-opening': o.id }, gLead);
+        });
     }
 
     // A point inside the polygon, near its centre, for the room name.
@@ -632,14 +644,16 @@ function mount(root) {
     // ── device buttons ─────────────────────────────────────────────────
 
     function shadeSpots() {
-        // Shades bound to a window or door sit in its middle.
+        // Shades bound to a window or door sit in its middle, or where the
+        // admin dragged the button to (shade_offset, inches from the middle).
         var V = verticesById(), E = {}, out = [];
         plan.edges.forEach(function (e) { E[e.id] = e; });
         plan.openings.forEach(function (o) {
             var e = E[o.edge];
             if (!o.device || !e || e.floor !== floorId) return;
             var a = V[e.v1], b = V[e.v2], len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-            out.push({ device: o.device, x: a.x + ((b.x - a.x) * o.offset) / len, y: a.y + ((b.y - a.y) * o.offset) / len });
+            var so = o.shade_offset || { x: 0, y: 0 };
+            out.push({ device: o.device, opening: o.id, x: a.x + ((b.x - a.x) * o.offset) / len + so.x, y: a.y + ((b.y - a.y) * o.offset) / len + so.y });
         });
         return out;
     }
@@ -893,6 +907,22 @@ function mount(root) {
             u.lead = lead;
         });
         var boxes = [];
+        // A moved shade's line ends where its button was laid out, not where
+        // it was saved: the layout can nudge it off a neighbour (or fold it
+        // into a cluster). Back to plan units; the line's group does the flip.
+        var leadAt = {};
+        units.forEach(function (u) {
+            u.members.forEach(function (i) {
+                var op = i.el._pos && i.el._pos.opening;
+                if (op != null) leadAt[op] = { x: T.px(u.sx), y: T.py(u.sy) };
+            });
+        });
+        ui.svg.querySelectorAll('line.dcp-leader').forEach(function (l) {
+            var at = leadAt[l.getAttribute('data-opening')];
+            if (!at) return;
+            l.setAttribute('x2', at.x);
+            l.setAttribute('y2', at.y);
+        });
         items.forEach(function (i) {
             if (i.pin && tappable.indexOf(i) >= 0) return;   // placed above
             i.el.style.left = i.sx + 'px';

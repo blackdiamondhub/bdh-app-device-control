@@ -176,10 +176,10 @@
    * shade) or have no pin at all (More controls only). Everything that edits
    * a device goes through these, so its pins never disagree. */
 
-  const LIGHT_ICONS = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'lamp', 'fireplace', 'flood'];
+  const LIGHT_ICONS = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'stair', 'lamp', 'fireplace', 'flood'];
   const OTHER_ICONS = ['shade', 'fan', 'heater', 'switch'];
   const ICON_NAME = { ceiling: 'Ceiling', pendant: 'Pendant', chandelier: 'Chandelier', chandelier_ring: 'Ring chandelier', sconce: 'Sconce', track: 'Track',
-    strip: 'Strip / under-cabinet', lamp: 'Lamp', fireplace: 'Fireplace', flood: 'Flood', shade: 'Shade / screen',
+    strip: 'Strip / under-cabinet', stair: 'Stair tread', lamp: 'Lamp', fireplace: 'Fireplace', flood: 'Flood', shade: 'Shade / screen',
     fan: 'Fan / exhaust', heater: 'Heater', switch: 'Switch' };
   const KIND_DEFAULT_ICON = { light: 'ceiling', shade: 'shade', fan: 'fan', heater: 'heater', switch: 'switch' };
   /* The kind each icon stands for: a light icon makes a light, the others
@@ -956,6 +956,11 @@
       (v) => Store.mutate(() => setShade(sh, 'counts_as', v), 'counts as'), 'Shade counts as'));
     bd.append(trow('Also list in More controls', 'For guests, beside the plan', !!sh.in_more_controls,
       (on) => Store.mutate(() => setShade(sh, 'in_more_controls', on), 'more controls')));
+    // Dragged off the window (#67): one tap puts the button back on it.
+    if (shadeMoved(sh)) {
+      bd.append(h('div', { class: 'row' }, btn('pbtn', 'undo', 'Put back on window',
+        () => Store.mutate(() => { delete sh.at; }, 'put shade back'), { style: 'flex:1;min-width:0', 'data-shade-back': '1' })));
+    }
   }
   /* One shade over two windows is one device: a setting changed on one
    * window is the shade's, so every window's copy takes it. Changing only
@@ -981,6 +986,7 @@
       op.bdh.shade = { device: was.device || newDeviceId(), entity_id: e.entity_id, label: e.name || e.entity_id, icon: was.icon == null ? null : was.icon,
         hidden: false, in_more_controls: !!was.in_more_controls, counts_as: was.counts_as || (outside ? 'outside' : 'inside'), in_floor_off: false,
         floor: was.floor || (here && here.id) || null };
+      if (shadeMoved(was)) op.bdh.shade.at = was.at.slice();   // a new entity keeps the button where it was
     }, 'bind shade');
   }
 
@@ -1135,9 +1141,11 @@
   }
 
   /* Where the editor draws a shade bound to a window or door (op.bdh.shade,
-   * a device with no pin): the middle of the opening, in feet. The guest
-   * view (plan-view.js shadeSpots) puts it at the same point, the opening's
-   * offset on its wall; a shade over several windows is drawn on each. */
+   * a device with no pin): the middle of the opening, in feet, or that plus
+   * the offset the admin dragged it to (sh.at, #67). The guest view
+   * (plan-view.js shadeSpots) puts it at the same point, the opening's
+   * offset on its wall plus shade_offset; a shade over several windows is
+   * drawn on each. `mid` is the window's middle, for the leader line. */
   function openingShadeSpots(floor) {
     const out = [];
     for (const op of (floor && floor.openings) || []) {
@@ -1147,20 +1155,34 @@
       const edge = room && PlanScene.openingEdgeOf(room, op);
       if (!edge) continue;
       const w = Number(op.w) || 2.5;
-      out.push({ op, sh, at: PlanScene.pointOn(edge, (Number(op.at) || 0) + w / 2) });
+      const mid = PlanScene.pointOn(edge, (Number(op.at) || 0) + w / 2);
+      const off = shadeMoved(sh) ? sh.at : [0, 0];
+      out.push({ op, sh, mid, moved: shadeMoved(sh), at: [mid[0] + Number(off[0]), mid[1] + Number(off[1])] });
     }
     return out;
   }
+  /* Has the shade's button been moved off its window? Less than half an
+   * inch is "on the window": the server keeps whole inches. */
+  function shadeMoved(sh) {
+    return !!(sh && Array.isArray(sh.at) && (Math.abs(Number(sh.at[0]) || 0) >= 1 / 24 || Math.abs(Number(sh.at[1]) || 0) >= 1 / 24));
+  }
 
-  /* The shade's button on its window, drawn like a pin of the same shade. */
+  /* The shade's button on its window, drawn like a pin of the same shade.
+   * Moved off the window, a thin line joins it to the window's middle. */
   function openingShadeNodes(floor, P, zoom) {
     const sel = S().selection;
     const selItem = sel && sel.kind === 'item' ? (S().project.floors || []).flatMap((f) => f.items || []).find((x) => x.id === sel.id) : null;
     const selDev = selItem && selItem.props && selItem.props.bdh && selItem.props.bdh.device;
     const out = [];
-    for (const { op, sh, at } of openingShadeSpots(floor)) {
+    const F = (px) => px / (zoom || 1);
+    for (const { op, sh, at, mid, moved } of openingShadeSpots(floor)) {
       const isSel = (sel && sel.kind === 'opening' && sel.id === op.id) || (!!selDev && selDev === sh.device);
       const fade = selItem && !isSel && selItem.kind !== 'furniture';
+      if (moved) {
+        out.push({ tag: 'line', attrs: { x1: P.X(mid[0]), y1: P.Y(mid[1]), x2: P.X(at[0]), y2: P.Y(at[1]),
+          stroke: '#a0bee6', 'stroke-width': F(1.5), 'stroke-linecap': 'round', opacity: fade ? 0.25 : 0.5,
+          'pointer-events': 'none', 'data-bdh-leader': String(op.id) } });
+      }
       out.push(...deviceNodes({ b: sh, kind: 'shade', entity: sh.entity_id, at, isSel, fade, opening: op.id }, P, zoom));
     }
     return out;

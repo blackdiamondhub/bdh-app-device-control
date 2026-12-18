@@ -10,7 +10,8 @@ whole document.
       "vertices":  [{id, floor, x, y}],
       "edges":     [{id, floor, v1, v2, kind}],
       "rooms":     [{id, floor, name, loop: [{edge, reversed}], outdoor}],
-      "openings":  [{id, edge, offset, width, kind, hinge, swing, opens_into, device}],
+      "openings":  [{id, edge, offset, width, kind, hinge, swing, opens_into, device,
+                     shade_offset?: {x, y}}],
       "furniture": [{id, floor, kind, x, y, w, h, rotation, mirror}],
       "devices":   [{id, entity_id, label, icon, kind, floor, counts_as,
                      in_floor_off, hidden, in_more_controls}],
@@ -22,7 +23,9 @@ visible}``. An opening's ``offset`` is the distance from the edge's ``v1``
 to the opening's centre; ``hinge`` is the end the door hangs from, ``swing``
 the side of the edge (looking from ``v1`` to ``v2``) it opens towards, and
 ``opens_into`` the room on that side, or null. A shade bound to an opening
-(``device``) is drawn on it, so it needs no pin. Furniture ``x``/``y`` is
+(``device``) is drawn on it, so it needs no pin; ``shade_offset`` moves its
+button off the opening's centre (inches, plan axes), so it travels with the
+opening, and a thin line joins the two. Furniture ``x``/``y`` is
 the centre; ``w`` runs along the piece before ``rotation`` (degrees,
 clockwise), ``mirror`` flips it left to right.
 
@@ -55,7 +58,7 @@ SWINGS = ("left", "right")
 DEVICE_KINDS = ("light", "shade", "fan", "heater", "switch")
 COUNTS_AS = ("inside", "outside")
 ICONS = (
-    "ceiling", "pendant", "chandelier", "chandelier_ring", "sconce", "track", "strip", "lamp",
+    "ceiling", "pendant", "chandelier", "chandelier_ring", "sconce", "track", "strip", "stair", "lamp",
     "fireplace", "flood", "shade", "fan", "heater", "switch",
 )
 FURNITURE_KINDS = (
@@ -94,7 +97,8 @@ ICON_KEYWORDS = (
     ("chandelier", ("chandelier",)),
     ("sconce", ("sconce", "wall")),
     ("track", ("track",)),
-    ("strip", ("vanity", "shelf", "under-cabinet", "under cabinet", "strip", "step", "cove")),
+    ("stair", ("stair", "stairs", "tread", "step")),
+    ("strip", ("vanity", "shelf", "under-cabinet", "under cabinet", "strip", "cove")),
     ("lamp", ("lamp",)),
     ("fireplace", ("fireplace", "ember")),
     ("flood", ("flood", "exterior", "landscape", "porch")),
@@ -490,7 +494,7 @@ def validate(doc, media_exists=lambda media_id: False):
     for i, o in enumerate(doc["openings"]):
         p = f"$.openings[{i}]"
         if c.obj(o, p, ("id", "edge", "offset", "width", "kind", "hinge", "swing", "opens_into",
-                        "device")) is None:
+                        "device"), ("shade_offset",)) is None:
             continue
         new_id(o["id"], p + ".id")
         c.enum(o["kind"], p + ".kind", OPENING_KINDS)
@@ -518,6 +522,14 @@ def validate(doc, media_exists=lambda media_id: False):
                 c.err(p + ".device", "is not a device in this plan")
             elif devices[dev]["kind"] != "shade":
                 c.err(p + ".device", "only a shade can be bound to a window or door")
+        if o.get("shade_offset") is not None:
+            sp = p + ".shade_offset"
+            so = c.obj(o["shade_offset"], sp, ("x", "y"))
+            if so is not None:
+                c.integer(so["x"], sp + ".x", -MAX_COORD, MAX_COORD)
+                c.integer(so["y"], sp + ".y", -MAX_COORD, MAX_COORD)
+            if dev is None:
+                c.err(sp, "only a window or door with a shade has a shade button to move")
 
     for i, f in enumerate(doc["furniture"]):
         p = f"$.furniture[{i}]"
