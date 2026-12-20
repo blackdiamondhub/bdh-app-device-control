@@ -7262,6 +7262,53 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(x["glyph"], want[expect[x["device"]]], ("controls", expect[x["device"]], x["device"]))
         self._assert_same_buttons(editor, guest)
 
+    def test_placing_a_light_suggests_its_icon_from_its_name(self):
+        """Reviewer on #71: placing a device suggested its icon without its
+        name, so "Porch lights" was placed as a ceiling light, and on an
+        indoor floor saved in_floor_off: true, so the floor's "Turn off
+        lights" would take the floodlight. It previews, draws and saves as a
+        flood: not in Floor off, and guests get the flood glyph. (HA's name
+        for it suggests nothing, so a call that drops the placed name fails.)"""
+        doc = self.rooms_doc([("Hall", 0, 0, 20, 14)])
+        self._open_with_ha(doc, [{"entity_id": "light.porch_lights", "state": "off",
+                                  "attributes": {"friendly_name": "HA name"}}], 1920, 1080)
+        fl = doc["floors"][0]["id"]
+        self.browser.set_script_timeout(30)
+        r = self.browser.execute_async_script("""
+            const done = arguments[0];
+            const S = Store.S, sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+            const settled = async () => {
+              for (let i = 0; i < 100; i++) {
+                await sleep(100);
+                const sent = BDHAdapter.fromFps(JSON.parse(JSON.stringify(S.project)), API.state.doc);
+                if (JSON.stringify(sent) === JSON.stringify(API.state.doc)) return true;
+              }
+              return false;
+            };
+            (async () => {
+              try {
+                BDHShell._test.startPlacing({entity_id: 'light.porch_lights', name: 'Porch lights'}, 'light');
+                const armed = S.armed.typeKey;
+                Canvas.placeType(armed, {x: 6, y: 6});
+                BDHShell.stopPlacing();
+                const saved = await settled();
+                await sleep(300);
+                const dev = BDHEditor.allDevices().find((x) => x.entity === 'light.porch_lights');
+                const g = [...document.querySelectorAll('g[data-bdh-device]')].find((x) => x.dataset.bdhDevice === dev.b.device);
+                done({armed, flood: 'fixture.' + BDHAdapter.ICON_FIXTURE.flood, saved, icon: dev.icon,
+                      drawn: g ? g.dataset.bdhIcon : null});
+              } catch (e) { done({error: String(e && e.stack || e)}); }
+            })();""")
+        self.assertNotIn("error", r, r.get("error"))
+        self.assertEqual(r["armed"], r["flood"], r)
+        self.assertEqual((r["icon"], r["drawn"]), ("flood", "flood"), r)
+        self.assertTrue(r["saved"], r)
+        saved = store.draft().doc
+        porch = next(x for x in saved["devices"] if x["entity_id"] == "light.porch_lights")
+        self.assertFalse(porch["in_floor_off"], porch)
+        self.assertNotIn("light.porch_lights", store.floor_off_targets(saved, fl))
+        guest = next(x for x in plan_views._guest_doc(saved, 1)["devices"] if x["id"] == porch["id"])
+        self.assertEqual(guest["icon"], "flood")
     # ---- #68: the on-screen keyboard and the link dialog ----
 
     LINK_PICKER_JS = """

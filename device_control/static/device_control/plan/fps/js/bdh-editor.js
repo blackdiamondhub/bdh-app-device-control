@@ -231,7 +231,12 @@
       const kw = (JSON.parse((document.getElementById('fpe-boot') || {}).textContent || '{}').icon_keywords) || null;
       GUESS = kw ? BDHAdapter.iconGuesser(kw) : false;
     }
-    if (GUESS) return GUESS.suggest(kind, name || '', eid || '');
+    if (GUESS) {
+      // The rule reads the name: a caller without one (an old call site)
+      // falls back to the entity's own name, never to no name at all.
+      const e = name == null && eid ? entity(eid) : null;
+      return GUESS.suggest(kind, name != null ? name : (e && e.name) || eid || '', eid || '');
+    }
     const e = eid && entity(eid);
     const g = e && e.icon;
     const pool = kind === 'light' ? LIGHT_ICONS : OTHER_ICONS;
