@@ -182,8 +182,7 @@ class IconAssetTests(TestCase):
 class IconGuessTests(TestCase):
     """The server's keyword table decides default icons (single source)."""
 
-    def test_table(self):
-        cases = [
+    CASES = [
             ("Kitchen island pendants", "", "light.k", "pendant"),
             ("Dining chandelier", "", "light.d", "chandelier"),
             ("Dining ring chandelier", "", "light.d2", "chandelier_ring"),
@@ -218,7 +217,9 @@ class IconGuessTests(TestCase):
             ("Lights", "exterior", "light.e", "flood"),
             ("Lampshade", "", "light.x", "ceiling"),    # no partial words
         ]
-        for name, area, eid, want in cases:
+
+    def test_table(self):
+        for name, area, eid, want in self.CASES:
             with self.subTest(name=name):
                 self.assertEqual(schema.guess_icon(name, area, eid), want)
 
@@ -256,6 +257,90 @@ class IconGuessTests(TestCase):
         schema.validate(doc)
         got = plan_views._guest_doc(doc, 1)
         self.assertEqual(next(d for d in got["devices"] if d["id"] == p.dev["light"])["icon"], "strip")
+
+    def test_a_device_on_its_suggested_icon_gets_that_suggestion(self):
+        """#71: a device left on its suggested icon is saved with ``icon:
+        null``. Guests got that null and drew a plain ceiling light, while the
+        editor drew the suggestion (sconce, shelf, stair tread, ...). Guests
+        now get the suggestion, by the same rule the editor uses; a saved
+        icon still wins."""
+        doc, expect = every_icon_doc()
+        schema.validate(doc)
+        got = {d["id"]: d["icon"] for d in plan_views._guest_doc(doc, 1)["devices"]}
+        self.assertEqual(got, expect)
+
+    def test_suggested_icon_keeps_to_the_kind(self):
+        """A light's suggestion is a light icon; a fan, heater, shade or
+        switch gets its own kind's icon when its name suggests a light."""
+        self.assertEqual(schema.suggested_icon("light", "Deck sconce lights", "light.a"), "sconce")
+        self.assertEqual(schema.suggested_icon("light", "Garage outlet", "switch.a"), "ceiling")
+        self.assertEqual(schema.suggested_icon("heater", "Porch heater", "switch.a"), "heater")
+        self.assertEqual(schema.suggested_icon("heater", "Wall", "switch.a"), "heater")
+        self.assertEqual(schema.suggested_icon("fan", "Bath exhaust", "fan.a"), "fan")
+        self.assertEqual(schema.suggested_icon("switch", "Porch fan", "switch.a"), "fan")
+        self.assertEqual(schema.suggested_icon("shade", "Deck", "cover.a"), "shade")
+        with open(os.path.join(IconAssetTests.STATIC, "icons", "glyphs.json"), encoding="utf-8") as f:
+            self.assertEqual(schema.LIGHT_ICONS, tuple(json.load(f))[:len(schema.LIGHT_ICONS)])
+
+    def test_the_editor_suggests_what_the_server_does(self):
+        """#71: the editor works the suggestion out itself (a renamed device
+        updates at once); its copy of the rule must give the server's answer
+        for every name, area and kind."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node isn't installed; EditorBrowserTests checks the drawn icons")
+        names = [n for n, *_r in IconGuessTests.CASES] + list(EVERY_ICON_NAME.values()) + [
+            "Ring doorbell", "Lampshade", "Hall wall lights", "Stairwell", "Shelf_strip", "WALL SCONCES", "Plain"]
+        areas = ["", "stairs", "exterior", "living_room"]
+        cases = [(n, a, e, k) for n in names for a in areas
+                 for e, k in (("light.x", "light"), ("switch.x", "switch"), ("switch.x", "heater"),
+                              ("fan.x", "fan"), ("cover.x", "shade"), ("", "light"))]
+        script = (
+            "global.window = global;"
+            "require(process.argv[1]);"
+            "const [kw, cases] = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+            "const G = window.BDHAdapter.iconGuesser(kw);"
+            "console.log(JSON.stringify(cases.map(([n, a, e, k]) => [G.guess(n, a, e), G.suggest(k, n, e)])));"
+        )
+        out = subprocess.run([node, "-e", script, ADAPTER_JS], input=json.dumps([schema.ICON_KEYWORDS, cases]),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        want = [[schema.guess_icon(n, a, e), schema.suggested_icon(k, n, e)] for n, a, e, k in cases]
+        bad = [(c, g, w) for c, g, w in zip(cases, got, want) if g != w]
+        self.assertEqual(bad, [])
+
+
+# #71: one device per glyph in glyphs.json, twice: once saved with that icon
+# (under a name that suggests something else) and once left on its suggestion
+# (icon null) under a name that suggests it, like Sun Peaks' lights.
+EVERY_ICON_NAME = {
+    "ceiling": "Main lights", "pendant": "Kitchen island pendants", "chandelier": "Front foyer chandelier",
+    "chandelier_ring": "Dining ring chandelier", "sconce": "Exterior deck sconce lights",
+    "track": "Gallery track lights", "strip": "Kitchen shelf lights", "stair": "Stairs upper step lights",
+    "lamp": "Reading lamp", "fireplace": "Fireplace embers", "flood": "Porch lights",
+    "shade": "Deck roller shade", "fan": "Porch fan", "heater": "Deck heaters", "switch": "Garage outlet",
+}
+EVERY_ICON_KIND = {"shade": ("shade", "cover"), "fan": ("fan", "fan"), "heater": ("heater", "switch"),
+                   "switch": ("switch", "switch")}
+
+
+def every_icon_doc():
+    """``(doc, {device id: icon it must draw})`` on one floor: saved icons
+    along the top, suggested ones along the bottom, 4 ft apart."""
+    with open(os.path.join(IconAssetTests.STATIC, "icons", "glyphs.json"), encoding="utf-8") as f:
+        glyphs = list(json.load(f))
+    rows = [(g, saved) for saved in (True, False) for g in glyphs]
+    pins = [("light.x%d" % i, 3 + 4 * (i % len(glyphs)), 5 if saved else 14) for i, (g, saved) in enumerate(rows)]
+    doc = EditorBrowserTests.rooms_doc([("Great room", 0, 0, 4 * len(glyphs) + 2, 19)], pins=pins)
+    expect = {}
+    for d, (g, saved) in zip(doc["devices"], rows):
+        kind, dom = EVERY_ICON_KIND.get(g, ("light", "light"))
+        d.update(entity_id="%s.%s_%s" % (dom, "set" if saved else "sug", g), kind=kind, in_floor_off=kind == "light",
+                 label="Plain" if saved else EVERY_ICON_NAME[g], icon=g if saved else None)
+        expect[d["id"]] = g
+    return doc, expect
+
 
 class ValidatorTests(TestCase):
     def setUp(self):
@@ -7140,6 +7225,43 @@ class EditorBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(got["on"], e.endswith("_on"), (e, got))
         self._shot("i69-controls-1920.png")
 
+    # ---- #71: every icon draws as itself ----
+
+    def test_every_icon_draws_as_itself_in_the_editor_and_controls(self):
+        """#71: lights left on their suggested icon (sconce, shelf, stair
+        tread, ...) showed that icon in the editor and a plain ceiling light
+        in Controls: guests got ``icon: null``. Every glyph in glyphs.json,
+        saved or suggested, now draws its own glyph in the editor and in the
+        guest view (Preview), and the two views agree button for button."""
+        b = self.browser
+        doc, expect = every_icon_doc()
+        ha = {d["entity_id"]: {"state": "closed" if d["kind"] == "shade" else "off", "attributes": {}}
+              for d in doc["devices"]}
+        states = [{"entity_id": e, "state": s["state"], "attributes": {"friendly_name": "HA name"}}
+                  for e, s in ha.items()]   # HA's names suggest nothing: the plan's labels decide
+        p = patch("device_control.plan_views.get_entity_states", side_effect=FakeHA(ha))
+        p.start()
+        self.addCleanup(p.stop)
+        self._open_with_ha(doc, states, 1920, 1080)
+        n = len(expect)
+        editor = self._until("const x = (" + "() => {" + self.EDITOR_BUTTONS_JS + "})(); return x.length >= %d && x;" % n,
+                             msg="the editor never drew every device")
+        glyph = lambda name: b.execute_script(  # noqa: E731
+            "const t = document.createElement('div'); t.innerHTML = BDHPlanIcons.svg(arguments[0], '');"
+            " return t.firstChild.innerHTML;", name)
+        want = {g: glyph(g) for g in set(expect.values())}
+        self.assertEqual(len(set(want.values())), len(want), "two icons share a glyph")
+        self.assertEqual(sorted(x["device"] for x in editor), sorted(expect))
+        for x in editor:
+            self.assertEqual(x["glyph"], want[expect[x["device"]]], ("editor", expect[x["device"]], x["device"]))
+        b.execute_script("document.getElementById('bdhModePreview').click()")
+        self._until(self.PREVIEW_READY_JS, n, timeout=15, msg="the preview never drew every device")
+        guest = b.execute_script(self.GUEST_BUTTONS_JS)
+        self.assertEqual(sorted(x["device"] for x in guest), sorted(expect))
+        for x in guest:
+            self.assertEqual(x["glyph"], want[expect[x["device"]]], ("controls", expect[x["device"]], x["device"]))
+        self._assert_same_buttons(editor, guest)
+
     # ---- #68: the on-screen keyboard and the link dialog ----
 
     LINK_PICKER_JS = """
@@ -8378,6 +8500,34 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
             self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Shade")
             b.execute_script("document.querySelector('.dcp-stage').click()")
             wait.until(lambda x: not x.execute_script(self.PANEL_NAME_JS))
+
+    def test_every_icon_draws_as_itself_on_the_guest_page(self):
+        """#71: on the guest page itself (the wall screen), every glyph in
+        glyphs.json draws as itself, whether the device was saved with it or
+        left on its suggestion (icon null), not the plain ceiling light."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        doc, expect = every_icon_doc()
+        for d in doc["devices"]:
+            lit = d["entity_id"].split(".")[1].startswith("sug_") and d["kind"] != "shade"
+            self.ha.states[d["entity_id"]] = on() if lit else {
+                "state": "closed" if d["kind"] == "shade" else "off", "attributes": {}}
+        self._republish(doc)
+        b = self._wide()
+        self._open_guest(b)
+        WebDriverWait(b, 15).until(lambda x: x.execute_script(
+            "return document.querySelectorAll('.dcp-layer .dcp-btn[data-device]').length") >= len(expect))
+        got = b.execute_script("""
+            const glyph = (name) => { const t = document.createElement('div'); t.innerHTML = BDHPlanIcons.svg(name, '');
+                                      return t.firstChild.innerHTML; };
+            const want = Object.fromEntries(Object.entries(arguments[0]).map(([d, g]) => [d, glyph(g)]));
+            return [...document.querySelectorAll('.dcp-layer .dcp-btn[data-device]')].map((b) => ({
+              device: b.dataset.device, ok: b.querySelector('svg.dcp-ico').innerHTML === want[b.dataset.device],
+              ceiling: b.querySelector('svg.dcp-ico').innerHTML === glyph('ceiling')}));""", expect)
+        self.assertEqual(sorted(x["device"] for x in got), sorted(expect))
+        bad = [(expect[x["device"]], x) for x in got if not x["ok"]]
+        self.assertEqual(bad, [], "these draw the wrong glyph")
+        self.assertEqual(sum(x["ceiling"] for x in got), 2, "only the two ceiling lights draw the ceiling glyph")
+        self._shot("i71-guest-every-icon-1920.png")
 
     def test_a_moved_shade_button_nudged_off_a_neighbour_keeps_its_line_on_it(self):
         """Reviewer on #67: a shade button dragged onto the deck heater's pin

@@ -223,14 +223,22 @@
     const list = S().entities = S().entities || [];
     if (!list.some((x) => x.entity_id === e.entity_id)) list.push(Object.assign({}, e));
   }
-  function suggestedIcon(eid, kind) {
+  /* The icon a device with no saved icon shows: the server's rule on its
+   * name (label), the same answer the guest plan gets (#71). */
+  let GUESS = null;
+  function suggestedIcon(eid, kind, name) {
+    if (GUESS === null) {
+      const kw = (JSON.parse((document.getElementById('fpe-boot') || {}).textContent || '{}').icon_keywords) || null;
+      GUESS = kw ? BDHAdapter.iconGuesser(kw) : false;
+    }
+    if (GUESS) return GUESS.suggest(kind, name || '', eid || '');
     const e = eid && entity(eid);
     const g = e && e.icon;
     const pool = kind === 'light' ? LIGHT_ICONS : OTHER_ICONS;
     if (g && pool.includes(g)) return g;
     return KIND_DEFAULT_ICON[kind] || 'switch';
   }
-  const shownIcon = (b, eid) => (b.icon && BDHAdapter.ICON_NAMES.includes(b.icon) ? b.icon : suggestedIcon(eid, b.kind || 'light'));
+  const shownIcon = (b, eid, name) => (b.icon && BDHAdapter.ICON_NAMES.includes(b.icon) ? b.icon : suggestedIcon(eid, b.kind || 'light', name));
 
   function newDeviceId() {
     return BDHAdapter.uuidFrom('new:' + Date.now() + ':' + Math.random() + ':' + (performance.now ? performance.now() : 0));
@@ -251,7 +259,7 @@
         let d = out.get(id);
         if (!d) {
           d = { id, kind: b.kind || kindOfItem(it), entity: it.entity || null, name: it.name || it.entity || 'Device', b, pins: [], shade: null, loose: null, floor: home(b, f) };
-          d.icon = shownIcon(Object.assign({ kind: d.kind }, b), d.entity);
+          d.icon = shownIcon(Object.assign({ kind: d.kind }, b), d.entity, d.name);
           out.set(id, d);
         }
         d.pins.push({ floor: f, item: it });
@@ -261,14 +269,14 @@
         if (!sh || !sh.entity_id) continue;
         const id = sh.device || 'op:' + op.id;
         out.set(id, { id, kind: 'shade', entity: sh.entity_id, name: sh.label || sh.entity_id, b: sh, pins: [], shade: { floor: f, op }, loose: null, floor: home(sh, f),
-          icon: shownIcon(Object.assign({ kind: 'shade' }, sh), sh.entity_id) });
+          icon: shownIcon(Object.assign({ kind: 'shade' }, sh), sh.entity_id, sh.label || sh.entity_id) });
       }
     }
     for (const l of P.bdhLoose || []) {
       if (out.has(l.id)) continue;
       const f = (P.floors || []).find((x) => x.id === l.floor) || (P.floors || [])[0];
       out.set(l.id, { id: l.id, kind: l.kind, entity: l.entity_id, name: l.label || l.entity_id, b: l, pins: [], shade: null, loose: l, floor: f,
-        icon: shownIcon(l, l.entity_id) });
+        icon: shownIcon(l, l.entity_id, l.label || l.entity_id) });
     }
     for (const d of out.values()) d.status = deviceStatus(d.entity);
     return [...out.values()];
@@ -570,7 +578,7 @@
     /* Only what is on offer can be picked or kept: a relay given the Shade
      * icon by the old picker starts on its suggestion instead (#55). */
     const offered = groups.flatMap(([, pool]) => pool);
-    const sug = offered.includes(suggestedIcon(d.entity, kind)) ? suggestedIcon(d.entity, kind) : offered[0];
+    const sug = offered.includes(suggestedIcon(d.entity, kind, d.name)) ? suggestedIcon(d.entity, kind, d.name) : offered[0];
     let pick = offered.includes(d.b.icon) ? d.b.icon : sug;
     const many = d.pins.length > 1;
     const m = modal('Icon for ' + (d.name || 'this device'), (box, done) => {
@@ -606,7 +614,7 @@
           // kind) and Floor off starts from the new kind's default.
           const where = d.b.counts_as === 'outside' ? 'outside' : (d.floor && d.floor.bdh && d.floor.bdh.kind) || 'indoor';
           setDevice(d.id, { kind: to, icon: pick, in_floor_off: BDHAdapter.defaultInFloorOff(to, pick, where) }, 'make it ' + KIND_WORD[to]);
-        } else setDevice(d.id, { icon: pick === sug && !d.b.icon ? null : pick }, 'choose icon');
+        } else setDevice(d.id, { icon: pick }, 'choose icon');   // what was picked is kept, even the suggestion (#71)
         done();
       });
       paint();
@@ -1071,7 +1079,7 @@
   /* While a device is being placed: what it is and how it will count. */
   function placingPanel(box, floor, pend) {
     const bd = head(box, 'Placing');
-    const d = { kind: pend.kind, entity: pend.entity, name: pend.name, icon: pend.icon || suggestedIcon(pend.entity, pend.kind), b: pend, pins: [] };
+    const d = { kind: pend.kind, entity: pend.entity, name: pend.name, icon: pend.icon || suggestedIcon(pend.entity, pend.kind, pend.name), b: pend, pins: [] };
     bd.append(devRow(d, pend.entity));
     bd.append(note(pend.addPin ? 'Tap the plan where the extra pin goes. It controls the same device.'
       : 'Tap the plan where the ' + (pend.kind === 'light' ? 'light' : 'device') + ' is. Tap again to add a second pin for the same ' + (pend.kind === 'light' ? 'light' : 'device') + ' (for example, one per sconce).'));
@@ -1137,7 +1145,7 @@
     const selDev = selItem && selItem.props && selItem.props.bdh && selItem.props.bdh.device;
     const isSel = selItem && (selItem.id === item.id || (selDev && selDev === b.device));
     const fade = selItem && !isSel && selItem.kind !== 'furniture';
-    return deviceNodes({ b, kind: b.kind || kindOfItem(item), entity: item.entity, at: item.at, isSel, fade, countPins: true }, P, zoom);
+    return deviceNodes({ b, kind: b.kind || kindOfItem(item), entity: item.entity, name: item.name || item.entity, at: item.at, isSel, fade, countPins: true }, P, zoom);
   }
 
   /* Where the editor draws a shade bound to a window or door (op.bdh.shade,
@@ -1183,7 +1191,7 @@
           stroke: '#a0bee6', 'stroke-width': F(1.5), 'stroke-linecap': 'round', opacity: fade ? 0.25 : 0.5,
           'pointer-events': 'none', 'data-bdh-leader': String(op.id) } });
       }
-      out.push(...deviceNodes({ b: sh, kind: 'shade', entity: sh.entity_id, at, isSel, fade, opening: op.id }, P, zoom));
+      out.push(...deviceNodes({ b: sh, kind: 'shade', entity: sh.entity_id, name: sh.label || sh.entity_id, at, isSel, fade, opening: op.id }, P, zoom));
     }
     return out;
   }
@@ -1194,7 +1202,7 @@
     const F = (px) => px / z;
     const b = o.b || {};
     const kind = o.kind;
-    const icon = shownIcon(Object.assign({ kind }, b), o.entity);
+    const icon = shownIcon(Object.assign({ kind }, b), o.entity, o.name);
     const st = deviceStatus(o.entity);
     const isSel = o.isSel, fade = o.fade;
     const x = P.X(o.at[0]), y = P.Y(o.at[1]);
@@ -1283,7 +1291,7 @@
       return { entity: pend.entity, name: pend.name, bdh: Object.assign({}, pend.b) };
     }
     const outside = outsideAt(floor, room);
-    const icon = pend.icon || suggestedIcon(pend.entity, pend.kind);
+    const icon = pend.icon || suggestedIcon(pend.entity, pend.kind, pend.name);
     // The first pin makes the device; later taps add pins to it.
     if (!pend.device) pend.device = newDeviceId();
     const already = allDevices().find((d) => d.id === pend.device);

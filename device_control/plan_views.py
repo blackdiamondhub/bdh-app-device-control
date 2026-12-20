@@ -127,7 +127,7 @@ def plan_editor(request):
     return render(request, "device_control/plan_editor.html", {
         "boot": {"revision": d.revision, "status": store.status(),
                  "icons": schema.ICONS, "furniture": schema.FURNITURE_KINDS,
-                 "kind_domains": schema.KIND_DOMAINS},
+                 "kind_domains": schema.KIND_DOMAINS, "icon_keywords": schema.ICON_KEYWORDS},
     })
 
 
@@ -447,8 +447,13 @@ def _guest_doc(doc, revision):
                       "device": o["device"] if o["device"] in devices else None}
                      for o in doc["openings"]],
         "furniture": doc["furniture"],
-        "devices": [{k: d[k] for k in ("id", "label", "icon", "kind", "floor", "counts_as",
-                                       "in_floor_off", "in_more_controls")}
+        # A device left on its suggested icon (null) gets that suggestion
+        # here, worked out as the editor does; guests used to get null and
+        # drew a plain ceiling light (#71).
+        "devices": [{**{k: d[k] for k in ("id", "label", "kind", "floor", "counts_as",
+                                          "in_floor_off", "in_more_controls")},
+                     "icon": d["icon"] if d.get("icon") in schema.ICONS
+                     else schema.suggested_icon(d["kind"], d.get("label") or "", d.get("entity_id") or "")}
                     for d in devices.values()],
         "pins": [p for p in doc["pins"] if p["device"] in devices],
     }
