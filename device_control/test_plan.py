@@ -8527,7 +8527,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         bad = [(expect[x["device"]], x) for x in got if not x["ok"]]
         self.assertEqual(bad, [], "these draw the wrong glyph")
         self.assertEqual(sum(x["ceiling"] for x in got), 2, "only the two ceiling lights draw the ceiling glyph")
-        self._shot("i71-guest-every-icon-1920.png")
+        self._shots("i71-guest-every-icon-1920.png")
 
     def test_a_moved_shade_button_nudged_off_a_neighbour_keeps_its_line_on_it(self):
         """Reviewer on #67: a shade button dragged onto the deck heater's pin
