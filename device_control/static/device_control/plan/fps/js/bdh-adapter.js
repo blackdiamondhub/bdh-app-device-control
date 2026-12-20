@@ -102,6 +102,33 @@ window.BDHAdapter = (function () {
   // The fixed icon set (schema.ICONS; test_plan checks they match).
   const ICON_NAMES = ['ceiling', 'pendant', 'chandelier', 'chandelier_ring', 'sconce', 'track', 'strip', 'stair', 'lamp', 'fireplace', 'flood',
     'shade', 'fan', 'heater', 'switch'];
+  const LIGHT_ICON_NAMES = ICON_NAMES.slice(0, ICON_NAMES.indexOf('flood') + 1);
+  const KIND_DEFAULT_ICON = { light: 'ceiling', shade: 'shade', fan: 'fan', heater: 'heater', switch: 'switch' };
+
+  /* schema.guess_icon and schema.suggested_icon, from the server's keyword
+   * table (the editor's boot carries schema.ICON_KEYWORDS): the icon a device
+   * with no saved icon shows. The guest plan gets the same answer from the
+   * server, so the editor and Controls never draw different icons (#71). */
+  function iconGuesser(keywords) {
+    const esc = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const res = (keywords || []).map(([icon, words]) =>
+      [icon, new RegExp('(?:^|[^a-z0-9])(?:' + words.map(esc).join('|') + ')s?(?![a-z0-9])')]);
+    function guess(name, area, eid) {
+      const dom = eid ? String(eid).split('.')[0] : '';
+      if (dom === 'cover') return 'shade';
+      if (dom === 'fan') return 'fan';
+      for (const text of [String(name || '').toLowerCase(), String(area || '').toLowerCase().replace(/_/g, ' ')]) {
+        for (const [icon, rx] of res) if (rx.test(text)) return icon;
+      }
+      return dom === 'switch' ? 'switch' : 'ceiling';
+    }
+    function suggest(kind, label, eid) {
+      const g = guess(label, '', eid);
+      const pool = kind === 'light' ? LIGHT_ICON_NAMES : ICON_NAMES.slice(LIGHT_ICON_NAMES.length);
+      return pool.includes(g) ? g : KIND_DEFAULT_ICON[kind] || 'switch';
+    }
+    return { guess, suggest };
+  }
 
   // Opening kinds.
   const OPEN_TO_FPS = { door: 'door', double: 'door_double', sliding: 'door_sliding', opening: 'opening', window: 'window', stairs: 'opening' };
@@ -1231,7 +1258,7 @@ window.BDHAdapter = (function () {
   }
 
   return { toFps, fromFps, newId, isId: (s) => UUID_RE.test(String(s)), filterLibrary, filterBoundaries, OPEN_TO_FPS, uuidFrom, Problem, defaultInFloorOff, keepMoreControls,
-    sideBoundaries, placeSideKinds, openingSpan, sharedSides, sidePieces, setSideKind, sideKindAt, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
+    sideBoundaries, placeSideKinds, openingSpan, sharedSides, sidePieces, setSideKind, sideKindAt, facingRoom, plainError, fpsPoints, fpsEdges, EDGE_KINDS, ICON_NAMES, iconGuesser, ICON_FIXTURE, KIND_TYPE, DEVICE_KIND, FURN,
     loopProblem, roomLoops, checkRoom,
     _test: { dropCollinear, fpsEdges, signedArea, newSession: () => { SALT = randomSalt(); } } };
 }());

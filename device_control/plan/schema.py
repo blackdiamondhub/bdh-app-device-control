@@ -122,6 +122,20 @@ def guess_icon(name, area="", entity_id=""):
                 return icon
     return "switch" if domain == "switch" else "ceiling"
 
+
+LIGHT_ICONS = ICONS[:ICONS.index("flood") + 1]
+KIND_DEFAULT_ICON = {"light": "ceiling", "shade": "shade", "fan": "fan", "heater": "heater", "switch": "switch"}
+
+
+def suggested_icon(kind, label="", entity_id=""):
+    """The icon a device with no saved icon (``icon: null``, "Suggested")
+    shows. The editor (bdh-adapter.js ``suggestIcon``) and the guest plan
+    (``_guest_doc``) both use this rule, so the two never differ (#71)."""
+    g = guess_icon(label, "", entity_id)
+    pool = LIGHT_ICONS if kind == "light" else ICONS[len(LIGHT_ICONS):]
+    return g if g in pool else KIND_DEFAULT_ICON.get(kind, "switch")
+
+
 SECTIONS = ("floors", "vertices", "edges", "rooms", "openings", "furniture", "devices", "pins")
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")

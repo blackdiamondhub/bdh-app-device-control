@@ -552,7 +552,7 @@
       Store.setTool('select');
       Store.select(null);
     } else {
-      const icon = E().suggestedIcon(e.entity_id, kind);
+      const icon = E().suggestedIcon(e.entity_id, kind, e.name || e.entity_id);
       pend = { entity: e.entity_id, name: e.name || e.entity_id, kind, icon };
       armFor(kind, icon);
     }
