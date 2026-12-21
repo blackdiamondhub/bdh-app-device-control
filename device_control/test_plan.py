@@ -7402,7 +7402,7 @@ class EditorBrowserTests(StaticLiveServerTestCase):
         self._open_with_ha(self._preview_doc(), [], 1920, 1080)
         b = self.browser
         self.addCleanup(lambda: b.execute_script("localStorage.removeItem('dc.plan.mirror')"))
-        for stored in ("1", None):
+        for stored in ("1", '{"h":true,"v":true}', None):
             if stored:
                 b.execute_script("localStorage.setItem('dc.plan.mirror', arguments[0])", stored)
             else:
@@ -8394,7 +8394,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         const layer = document.querySelector('.dcp-layer').getBoundingClientRect();
         const flipped = e => { for (; e && e.nodeType === 1; e = e.parentNode) {
             const t = getComputedStyle(e).transform;
-            if (t && t !== 'none' && parseFloat(t.replace(/^matrix\\(/, '')) < 0) return true; } return false; };
+            if (t && t !== 'none') { const m = new DOMMatrix(t); if (m.a < 0 || m.d < 0) return true; } } return false; };
         const btns = [...document.querySelectorAll('.dcp-layer .dcp-btn[data-device]')]
           .filter(e => e.style.display !== 'none').map(e => { const r = e.getBoundingClientRect();
             return {device: e.dataset.device, x: r.left + r.width / 2 - layer.left, y: r.top + r.height / 2 - layer.top,
@@ -8402,19 +8402,29 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                     flipped: flipped(e) || flipped(e.querySelector('svg'))}; });
         const names = [...document.querySelectorAll('.dcp-room-name')].filter(e => !e.hidden).map(e => {
             const r = e.getBoundingClientRect();
-            return {text: e.textContent, x: r.left + r.width / 2 - layer.left, flipped: flipped(e)}; });
-        return {width: layer.width, btns: btns, names: names,
+            return {text: e.textContent, x: r.left + r.width / 2 - layer.left, y: r.top + r.height / 2 - layer.top,
+                    flipped: flipped(e)}; });
+        const row = (axis) => document.querySelector('.dcp-mirror[data-axis="' + axis + '"]');
+        const plan = document.getElementById('dc-plan');
+        return {width: layer.width, height: layer.height, btns: btns, names: names,
                 rooms: [...document.querySelectorAll('.dcp-rooms .dcp-room')].map(e => { const q = e.getBoundingClientRect();
                     return [q.left - layer.left, q.right - layer.left]; }),
+                roomsY: [...document.querySelectorAll('.dcp-rooms .dcp-room')].map(e => { const q = e.getBoundingClientRect();
+                    return [q.top - layer.top, q.bottom - layer.top]; }),
                 flip: (() => { const f = document.querySelector('.dcp-flip'), t = f && f.transform.baseVal.consolidate();
                     return t ? [t.matrix.a, t.matrix.d] : null; })(),
-                state: document.querySelector('.dcp-mirror-state').textContent.trim(),
-                stateColour: getComputedStyle(document.querySelector('.dcp-mirror-state')).color,
-                mutedColour: getComputedStyle(document.querySelector('.dcp-seg-btn:not(.active):not(.dcp-mirror)')).color,
-                mirrored: document.getElementById('dc-plan').classList.contains('dcp-mirrored'),
+                state: row('h').querySelector('.dcp-mirror-state').textContent.trim(),
+                stateV: row('v').querySelector('.dcp-mirror-state').textContent.trim(),
+                stateColour: getComputedStyle(row('h').querySelector('.dcp-mirror-state')).color,
+                mutedColour: getComputedStyle(document.querySelector('.dcp-seg-btn:not(.active)')).color,
+                mirrored: plan.classList.contains('dcp-mirrored'),
+                axes: [plan.classList.contains('dcp-mirror-h'), plan.classList.contains('dcp-mirror-v')],
                 stored: localStorage.getItem('dc.plan.mirror'),
-                pressed: document.querySelector('.dcp-mirror').getAttribute('aria-pressed')};"""
-    MIRROR_JS = "document.querySelector('.dcp-mirror').click()"
+                pressed: row('h').getAttribute('aria-pressed'), pressedV: row('v').getAttribute('aria-pressed'),
+                rows: [...document.querySelectorAll('.dcp-mirror-card .dcp-mirror')].map(e => e.textContent.trim())};"""
+    # "Flip horizontally" and "Flip vertically" in the Mirror plan card (#72).
+    MIRROR_JS = "document.querySelector('.dcp-mirror[data-axis=\"h\"]').click()"
+    MIRROR_V_JS = "document.querySelector('.dcp-mirror[data-axis=\"v\"]').click()"
 
     def test_mirror_flips_the_plan_but_not_its_text_and_taps_hit_the_right_device(self):
         """#61: Mirror flips the plan left to right on this screen only. Pins
@@ -8441,7 +8451,8 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         b.execute_script(self.MIRROR_JS)
         wait.until(lambda x: x.execute_script(self.VIEW_JS)["mirrored"])
         after = b.execute_script(self.VIEW_JS)
-        self.assertEqual((after["stored"], after["pressed"], after["state"]), ("1", "true", "On"))
+        self.assertEqual((json.loads(after["stored"]), after["pressed"], after["state"]), ({"h": True, "v": False}, "true", "On"))
+        self.assertEqual((after["axes"], after["pressedV"], after["stateV"]), ([True, False], "false", "Off"))
         # The SVG drawing itself is flipped (x scaled by -1, y untouched), and
         # every room is drawn at the mirror image of where it was.
         self.assertEqual(after["flip"], [-1, 1], after["flip"])
@@ -8486,6 +8497,200 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         wait.until(lambda x: not x.execute_script(self.VIEW_JS)["mirrored"])
         self.assertIsNone(b.execute_script(self.VIEW_JS)["stored"])
         self.assertEqual(store.published().revision, rev)
+
+    def _set_mirror(self, b, h, v):
+        """Click the Mirror plan card's toggles until it shows (h, v)."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        now = b.execute_script(self.VIEW_JS)["axes"]
+        if now[0] != h:
+            b.execute_script(self.MIRROR_JS)
+        if now[1] != v:
+            b.execute_script(self.MIRROR_V_JS)
+        WebDriverWait(b, 15).until(lambda x: x.execute_script(self.VIEW_JS)["axes"] == [h, v])
+
+    def test_mirror_plan_flips_either_way_or_both_with_text_upright_and_lines_on_their_buttons(self):
+        """#72: the Mirror plan card's two toggles flip the plan left to right,
+        top to bottom, or both. At each of the four settings the drawing has
+        that flip, every room and pin lands on its mirror image, names and
+        icons stay upright, a moved shade's line ends on the shade's own
+        button, a tap hits the right device, the setting is saved, and an
+        open panel closes when the plan flips. The plan itself is untouched."""
+        import math
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.ha.states["switch.patio_deck_heaters"] = {"state": "off", "attributes": {}}
+        self.ha.states["cover.living_shade"] = {"state": "open", "attributes": {"supported_features": 11}}
+        shade, heater = self._dev("cover.living_shade"), self._dev("switch.patio_deck_heaters")
+        doc = json.loads(json.dumps(self.doc))
+        op = next(o for o in doc["openings"] if o["device"] == shade)
+        op["shade_offset"] = {"x": 48, "y": 60}
+        self._republish(doc)
+        rev = store.published().revision
+        b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        base = b.execute_script(self.VIEW_JS)
+        self.assertEqual(base["rows"], ["Flip horizontallyOff", "Flip verticallyOff"])
+        self.assertEqual((base["axes"], base["flip"], base["stored"]), ([False, False], None, None))
+        W, H = base["width"], base["height"]
+        taps = 0
+        for h, v, shot in [(True, False, "h"), (False, True, "v"), (True, True, "hv"), (False, False, "none")]:
+            with self.subTest(h=h, v=v):
+                # A shade's panel is open; flipping the plan closes it.
+                spot = next(x for x in b.execute_script(self.VIEW_JS)["btns"] if x["device"] == shade)
+                b.execute_script(self.CLICK_AT_JS, spot["cx"], spot["cy"])
+                self.assertEqual(wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS)), "Shade")
+                self._set_mirror(b, h, v)
+                self.assertFalse(b.execute_script(self.PANEL_NAME_JS), "a panel stayed open over the flipped plan")
+                now = b.execute_script(self.VIEW_JS)
+                onoff = lambda x: "On" if x else "Off"  # noqa: E731
+                self.assertEqual((now["state"], now["stateV"], now["pressed"], now["pressedV"]),
+                                 (onoff(h), onoff(v), str(h).lower(), str(v).lower()))
+                self.assertEqual(now["mirrored"], h or v)
+                self.assertEqual(json.loads(now["stored"]) if now["stored"] else None,
+                                 {"h": h, "v": v} if (h or v) else None)
+                # The drawing's own flip, and every room at its mirror image.
+                self.assertEqual(now["flip"], [-1 if h else 1, -1 if v else 1] if (h or v) else None)
+                mx = lambda x: W - x if h else x  # noqa: E731
+                my = lambda y: H - y if v else y  # noqa: E731
+                for (l0, r0), (l1, r1) in zip(base["rooms"], now["rooms"]):
+                    self.assertAlmostEqual(l1, min(mx(l0), mx(r0)), delta=2)
+                    self.assertAlmostEqual(r1, max(mx(l0), mx(r0)), delta=2)
+                for (t0, b0), (t1, b1) in zip(base["roomsY"], now["roomsY"]):
+                    self.assertAlmostEqual(t1, min(my(t0), my(b0)), delta=2)
+                    self.assertAlmostEqual(b1, max(my(t0), my(b0)), delta=2)
+                # Pins at their mirror image, give or take the layout's nudges:
+                # a pin nudged off a neighbour goes the same way (up first)
+                # however the plan is flipped, so flipped it can sit two
+                # nudges (a button and its gap, each) from the exact image.
+                for dev in {x["device"] for x in base["btns"]}:
+                    was = sorted((round(mx(x["x"])), round(my(x["y"]))) for x in base["btns"] if x["device"] == dev)
+                    got = sorted((round(x["x"]), round(x["y"])) for x in now["btns"] if x["device"] == dev)
+                    self.assertEqual(len(was), len(got), dev)
+                    for (wx, wy), (nx, ny) in zip(was, got):
+                        self.assertLessEqual(math.hypot(wx - nx, wy - ny), 2 * 64 + 4, (h, v, dev, was, got))
+                # Names and icons upright: nothing on them or above them is flipped.
+                self.assertTrue(now["names"])
+                for x in now["names"] + now["btns"]:
+                    self.assertFalse(x["flipped"], (h, v, x))
+                if h:
+                    nm = {n["text"]: n["x"] for n in now["names"]}
+                    self.assertGreater(nm["Living"], nm["Office"])
+                # The moved shade's line: from its window to the shade's own
+                # button, off to the side the flips put it.
+                ln = wait.until(lambda x: x.execute_script(self.LEADER_JS, op["id"]))
+                mine = [(x["cx"], x["cy"]) for x in now["btns"] if x["device"] == shade]
+                near = min(math.hypot(x - ln["button"][0], y - ln["button"][1]) for x, y in mine)
+                self.assertLess(near, 2, (h, v, ln, mine))
+                self.assertEqual(ln["button"][0] < ln["window"][0], h, (h, v, ln))
+                self.assertEqual(ln["button"][1] < ln["window"][1], v, (h, v, ln))
+                if shot != "none":
+                    self._shots("i72-mirror-%s-1920.png" % shot)
+                # A tap on the heater where it now is switches the heater.
+                spot = next(x for x in now["btns"] if x["device"] == heater)
+                b.execute_script(self.CLICK_AT_JS, spot["cx"], spot["cy"])
+                taps += 1
+                wait.until(lambda x: self.call.call_count == taps)
+                self.assertEqual(self.call.call_args.args[2], "switch.patio_deck_heaters")
+        self.assertEqual(store.published().revision, rev)
+
+    def test_mirror_plan_reads_an_old_screens_setting_and_ignores_junk(self):
+        """#72: a screen mirrored before this change saved "1": it opens
+        flipped left to right only, and the setting is rewritten in the new
+        form. A saved {"h", "v"} is read back as is; anything else is both
+        off (left as it was until a toggle is used)."""
+        b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
+        cases = [("1", [True, False], {"h": True, "v": False}),
+                 ('{"h":false,"v":true}', [False, True], {"h": False, "v": True}),
+                 ('{"h":true,"v":true}', [True, True], {"h": True, "v": True}),
+                 ("0", [False, False], None), ("true", [False, False], None), ('{"h":"yes"}', [False, False], None),
+                 ("[1]", [False, False], None), ("not json", [False, False], None)]
+        for raw, axes, saved in cases:
+            with self.subTest(raw=raw):
+                b.execute_script("localStorage.setItem('dc.plan.mirror', arguments[0])", raw)
+                self._open_guest(b)
+                got = b.execute_script(self.VIEW_JS)
+                self.assertEqual(got["axes"], axes)
+                self.assertEqual(got["mirrored"], any(axes))
+                self.assertEqual((got["state"], got["stateV"]), tuple("On" if a else "Off" for a in axes))
+                self.assertEqual(got["flip"], [-1 if axes[0] else 1, -1 if axes[1] else 1] if any(axes) else None)
+                if saved is None:
+                    self.assertEqual(got["stored"], raw)
+                else:
+                    self.assertEqual(json.loads(got["stored"]), saved)
+        # The first toggle replaces a junk value.
+        b.execute_script(self.MIRROR_V_JS)
+        self.assertEqual(json.loads(b.execute_script(self.VIEW_JS)["stored"]), {"h": False, "v": True})
+
+    # The Mirror plan card's shape and the legend's place on the screen.
+    CARD_FIT_JS = """
+        const c = document.querySelector('.dcp-mirror-card'), r = c.getBoundingClientRect();
+        const rows = [...c.querySelectorAll('.dcp-mirror')].map(e => e.getBoundingClientRect());
+        const t = c.querySelector('.dcp-mirror-title'), hint = c.querySelector('.dcp-mirror-hint');
+        const side = document.querySelector('.dcp-side'), lg = document.querySelector('.dcp-legend');
+        return {height: r.height, label: c.getAttribute('aria-label'), titleShown: !!(t && t.offsetParent),
+                rows: rows.map(q => [Math.round(q.left), Math.round(q.top), Math.round(q.width), Math.round(q.height)]),
+                hintLines: Math.round(hint.getBoundingClientRect().height / parseFloat(getComputedStyle(hint).lineHeight)),
+                hintCut: hint.scrollWidth > hint.clientWidth + 1,
+                namesCut: [...c.querySelectorAll('.dcp-mirror-name')].map(n => n.scrollWidth > n.clientWidth + 1
+                    || n.getBoundingClientRect().height > 1.5 * parseFloat(getComputedStyle(n).lineHeight)),
+                // Room between each label's text and its On/Off pill (negative = overlap).
+                pillRoom: [...c.querySelectorAll('.dcp-mirror')].map(e => {
+                    const n = e.querySelector('.dcp-mirror-name'), rg = document.createRange();
+                    rg.selectNodeContents(n);
+                    return e.querySelector('.dcp-mirror-state').getBoundingClientRect().left - rg.getBoundingClientRect().right; }),
+                pageScrolls: document.scrollingElement.scrollHeight > innerHeight + 1,
+                legendBottom: lg.getBoundingClientRect().bottom, legendShown: !!lg.offsetParent,
+                sideBottom: side.getBoundingClientRect().bottom, sideScrolls: side.scrollHeight > side.clientHeight + 1,
+                vh: innerHeight};"""
+
+    def test_mirror_card_is_compact_on_the_wall_so_the_legend_fits_and_stacks_on_a_phone(self):
+        """#72 UX: on the 1920x1080 wall screen the Mirror plan card is about
+        96 px: the two 56 px toggles side by side, equal width, 8 px apart,
+        "Changes this screen only." on one line under them, no visible
+        heading (the group is still named "Mirror plan"). The whole legend
+        then fits on the screen with no scrolling. A phone keeps the stacked
+        rows under a heading."""
+        b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
+        self._open_guest(b)
+        for h, v in [(False, False), (True, True)]:
+            with self.subTest(h=h, v=v):
+                self._set_mirror(b, h, v)
+                fit = b.execute_script(self.CARD_FIT_JS)
+                self.assertEqual(fit["label"], "Mirror plan")
+                self.assertFalse(fit["titleShown"], fit)
+                (lh, th, wh, hh), (lv, tv, wv, hv) = fit["rows"]
+                self.assertEqual((th, hh, hv), (tv, 56, 56), fit)
+                self.assertLessEqual(abs(wh - wv), 1, fit)
+                self.assertEqual(lv - (lh + wh), 8, fit)
+                self.assertEqual((fit["hintLines"], fit["hintCut"]), (1, False), fit)
+                self.assertEqual(fit["namesCut"], [False, False], fit)   # one line each, nothing cut off
+                self.assertTrue(all(x >= 4 for x in fit["pillRoom"]), fit)   # clear of its On/Off pill
+                self.assertFalse(fit["pageScrolls"], fit)
+                self.assertLessEqual(fit["height"], 100, fit)
+                self.assertTrue(fit["legendShown"], fit)
+                self.assertLessEqual(fit["legendBottom"], fit["vh"], fit)
+                self.assertLessEqual(fit["legendBottom"], fit["sideBottom"] + 0.5, fit)
+                self.assertFalse(fit["sideScrolls"], fit)
+        self._shots("i72-settings-card-r2-1920.png")
+        # Tablet widths (a 360 px side column) and a phone: stacked rows,
+        # each label on one line and clear of its pill. A phone adds a heading.
+        for w, ht, mobile in [(1180, 820, False), (1280, 800, False), (390, 844, True)]:
+            with self.subTest(width=w):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": w, "height": ht, "deviceScaleFactor": 1, "mobile": mobile})
+                self._open_guest(b)
+                fit = b.execute_script(self.CARD_FIT_JS)
+                self.assertEqual(fit["titleShown"], mobile, fit)
+                (lh, th, wh, _), (lv, tv, wv, _) = fit["rows"]
+                self.assertEqual((lh, wh), (lv, wv), fit)
+                self.assertGreater(tv, th, fit)
+                self.assertEqual(fit["namesCut"], [False, False], fit)
+                self.assertTrue(all(x >= 4 for x in fit["pillRoom"]), fit)
+                if w == 1180:
+                    self._shots("i72-settings-card-r3-1180.png")
 
     # The shade's line back to its window, in screen px: each end, from the
     # SVG's own transform (so Mirror's flip is in it).

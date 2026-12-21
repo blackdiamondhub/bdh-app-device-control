@@ -232,15 +232,33 @@
 /* Inside/Outside and the floor tabs: two cards on wide screens, one row on a phone */
 .dcp-tabsrow { display: contents; }
 .dcp-short { display: none; }
-/* Mirror: a view option for this screen (flips the plan left to right) */
-.dcp-mirror { display: inline-flex; align-items: center; justify-content: center; gap: 10px; color: var(--dcp-text); }
-.dcp-mirror-ic { width: 22px; height: 22px; flex: none; }
+/* Mirror plan: a view option for this screen. Two On/Off toggles (left to
+   right, top to bottom); both on flips both ways. Wide: side by side in a
+   ~96 px card with no visible heading, pulled 6 px closer to its
+   neighbours so the legend still fits a 1080 screen. Phone: stacked rows. */
+.dcp-mirror-card { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; margin: -6px 0; }
+.dcp-mirror-title { font-size: 1.2rem; font-weight: 700; color: var(--dcp-text); padding: 0 4px 2px; }
+.dcp-mirror-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.dcp-mirror {
+    display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 56px; padding: 0 8px;
+    border: 1px solid rgba(200, 215, 240, .2); border-radius: 10px; background: transparent;
+    color: var(--dcp-text); font-size: 1rem; line-height: 1.15; text-align: left; cursor: pointer;
+}
+.dcp-mirror.active { background: #1a2740; border-color: rgba(120, 184, 255, .5); }
+.dcp-mirror:active { background: #22324f; }
+.dcp-mirror:focus-visible { outline: 3px solid var(--dcp-blue); outline-offset: 2px; }
+.dcp-mirror-ic { width: 20px; height: 20px; flex: none; }
+.dcp-mirror-name { flex: 1; min-width: 0; white-space: nowrap; }
 /* On / Off pill: Off is outlined in full text colour (not muted), On is filled */
 .dcp-mirror-state {
-    min-width: 48px; padding: 3px 10px; border-radius: 999px; font-size: 1rem; font-weight: 700;
-    border: 2px solid currentColor; line-height: 1.2;
+    flex: none; min-width: 42px; padding: 2px 6px; border-radius: 999px; font-size: .9rem; font-weight: 700;
+    border: 2px solid currentColor; line-height: 1.2; text-align: center;
 }
 .dcp-mirror.active .dcp-mirror-state { background: var(--dcp-blue); border-color: var(--dcp-blue); color: #0b1322; }
+.dcp-mirror-hint {
+    color: var(--dcp-muted); font-size: .9rem; line-height: 1.2; padding: 0 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* More controls sheet */
 .dcp-sheet-back {
@@ -282,6 +300,14 @@
     .dcp { grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; }
     .dcp-sum-head { font-size: 1.5rem; }
     .dcp-legend { display: none; }
+    /* A 360 px side column can't fit the toggles side by side: stack them
+       as on a phone (the group keeps its name; no legend to make room for). */
+    .dcp-mirror-card { padding: 14px 16px 16px; gap: 8px; margin: 0; }
+    .dcp-mirror-pair { grid-template-columns: 1fr; }
+    .dcp-mirror { gap: 12px; padding: 0 14px; font-size: 1.1rem; }
+    .dcp-mirror-ic { width: 22px; height: 22px; }
+    .dcp-mirror-state { min-width: 52px; padding: 3px 10px; font-size: 1rem; }
+    .dcp-mirror-hint { font-size: .95rem; padding: 2px 4px 0; white-space: normal; }
 }
 
 /* Phone: one column, the plan between the floor tabs and the summary. */
@@ -293,8 +319,6 @@
     .dcp-tabsrow > .dcp-seg { flex: 1 1 0; min-width: 0; padding: 4px; gap: 4px; }
     .dcp-tabsrow > .dcp-seg[hidden] { display: none; }
     .dcp-tabsrow .dcp-seg-btn { padding: 0 4px; min-width: 0; }
-    .dcp-tabsrow > .dcp-viewopts { flex: none; }
-    .dcp-tabsrow .dcp-mirror { padding: 0 12px; gap: 6px; }
     .dcp-long { display: none; }
     .dcp-short { display: inline; }
     .dcp-cell { order: 2; display: block; }
@@ -307,6 +331,7 @@
     .dcp-summary { order: 3; }
     .dcp-more { order: 4; }
     .dcp-legend { order: 5; display: flex; }
+    .dcp-mirror-card { order: 6; }
     .dcp-svg, .dcp-layer { inset: 8px; }
     .dcp-svg { width: calc(100% - 16px); height: calc(100% - 16px); }
     .dcp-seg-btn { min-height: 52px; font-size: 1.05rem; }
