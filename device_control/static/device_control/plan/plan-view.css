@@ -300,6 +300,14 @@
     .dcp { grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; }
     .dcp-sum-head { font-size: 1.5rem; }
     .dcp-legend { display: none; }
+    /* A 360 px side column can't fit the toggles side by side: stack them
+       as on a phone (the group keeps its name; no legend to make room for). */
+    .dcp-mirror-card { padding: 14px 16px 16px; gap: 8px; margin: 0; }
+    .dcp-mirror-pair { grid-template-columns: 1fr; }
+    .dcp-mirror { gap: 12px; padding: 0 14px; font-size: 1.1rem; }
+    .dcp-mirror-ic { width: 22px; height: 22px; }
+    .dcp-mirror-state { min-width: 52px; padding: 3px 10px; font-size: 1rem; }
+    .dcp-mirror-hint { font-size: .95rem; padding: 2px 4px 0; white-space: normal; }
 }
 
 /* Phone: one column, the plan between the floor tabs and the summary. */
@@ -323,12 +331,7 @@
     .dcp-summary { order: 3; }
     .dcp-more { order: 4; }
     .dcp-legend { order: 5; display: flex; }
-    .dcp-mirror-card { order: 6; padding: 14px 16px 16px; gap: 8px; margin: 0; }
-    .dcp-mirror-pair { grid-template-columns: 1fr; }
-    .dcp-mirror { gap: 12px; padding: 0 14px; font-size: 1.1rem; }
-    .dcp-mirror-ic { width: 22px; height: 22px; }
-    .dcp-mirror-state { min-width: 52px; padding: 3px 10px; font-size: 1rem; }
-    .dcp-mirror-hint { font-size: .95rem; padding: 2px 4px 0; white-space: normal; }
+    .dcp-mirror-card { order: 6; }
     .dcp-svg, .dcp-layer { inset: 8px; }
     .dcp-svg { width: calc(100% - 16px); height: calc(100% - 16px); }
     .dcp-seg-btn { min-height: 52px; font-size: 1.05rem; }

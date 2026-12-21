@@ -8635,6 +8635,11 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 hintCut: hint.scrollWidth > hint.clientWidth + 1,
                 namesCut: [...c.querySelectorAll('.dcp-mirror-name')].map(n => n.scrollWidth > n.clientWidth + 1
                     || n.getBoundingClientRect().height > 1.5 * parseFloat(getComputedStyle(n).lineHeight)),
+                // Room between each label's text and its On/Off pill (negative = overlap).
+                pillRoom: [...c.querySelectorAll('.dcp-mirror')].map(e => {
+                    const n = e.querySelector('.dcp-mirror-name'), rg = document.createRange();
+                    rg.selectNodeContents(n);
+                    return e.querySelector('.dcp-mirror-state').getBoundingClientRect().left - rg.getBoundingClientRect().right; }),
                 pageScrolls: document.scrollingElement.scrollHeight > innerHeight + 1,
                 legendBottom: lg.getBoundingClientRect().bottom, legendShown: !!lg.offsetParent,
                 sideBottom: side.getBoundingClientRect().bottom, sideScrolls: side.scrollHeight > side.clientHeight + 1,
@@ -8662,6 +8667,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 self.assertEqual(lv - (lh + wh), 8, fit)
                 self.assertEqual((fit["hintLines"], fit["hintCut"]), (1, False), fit)
                 self.assertEqual(fit["namesCut"], [False, False], fit)   # one line each, nothing cut off
+                self.assertTrue(all(x >= 4 for x in fit["pillRoom"]), fit)   # clear of its On/Off pill
                 self.assertFalse(fit["pageScrolls"], fit)
                 self.assertLessEqual(fit["height"], 100, fit)
                 self.assertTrue(fit["legendShown"], fit)
@@ -8669,14 +8675,22 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 self.assertLessEqual(fit["legendBottom"], fit["sideBottom"] + 0.5, fit)
                 self.assertFalse(fit["sideScrolls"], fit)
         self._shots("i72-settings-card-r2-1920.png")
-        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
-            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
-        self._open_guest(b)
-        fit = b.execute_script(self.CARD_FIT_JS)
-        self.assertTrue(fit["titleShown"], fit)
-        (lh, th, wh, _), (lv, tv, wv, _) = fit["rows"]
-        self.assertEqual(lh, lv, fit)
-        self.assertGreater(tv, th, fit)
+        # Tablet widths (a 360 px side column) and a phone: stacked rows,
+        # each label on one line and clear of its pill. A phone adds a heading.
+        for w, ht, mobile in [(1180, 820, False), (1280, 800, False), (390, 844, True)]:
+            with self.subTest(width=w):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": w, "height": ht, "deviceScaleFactor": 1, "mobile": mobile})
+                self._open_guest(b)
+                fit = b.execute_script(self.CARD_FIT_JS)
+                self.assertEqual(fit["titleShown"], mobile, fit)
+                (lh, th, wh, _), (lv, tv, wv, _) = fit["rows"]
+                self.assertEqual((lh, wh), (lv, wv), fit)
+                self.assertGreater(tv, th, fit)
+                self.assertEqual(fit["namesCut"], [False, False], fit)
+                self.assertTrue(all(x >= 4 for x in fit["pillRoom"]), fit)
+                if w == 1180:
+                    self._shots("i72-settings-card-r3-1180.png")
 
     # The shade's line back to its window, in screen px: each end, from the
     # SVG's own transform (so Mirror's flip is in it).
