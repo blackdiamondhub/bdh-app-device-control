@@ -326,15 +326,18 @@ function mount(root) {
         if (PHONE.addEventListener && !phoneHooked) { PHONE.addEventListener('change', onPhoneChange); phoneHooked = true; }
     }
     // The "Mirror plan" card: two On/Off toggles, one per direction (both on
-    // flips both ways). In the side column under the tabs; last on a phone.
-    // Controls only (not built in Preview).
+    // flips both ways). In the side column under the tabs, the toggles side
+    // by side and no visible heading (the group keeps it as its name); last
+    // on a phone, stacked under a heading. Controls only (not in Preview).
     function buildViewOpts() {
         ui.viewOpts = el('div', 'dcp-card dcp-viewopts dcp-mirror-card');
         ui.viewOpts.setAttribute('role', 'group');
-        var title = el('div', 'dcp-mirror-title', 'Mirror plan');
-        title.id = 'dcp-mirror-title';
-        ui.viewOpts.setAttribute('aria-labelledby', title.id);
+        ui.viewOpts.setAttribute('aria-label', 'Mirror plan');
+        var title = el('div', 'dcp-mirror-title dcp-phone-only', 'Mirror plan');
+        title.setAttribute('aria-hidden', 'true');
         ui.viewOpts.appendChild(title);
+        var pair = el('div', 'dcp-mirror-pair');
+        ui.viewOpts.appendChild(pair);
         var ICON = '<svg class="dcp-mirror-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"' +
             ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g%T><path d="M12 3v18" stroke-dasharray="2 3"/>' +
             '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></g></svg>';
@@ -350,7 +353,7 @@ function mount(root) {
                 // Its state in words, so Off reads as a setting, not a dimmed button.
                 r.appendChild(el('span', 'dcp-mirror-state', 'Off'));
                 r.addEventListener('click', function () { setMirror(a[0], !mirror[a[0]]); });
-                ui.viewOpts.appendChild(r);
+                pair.appendChild(r);
                 return r;
             });
         ui.viewOpts.appendChild(el('div', 'dcp-mirror-hint', 'Changes this screen only.'));

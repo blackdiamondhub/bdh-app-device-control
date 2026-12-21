@@ -8622,6 +8622,57 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         # The first toggle replaces a junk value.
         b.execute_script(self.MIRROR_V_JS)
         self.assertEqual(json.loads(b.execute_script(self.VIEW_JS)["stored"]), {"h": False, "v": True})
+
+    # The Mirror plan card's shape and the legend's place on the screen.
+    CARD_FIT_JS = """
+        const c = document.querySelector('.dcp-mirror-card'), r = c.getBoundingClientRect();
+        const rows = [...c.querySelectorAll('.dcp-mirror')].map(e => e.getBoundingClientRect());
+        const t = c.querySelector('.dcp-mirror-title'), hint = c.querySelector('.dcp-mirror-hint');
+        const side = document.querySelector('.dcp-side'), lg = document.querySelector('.dcp-legend');
+        return {height: r.height, label: c.getAttribute('aria-label'), titleShown: !!(t && t.offsetParent),
+                rows: rows.map(q => [Math.round(q.left), Math.round(q.top), Math.round(q.width), Math.round(q.height)]),
+                hintLines: Math.round(hint.getBoundingClientRect().height / parseFloat(getComputedStyle(hint).lineHeight)),
+                hintCut: hint.scrollWidth > hint.clientWidth + 1,
+                legendBottom: lg.getBoundingClientRect().bottom, legendShown: !!lg.offsetParent,
+                sideBottom: side.getBoundingClientRect().bottom, sideScrolls: side.scrollHeight > side.clientHeight + 1,
+                vh: innerHeight};"""
+
+    def test_mirror_card_is_compact_on_the_wall_so_the_legend_fits_and_stacks_on_a_phone(self):
+        """#72 UX: on the 1920x1080 wall screen the Mirror plan card is about
+        96 px: the two 56 px toggles side by side, equal width, 8 px apart,
+        "Changes this screen only." on one line under them, no visible
+        heading (the group is still named "Mirror plan"). The whole legend
+        then fits on the screen with no scrolling. A phone keeps the stacked
+        rows under a heading."""
+        b = self._wide()
+        self.addCleanup(lambda: b.execute_script("try { localStorage.clear() } catch (e) {}"))
+        self._open_guest(b)
+        for h, v in [(False, False), (True, True)]:
+            with self.subTest(h=h, v=v):
+                self._set_mirror(b, h, v)
+                fit = b.execute_script(self.CARD_FIT_JS)
+                self.assertEqual(fit["label"], "Mirror plan")
+                self.assertFalse(fit["titleShown"], fit)
+                (lh, th, wh, hh), (lv, tv, wv, hv) = fit["rows"]
+                self.assertEqual((th, hh, hv), (tv, 56, 56), fit)
+                self.assertLessEqual(abs(wh - wv), 1, fit)
+                self.assertEqual(lv - (lh + wh), 8, fit)
+                self.assertEqual((fit["hintLines"], fit["hintCut"]), (1, False), fit)
+                self.assertLessEqual(fit["height"], 100, fit)
+                self.assertTrue(fit["legendShown"], fit)
+                self.assertLessEqual(fit["legendBottom"], fit["vh"], fit)
+                self.assertLessEqual(fit["legendBottom"], fit["sideBottom"] + 0.5, fit)
+                self.assertFalse(fit["sideScrolls"], fit)
+        self._shots("i72-settings-card-r2-1920.png")
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+        self._open_guest(b)
+        fit = b.execute_script(self.CARD_FIT_JS)
+        self.assertTrue(fit["titleShown"], fit)
+        (lh, th, wh, _), (lv, tv, wv, _) = fit["rows"]
+        self.assertEqual(lh, lv, fit)
+        self.assertGreater(tv, th, fit)
+
     # The shade's line back to its window, in screen px: each end, from the
     # SVG's own transform (so Mirror's flip is in it).
     LEADER_JS = """
