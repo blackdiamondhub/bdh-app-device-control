@@ -8559,13 +8559,16 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 for (t0, b0), (t1, b1) in zip(base["roomsY"], now["roomsY"]):
                     self.assertAlmostEqual(t1, min(my(t0), my(b0)), delta=2)
                     self.assertAlmostEqual(b1, max(my(t0), my(b0)), delta=2)
-                # Pins at their mirror image (a button's width for layout nudges).
+                # Pins at their mirror image, give or take the layout's nudges:
+                # a pin nudged off a neighbour goes the same way (up first)
+                # however the plan is flipped, so flipped it can sit two
+                # nudges (a button and its gap, each) from the exact image.
                 for dev in {x["device"] for x in base["btns"]}:
                     was = sorted((round(mx(x["x"])), round(my(x["y"]))) for x in base["btns"] if x["device"] == dev)
                     got = sorted((round(x["x"]), round(x["y"])) for x in now["btns"] if x["device"] == dev)
                     self.assertEqual(len(was), len(got), dev)
                     for (wx, wy), (nx, ny) in zip(was, got):
-                        self.assertLessEqual(math.hypot(wx - nx, wy - ny), 64, (h, v, dev, was, got))
+                        self.assertLessEqual(math.hypot(wx - nx, wy - ny), 2 * 64 + 4, (h, v, dev, was, got))
                 # Names and icons upright: nothing on them or above them is flipped.
                 self.assertTrue(now["names"])
                 for x in now["names"] + now["btns"]:
