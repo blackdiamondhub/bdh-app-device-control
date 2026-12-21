@@ -240,18 +240,18 @@
 .dcp-mirror-title { font-size: 1.2rem; font-weight: 700; color: var(--dcp-text); padding: 0 4px 2px; }
 .dcp-mirror-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .dcp-mirror {
-    display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; height: 56px; padding: 0 10px;
+    display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 56px; padding: 0 8px;
     border: 1px solid rgba(200, 215, 240, .2); border-radius: 10px; background: transparent;
-    color: var(--dcp-text); font-size: 1.05rem; line-height: 1.15; text-align: left; cursor: pointer;
+    color: var(--dcp-text); font-size: 1rem; line-height: 1.15; text-align: left; cursor: pointer;
 }
 .dcp-mirror.active { background: #1a2740; border-color: rgba(120, 184, 255, .5); }
 .dcp-mirror:active { background: #22324f; }
 .dcp-mirror:focus-visible { outline: 3px solid var(--dcp-blue); outline-offset: 2px; }
-.dcp-mirror-ic { width: 22px; height: 22px; flex: none; }
-.dcp-mirror-name { flex: 1; min-width: 0; }
+.dcp-mirror-ic { width: 20px; height: 20px; flex: none; }
+.dcp-mirror-name { flex: 1; min-width: 0; white-space: nowrap; }
 /* On / Off pill: Off is outlined in full text colour (not muted), On is filled */
 .dcp-mirror-state {
-    flex: none; min-width: 46px; padding: 2px 8px; border-radius: 999px; font-size: .95rem; font-weight: 700;
+    flex: none; min-width: 42px; padding: 2px 6px; border-radius: 999px; font-size: .9rem; font-weight: 700;
     border: 2px solid currentColor; line-height: 1.2; text-align: center;
 }
 .dcp-mirror.active .dcp-mirror-state { background: var(--dcp-blue); border-color: var(--dcp-blue); color: #0b1322; }
@@ -326,6 +326,7 @@
     .dcp-mirror-card { order: 6; padding: 14px 16px 16px; gap: 8px; margin: 0; }
     .dcp-mirror-pair { grid-template-columns: 1fr; }
     .dcp-mirror { gap: 12px; padding: 0 14px; font-size: 1.1rem; }
+    .dcp-mirror-ic { width: 22px; height: 22px; }
     .dcp-mirror-state { min-width: 52px; padding: 3px 10px; font-size: 1rem; }
     .dcp-mirror-hint { font-size: .95rem; padding: 2px 4px 0; white-space: normal; }
     .dcp-svg, .dcp-layer { inset: 8px; }

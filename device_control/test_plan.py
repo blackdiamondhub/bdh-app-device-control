@@ -8633,6 +8633,9 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 rows: rows.map(q => [Math.round(q.left), Math.round(q.top), Math.round(q.width), Math.round(q.height)]),
                 hintLines: Math.round(hint.getBoundingClientRect().height / parseFloat(getComputedStyle(hint).lineHeight)),
                 hintCut: hint.scrollWidth > hint.clientWidth + 1,
+                namesCut: [...c.querySelectorAll('.dcp-mirror-name')].map(n => n.scrollWidth > n.clientWidth + 1
+                    || n.getBoundingClientRect().height > 1.5 * parseFloat(getComputedStyle(n).lineHeight)),
+                pageScrolls: document.scrollingElement.scrollHeight > innerHeight + 1,
                 legendBottom: lg.getBoundingClientRect().bottom, legendShown: !!lg.offsetParent,
                 sideBottom: side.getBoundingClientRect().bottom, sideScrolls: side.scrollHeight > side.clientHeight + 1,
                 vh: innerHeight};"""
@@ -8658,6 +8661,8 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 self.assertLessEqual(abs(wh - wv), 1, fit)
                 self.assertEqual(lv - (lh + wh), 8, fit)
                 self.assertEqual((fit["hintLines"], fit["hintCut"]), (1, False), fit)
+                self.assertEqual(fit["namesCut"], [False, False], fit)   # one line each, nothing cut off
+                self.assertFalse(fit["pageScrolls"], fit)
                 self.assertLessEqual(fit["height"], 100, fit)
                 self.assertTrue(fit["legendShown"], fit)
                 self.assertLessEqual(fit["legendBottom"], fit["vh"], fit)
