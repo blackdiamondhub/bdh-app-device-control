@@ -336,8 +336,8 @@ function mount(root) {
         ui.viewOpts.setAttribute('aria-labelledby', title.id);
         ui.viewOpts.appendChild(title);
         var ICON = '<svg class="dcp-mirror-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"' +
-            ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"%T><path d="M12 3v18" stroke-dasharray="2 3"/>' +
-            '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></svg>';
+            ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g%T><path d="M12 3v18" stroke-dasharray="2 3"/>' +
+            '<path d="M9 7 3 17h6z"/><path d="m15 7 6 10h-6z"/></g></svg>';
         ui.mirrorRows = [['h', 'Flip horizontally', 'Flip the plan left to right on this screen', ''],
             ['v', 'Flip vertically', 'Flip the plan top to bottom on this screen', ' transform="rotate(90 12 12)"']]
             .map(function (a) {
