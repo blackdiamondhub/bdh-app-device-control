@@ -526,17 +526,13 @@ def _set_heaters_fans(args, mode):
     if len(failed) == len(items):
         raise ToolError(f"Home Assistant couldn't switch {_light_names(items)[0]}.")
     done = [d for d in items if d not in failed]
-    timed = []
+    timed, at = [], None
     for d in done:
-        if d["entity_id"] not in appliances.AUTO_OFF_IDS:
-            continue
-        if on and mode != ADMIN:
-            at = appliances.schedule_off(d["entity_id"])
-            if at is not None:
-                timed.append(d)
-        else:
-            # Off, or an admin turning it on: no auto-off pending.
-            appliances.cancel_off(d["entity_id"])
+        # The same rule as the Deck tab and the floor plan.
+        when = appliances.after_switch(d["entity_id"], on, admin=mode == ADMIN)
+        if when is not None:
+            at = when
+            timed.append(d)
     named, plural = _light_names(done)
     text = f"{_cap(named)} {'are' if plural else 'is'} {'on' if on else 'off'}."
     if timed:

@@ -90,13 +90,15 @@ a named mood.
 reach the Deck Heaters; a fan by its room ("master bath fan"); a bare "bathroom fan" asks
 which one. The tool descriptions name the devices so the model maps "deck heater" to them.
 
-**Deck heaters auto-off.** When the assistant turns the deck heaters on for a guest (anyone
-not signed in) they are switched off again after **Deck heaters auto-off** (`heater_auto_off_minutes`,
-admin only, default 120, 0 = never), and the reply gives the time. The deadline is kept in the
+**Deck heaters auto-off.** When anyone but an admin turns the deck heaters on, by voice, from
+the Deck tab tile or from the floor plan, they are switched off again after **Deck heaters
+auto-off** (`heater_auto_off_minutes`, admin only, default 120, 0 = never). The reply, the tile
+("Off at 8:25 PM", hub time) and the plan's heater state give the time. Turning them on again
+restarts the countdown. The deadline is kept in the
 app's state (so it survives restarts) and a background worker (`device_control/worker.py`,
 every 30 s; `BDH_DEVICE_CONTROL_WORKER=0` disables it) turns them off when due, retrying while
-Home Assistant is down. Turning them on as an admin, turning them off, or using the Controls
-page cancels the pending auto-off.
+Home Assistant is down. Turning them on as an admin, or turning them off from anywhere,
+cancels the pending auto-off.
 
 **Not offered to the assistant**: the TVs tab's TV power sockets and the Sonos tab's PDU
 audio-rack outlets (`NOT_FOR_ASSISTANT` in `device_control/assistant.py`). They are power

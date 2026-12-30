@@ -5,8 +5,10 @@ Both are plain on/off switches. Matching is shared with the blinds and lights
 heaters" find the Deck Heaters; "powder room fan" finds that exhaust fan and
 "bathroom fan" (several floors) asks which.
 
-Devices flagged ``auto_off`` (the deck heaters) that a guest session
-(anyone not signed in) turns on go off again after the ``heater_auto_off_minutes`` setting.
+Devices flagged ``auto_off`` (the deck heaters) that anyone but an admin turns
+on, by voice, from the Deck tab or from the floor plan, go off again after the
+``heater_auto_off_minutes`` setting (:func:`after_switch`). Turning them on again
+restarts the countdown; turning them off, or an admin turning them on, clears it.
 The deadline is kept in the app's state, so a restart doesn't lose it, and
 :mod:`device_control.worker` turns the device off when it is due.
 """
@@ -78,7 +80,7 @@ def switch(device, on):
 # ---------------------------------------------------------------- auto-off
 
 def auto_off_minutes():
-    """Minutes a guest-on heater stays on; 0 means it isn't turned off."""
+    """Minutes a heater a guest turned on stays on; 0 means it isn't turned off."""
     try:
         value = int(app_setting(APP, AUTO_OFF_SETTING, DEFAULT_AUTO_OFF_MINUTES, cast=int))
     except (TypeError, ValueError):
@@ -122,6 +124,29 @@ def cancel_off(entity_id):
     due = pending()
     if due.pop(entity_id, None) is not None:
         _save(due)
+
+
+def after_switch(entity_id, on, admin):
+    """The one auto-off rule, after ``entity_id`` was switched successfully.
+
+    On, by anyone but an admin: (re)start its countdown. Off, or on by an
+    admin: nothing pending. Returns the off time, or None. Devices without
+    ``auto_off`` are left alone."""
+    if entity_id not in AUTO_OFF_IDS:
+        return None
+    if on and not admin:
+        return schedule_off(entity_id)
+    cancel_off(entity_id)
+    return None
+
+
+def off_at(entity_id, state, due=None):
+    """"8:25 PM" while ``entity_id`` is on with an auto-off pending, else None.
+    ``due`` is :func:`pending` (pass it in when asking about several)."""
+    if entity_id not in AUTO_OFF_IDS or not is_on(state):
+        return None
+    at = (pending() if due is None else due).get(entity_id)
+    return clock(at) if at is not None else None
 
 
 def enforce_auto_off(now=None):

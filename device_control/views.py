@@ -148,12 +148,17 @@ def device_control_states(request):
         return response
 
     result = {}
+    due = appliances.pending() if any(e in appliances.AUTO_OFF_IDS for e in raw_states) else {}
     for eid, data in raw_states.items():
         attrs = data.get("attributes", {})
         entry = {
             "state": data.get("state", "unknown"),
             "friendly_name": attrs.get("friendly_name", eid),
         }
+        # A heater on a guest's auto-off: when it goes off ("8:25 PM", hub time).
+        off_at = appliances.off_at(eid, data, due)
+        if off_at:
+            entry["off_at"] = off_at
         # Include position for covers
         pos = attrs.get("current_position")
         if pos is not None:
@@ -228,12 +233,16 @@ def device_control_action(request):
         success, error = False, str(exc)
 
     if success:
+        body = {"ok": True, "entity_id": entity_id, "action": action}
         if entity_id in appliances.AUTO_OFF_IDS:
-            # Someone used the Controls page: they decide now, not a guest's voice auto-off.
+            # The same rule as voice: on by anyone but an admin starts the
+            # auto-off countdown; off (or an admin's on) clears it.
             try:
-                appliances.cancel_off(entity_id)
+                at = appliances.after_switch(entity_id, action == "on", admin=is_admin(request))
+                if at is not None:
+                    body["off_at"] = appliances.clock(at)
             except Exception:  # noqa: BLE001
-                logger.warning("Couldn't clear the auto-off of %s", entity_id, exc_info=True)
-        return JsonResponse({"ok": True, "entity_id": entity_id, "action": action})
+                logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
+        return JsonResponse(body)
     else:
         return JsonResponse({"ok": False, "error": error}, status=502)

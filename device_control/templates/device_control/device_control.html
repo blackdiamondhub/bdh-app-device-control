@@ -96,6 +96,10 @@
     .dc-card-name { font-size: .92rem; font-weight: 500; line-height: 1.25; color: #e8eef5; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     .dc-card-meta { flex-shrink: 0; padding-top: .1rem; font-size: .74rem; font-weight: 600; letter-spacing: .06em; color: rgba(232,238,245,.45); font-variant-numeric: tabular-nums; }
     .dc-card.is-on .dc-card-meta { color: var(--warm); }
+    /* Deck heaters: "Off at 8:25 PM" under the name while a guest's auto-off is pending */
+    .dc-card-title { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+    .dc-card-offat { font-size: .78rem; font-weight: 600; letter-spacing: .02em; color: var(--warm); font-variant-numeric: tabular-nums; }
+    .dc-card-offat[hidden] { display: none; }
     .dc-card[data-type="cover"].is-on .dc-card-meta { color: var(--accent); }
 
     .dc-actions { display: flex; align-items: center; gap: .5rem; }
@@ -210,8 +214,9 @@
         .dc-card { padding: .7rem .75rem; gap: .7rem; border-radius: 16px; }
         .dc-card-icon-col { width: 42px; height: 42px; }
         /* On/off devices: name on the left, toggle on the right (TV sockets keep their power-cycle row below) */
-        .dc-card-body:has(> .dc-card-name):not(:has(.dc-powercycle-btn)) { flex-direction: row; align-items: center; gap: .6rem; }
-        .dc-card-body:not(:has(.dc-powercycle-btn)) > .dc-card-name { flex: 1; }
+        .dc-card-body:has(> .dc-card-name, > .dc-card-title):not(:has(.dc-powercycle-btn)) { flex-direction: row; align-items: center; gap: .6rem; }
+        .dc-card-body:not(:has(.dc-powercycle-btn)) > .dc-card-name,
+        .dc-card-body > .dc-card-title { flex: 1; }
         .dc-toggle::before { content: ''; position: absolute; inset: -6px -4px; }
         .dc-off-btn { width: 44px; height: 44px; }
         .dc-powercycle-btn { min-height: 44px; min-width: 44px; }
@@ -352,7 +357,14 @@
                             <i class="fas {{ dev.icon }} dc-card-icon" id="icon-{{ dev.entity_id|cut:'.' }}"></i>
                         </div>
                         <div class="dc-card-body">
+                            {% if dev.auto_off %}
+                            <div class="dc-card-title">
+                                <span class="dc-card-name">{{ dev.name }}</span>
+                                <span class="dc-card-offat" id="offat-{{ dev.entity_id|cut:'.' }}" hidden></span>
+                            </div>
+                            {% else %}
                             <span class="dc-card-name">{{ dev.name }}</span>
+                            {% endif %}
                             <div class="dc-actions">
                                 <div class="dc-toggle-wrapper" id="toggle-wrap-{{ dev.entity_id|cut:'.' }}">
                                     <span class="dc-toggle-label" id="toggle-label-{{ dev.entity_id|cut:'.' }}">Off</span>
@@ -669,6 +681,13 @@
             }
             meta.textContent = txt;
         }
+        // A heater a guest turned on: when its auto-off turns it off again.
+        const offAt = document.getElementById('offat-' + safeId);
+        if (offAt) {
+            const when = (!unavailable && info.state === 'on' && info.off_at) ? 'Off at ' + info.off_at : '';
+            offAt.textContent = when;
+            offAt.hidden = !when;
+        }
         card.querySelectorAll('.dc-brightness-slider, .dc-cover-slider').forEach(paintSlider);
     }
 
@@ -732,6 +751,8 @@
     function applyOptimisticState(entityId, action) {
         if (!entityStates[entityId]) return;
         const prev = JSON.parse(JSON.stringify(entityStates[entityId]));
+        // The server says when (and if) it goes off again; until then, no time.
+        delete entityStates[entityId].off_at;
         if (action === 'on')    entityStates[entityId].state = 'on';
         else if (action === 'off')  entityStates[entityId].state = 'off';
         else if (action === 'open') entityStates[entityId].state = 'open';
@@ -886,6 +907,10 @@
                 showFailure(entityId);
                 toggleCooldowns.delete(entityId);
                 return;
+            }
+            if (data.off_at && entityStates[entityId]) {
+                entityStates[entityId].off_at = data.off_at;
+                updateUI();
             }
             // Release cooldown and confirm with a real state fetch after HA processes
             setTimeout(() => {

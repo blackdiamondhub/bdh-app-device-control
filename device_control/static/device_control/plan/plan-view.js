@@ -791,7 +791,11 @@ function mount(root) {
             if (s.position != null) return shadePosText(s.position);
             return { open: 'Up', closed: 'Down', opening: 'Going up', closing: 'Going down' }[s.state] || s.state;
         }
-        if (s.state === 'on') return d.kind === 'light' && s.brightness != null ? 'On · ' + s.brightness + '%' : 'On';
+        if (s.state === 'on') {
+            if (d.kind === 'light' && s.brightness != null) return 'On · ' + s.brightness + '%';
+            // A heater a guest turned on: when its auto-off turns it off again.
+            return s.off_at ? 'On, off at ' + s.off_at : 'On';
+        }
         return s.state === 'off' ? 'Off' : s.state;
     }
 
@@ -1313,6 +1317,7 @@ function mount(root) {
     function act(d, action, value) {
         var prev = states[d.id] ? JSON.parse(JSON.stringify(states[d.id])) : null;
         var s = states[d.id] = states[d.id] || {};
+        delete s.off_at;   // the server says when (and if) it goes off again
         if (action === 'on') { s.state = 'on'; if (value != null) s.brightness = value; }
         else if (action === 'off') s.state = 'off';
         else if (action === 'set_position') s.position = value;
@@ -1336,6 +1341,12 @@ function mount(root) {
                     repaint();
                     toast(d.label + ': ' + (j.error || 'not responding right now').replace(/^./, function (c) { return c.toLowerCase(); }));
                     return;
+                }
+                if (j.off_at) {
+                    // A deck heater a guest turned on: say when it goes off.
+                    s.off_at = j.off_at;
+                    repaint();
+                    toast(d.label + ': on, off at ' + j.off_at);
                 }
                 setTimeout(function () { if (dead) return; busy[d.id] = 0; fetchStates(); }, 2500);
             })

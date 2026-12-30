@@ -1302,12 +1302,54 @@ class GuestApiTests(PlanTestBase):
         self.assertEqual(self.act("light", revision=old).status_code, 409)
         self.call.assert_not_called()
 
-    @patch("device_control.plan_views.appliances.cancel_off")
-    def test_heater_clears_auto_off_like_today(self, cancel):
+    @patch("device_control.plan_views.appliances.after_switch", return_value=None)
+    def test_heater_off_clears_the_auto_off(self, after):
         r = self.act("heater", "off")
         self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"ok": True})
         self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_off", "switch.patio_deck_heaters"))
-        cancel.assert_called_once_with("switch.patio_deck_heaters")
+        after.assert_called_once_with("switch.patio_deck_heaters", False, admin=False)
+
+    def test_heater_on_starts_the_auto_off_for_guests_only(self):
+        """#76: the plan's heater button gets the voice rule: a guest's on
+        starts the countdown and the reply says when; an admin's doesn't."""
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=ZoneInfo("America/Vancouver"))
+        with override_settings(TIME_ZONE="America/Vancouver"), \
+                patch("device_control.plan_views.appliances.after_switch", return_value=at) as after:
+            r = self.act("heater", "on")
+            self.assertEqual(r.json(), {"ok": True, "off_at": "8:25 PM"})
+            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=False)
+            after.reset_mock()
+            after.return_value = None
+            admin_client(self)
+            self.assertEqual(self.act("heater", "on").json(), {"ok": True})
+            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=True)
+            # Lights never touch the auto-off.
+            after.reset_mock()
+            self.act("light", "off")
+            after.assert_not_called()
+
+    def test_states_carry_the_heater_off_time(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=ZoneInfo("America/Vancouver"))
+        heater, light = self.p.dev["heater"], self.p.dev["light"]
+        url = reverse("device_control_plan_states") + f"?revision={self.pub.revision}"
+        with override_settings(TIME_ZONE="America/Vancouver"), \
+                patch("device_control.plan_views.appliances.pending",
+                      return_value={"switch.patio_deck_heaters": at}):
+            self.ha.states["switch.patio_deck_heaters"] = on()
+            states = self.client.get(url).json()["states"]
+            self.assertEqual(states[heater], {"state": "on", "off_at": "8:25 PM"})
+            self.assertNotIn("off_at", states[light])
+            # Off (at the switch, or by HA's own automation): no time.
+            self.ha.states["switch.patio_deck_heaters"] = {"state": "off", "attributes": {}}
+            self.assertEqual(self.client.get(url).json()["states"][heater], {"state": "off"})
+        with patch("device_control.plan_views.appliances.pending", return_value={}):
+            self.ha.states["switch.patio_deck_heaters"] = on()
+            self.assertEqual(self.client.get(url).json()["states"][heater], {"state": "on"})
 
     def test_states(self):
         self.ha.states["cover.living_shade"] = {"state": "unavailable", "attributes": {}}

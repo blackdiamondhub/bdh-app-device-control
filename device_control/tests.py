@@ -358,6 +358,78 @@ class DeviceControlShadesSliderTest(StaticLiveServerTestCase):
             )
 
 
+@tag('selenium')
+class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
+    """#76: the Deck Heaters tile shows "Off at 8:25 PM" while a guest's
+    auto-off is pending, inside its card, at the wall screen's and a phone's
+    width; the time goes away when the heaters are off."""
+
+    HEATERS = "switch.patio_deck_heaters"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+        from tests.selenium_helpers import get_chrome_options
+        cls.browser = webdriver.Chrome(options=get_chrome_options())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        self.ha = {self.HEATERS: {"state": "on", "attributes": {"friendly_name": "Deck Heaters"}}}
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=ZoneInfo("America/Vancouver"))
+        for p in (patch("device_control.views.get_entity_states", side_effect=lambda ids: {
+                      e: s for e, s in self.ha.items() if e in ids}),
+                  patch("device_control.views.appliances.pending", return_value={self.HEATERS: at})):
+            p.start()
+            self.addCleanup(p.stop)
+        tz = override_settings(TIME_ZONE="America/Vancouver")
+        tz.enable()
+        self.addCleanup(tz.disable)
+
+    def open_deck(self, width, height):
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.browser.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
+            'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': width <= 600})
+        self.browser.get(self.live_server_url + reverse("device_control"))
+        tab = WebDriverWait(self.browser, 10).until(
+            lambda b: b.find_element(By.CSS_SELECTOR, '.dc-tab[data-tab="deck"]'))
+        tab.click()
+        return WebDriverWait(self.browser, 10).until(
+            lambda b: b.find_element(By.ID, "offat-switchpatio_deck_heaters"))
+
+    def test_off_time_on_the_tile(self):
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                self.ha[self.HEATERS]["state"] = "on"
+                line = self.open_deck(width, height)
+                WebDriverWait(self.browser, 20).until(lambda b: b.find_element(
+                    By.ID, "offat-switchpatio_deck_heaters").is_displayed())
+                line = self.browser.find_element(By.ID, "offat-switchpatio_deck_heaters")
+                self.assertEqual(line.text, "Off at 8:25 PM")
+                card = self.browser.find_element(By.ID, "card-switchpatio_deck_heaters")
+                c, r = card.rect, line.rect
+                self.assertGreaterEqual(r["x"], c["x"])
+                self.assertLessEqual(r["x"] + r["width"], c["x"] + c["width"] + 1)
+                self.assertLessEqual(r["y"] + r["height"], c["y"] + c["height"] + 1)
+                # The toggle still fits beside/below it.
+                toggle = card.find_element(By.CSS_SELECTOR, ".dc-toggle")
+                t = toggle.rect
+                self.assertLessEqual(t["x"] + t["width"], c["x"] + c["width"] + 1)
+                # Off: the time goes.
+                self.ha[self.HEATERS]["state"] = "off"
+                self.browser.execute_script("fetchStates()")
+                WebDriverWait(self.browser, 10).until(lambda b: not line.is_displayed())
+
+
 class ScenesTests(TestCase):
     STATES = [
         {"entity_id": "scene.movie", "state": "x",
@@ -1285,14 +1357,100 @@ class AssistantHeaterFanToolTests(TestCase):
                          "The Deck Heaters are on.")
         self.assertEqual(self.pending(), {})
 
-    def test_controls_page_takes_over_from_the_auto_off(self):
-        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
-        with patch("device_control.views.call_service", return_value=(True, None)):
+    def tile(self, action, admin=False):
+        """The Deck tab tile's toggle (device_control_action), as a guest or an admin."""
+        if admin:
+            from django.contrib.auth import get_user_model
+            user = get_user_model().objects.create_user("tile_admin", password="x", is_staff=True)
+            self.client.force_login(user)
+        with patch("device_control.views.call_service", return_value=(True, None)) as call:
             response = self.client.post(reverse("device_control_action"),
-                                        data=json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"}),
+                                        data=json.dumps({"entity_id": self.HEATERS, "action": action,
+                                                         "type": "switch"}),
                                         content_type="application/json")
+        if admin:
+            self.client.logout()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(call.call_args.args[:3], ("switch", "turn_" + action, self.HEATERS))
+        return response.json()
+
+    def tile_states(self):
+        response = self.client.get(reverse("device_control_states"))
         self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_tile_on_schedules_the_auto_off(self):
+        """#76: the Deck tab tile gets the voice rule. A guest turning the
+        heaters on starts the countdown, the tile says when, and the worker
+        turns them off when it's due."""
+        import datetime as dt
+
+        from device_control import worker
+        self.assertEqual(self.tile("on").get("off_at"), "9:40 PM")
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertEqual(self.tile_states()[self.HEATERS]["off_at"], "9:40 PM")
+        self.broker.calls.clear()
+        self.now += dt.timedelta(minutes=119)
+        self.assertEqual(worker.tick(), [])
+        self.now += dt.timedelta(minutes=1)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
         self.assertEqual(self.pending(), {})
+
+    def test_tile_on_again_restarts_the_countdown(self):
+        import datetime as dt
+        self.tile("on")
+        self.now += dt.timedelta(minutes=30)
+        self.assertEqual(self.tile("on").get("off_at"), "10:10 PM")
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
+
+    def test_tile_off_cancels_the_auto_off(self):
+        for start in ("voice", "tile"):
+            with self.subTest(start=start):
+                if start == "voice":
+                    self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+                else:
+                    self.tile("on")
+                self.assertEqual(list(self.pending()), [self.HEATERS])
+                self.assertNotIn("off_at", self.tile("off"))
+                self.assertEqual(self.pending(), {})
+
+    def test_admin_tile_is_exempt_and_clears_a_guest_auto_off(self):
+        """Same rule as voice: an admin's on has no auto-off, and replaces a guest's."""
+        self.tile("on")
+        self.assertEqual(list(self.pending()), [self.HEATERS])
+        self.assertNotIn("off_at", self.tile("on", admin=True))
+        self.assertEqual(self.pending(), {})
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+
+    def test_tile_auto_off_disabled(self):
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 0
+        self.assertNotIn("off_at", self.tile("on"))
+        self.assertEqual(self.pending(), {})
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+
+    def test_tile_shows_the_time_only_while_on_and_pending(self):
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 45
+        self.tile("on")
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.states["switch.powder_room_exhaust_fan"] = {"state": "on", "attributes": {}}
+        states = self.tile_states()
+        self.assertEqual(states[self.HEATERS]["off_at"], "8:25 PM")
+        self.assertNotIn("off_at", states["switch.powder_room_exhaust_fan"])  # fans have no auto-off
+        # Turned off at the switch (or by HA's own automation): no time shown.
+        self.states[self.HEATERS] = {"state": "off", "attributes": {}}
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+
+    def test_deck_tile_has_the_off_time_line(self):
+        """The heaters' tile carries the (hidden until pending) "Off at" line;
+        other on/off tiles don't."""
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn('id="offat-switchpatio_deck_heaters" hidden', html)
+        self.assertNotIn('id="offat-switchpowder_room_exhaust_fan"', html)
+        self.assertIn("'Off at ' + info.off_at", html)
 
     def test_fans(self):
         self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "powder room fan"}),

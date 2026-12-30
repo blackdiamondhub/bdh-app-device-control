@@ -546,10 +546,12 @@ def _supports_position(attrs):
     return bool(int(attrs.get("supported_features") or 0) & 4)
 
 
-def _device_state(device, reading):
+def _device_state(device, reading, due=None):
     """A guest-facing state. ``needs_permission``: the admin hasn't granted
     the read (or the app can't write that domain yet); ``missing``: HA
-    doesn't have it; ``offline``: HA didn't answer for it."""
+    doesn't have it; ``offline``: HA didn't answer for it. ``off_at``: a
+    heater on a guest's auto-off, when it goes off ("8:25 PM", hub time);
+    ``due`` is :func:`appliances.pending`."""
     eid = device["entity_id"]
     status = reading.status(eid)
     if not writable(eid):
@@ -575,6 +577,9 @@ def _device_state(device, reading):
         pos = attrs.get("current_position")
         if pos is not None:
             out["position"] = int(pos)
+    off_at = appliances.off_at(eid, data, due) if due else None
+    if off_at:
+        out["off_at"] = off_at
     return out
 
 
@@ -605,8 +610,10 @@ def guest_states(request):
     if reading.all_failed:
         return JsonResponse({"error": "Home Assistant isn't answering", "ha_ok": False},
                             status=502)
+    due = appliances.pending() if any(d["entity_id"] in appliances.AUTO_OFF_IDS
+                                      for d in devices.values()) else {}
     return JsonResponse({"revision": rev, "ha_ok": True,
-                         "states": {did: _device_state(d, reading)
+                         "states": {did: _device_state(d, reading, due)
                                     for did, d in devices.items()}})
 
 
@@ -649,13 +656,17 @@ def _service_for(device, action, value, attrs):
     return domain, service, None
 
 
-def _after_success(entity_id):
+def _after_success(entity_id, on, admin=False):
+    """Apply the auto-off rule; returns the off time ("8:25 PM") or None."""
     if entity_id in appliances.AUTO_OFF_IDS:
-        # Someone used the Controls page: they decide now, not a guest's voice auto-off.
+        # The same rule as voice and the Deck tab: on by anyone but an admin
+        # starts the auto-off countdown; off (or an admin's on) clears it.
         try:
-            appliances.cancel_off(entity_id)
+            at = appliances.after_switch(entity_id, on, admin=admin)
+            return appliances.clock(at) if at is not None else None
         except Exception:  # noqa: BLE001
-            logger.warning("Couldn't clear the auto-off of %s", entity_id, exc_info=True)
+            logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
+    return None
 
 
 REFUSED = {
@@ -733,8 +744,8 @@ def guest_action(request):
     if not ok:
         logger.warning("Plan action %s on %s failed: %s", action, eid, error)
         return JsonResponse({"ok": False, "error": "Not responding right now"}, status=502)
-    _after_success(eid)
-    return JsonResponse({"ok": True})
+    when = _after_success(eid, action == "on", is_admin(request))
+    return JsonResponse({"ok": True, "off_at": when} if when else {"ok": True})
 
 
 @require_POST
@@ -773,7 +784,7 @@ def guest_floor_off(request):
             ok = False
         (succeeded if ok else failed).append(eid)
         if ok:
-            _after_success(eid)
+            _after_success(eid, False)
     return JsonResponse({"ok": not failed,
                          "succeeded": [names.get(e, e) for e in succeeded],
                          "failed": [names.get(e, e) for e in failed],
