@@ -1144,7 +1144,8 @@ function mount(root) {
         var dimmable = d.kind === 'light' && s.dimmable;
         if (!dimmable) {
             // A fan, heater or plain switch (opened from a phone dot): on/off only.
-            p.appendChild(el('div', 'dcp-panel-value', on ? 'On' : 'Off'));
+            // A heater on a guest's auto-off says when it goes off.
+            p.appendChild(el('div', 'dcp-panel-value', on ? (s.off_at ? 'On, off at ' + s.off_at : 'On') : 'Off'));
             var sw = el('button', 'dcp-panel-btn', on ? 'Turn off' : 'Turn on');
             sw.type = 'button';
             sw.addEventListener('click', function () { act(d, on ? 'off' : 'on', null); });
@@ -1492,7 +1493,7 @@ function mount(root) {
         close.type = 'button';
         head.appendChild(close);
         sh.appendChild(head);
-        sh.appendChild(el('p', 'dcp-sheet-sub', "Lights the owner added here because they aren't drawn on a floor."));
+        sh.appendChild(el('p', 'dcp-sheet-sub', "Lights the admin added here because they aren't drawn on a floor."));
         var byFloor = {};
         moreDevices().forEach(function (d) {
             var k = d.floor ? floorName(d.floor) : 'Other';
