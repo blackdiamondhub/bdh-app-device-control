@@ -2212,6 +2212,63 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(len(reads), 1)
         self.assertEqual(appliances.pending(), {self.HEATERS: at})
 
+    def test_slow_ha_reads_still_time_heaters_on_after_a_restart(self):
+        """#76 review 8262614502: every read of HA's states takes longer than
+        the tick waits. The app has just restarted with the heaters on and no
+        deadline. Each read's result is used the next tick, so the heaters
+        get a deadline (from the tick that started the read), go off when it's
+        due, and the deadline clears once a late read sees them off.
+        Event-based: each read finishes only when the test lets it, after its
+        tick has stopped waiting."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances, worker
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        fast = self.broker.handlers["ha.get_entity_states"]
+
+        def slow(p):
+            gate.wait(10)
+            return fast(p)
+        self.broker.on("ha.get_entity_states", slow)
+        self._heaters_on()
+        appliances._reset()  # a restart: no deadline anywhere
+
+        def tick_then_finish_the_read():
+            before = set(threading.enumerate())  # another test's read may still be ending
+            with patch("device_control.appliances.HA_READ_SECONDS", 0.05):
+                out = worker.tick()
+            running = [t for t in threading.enumerate()
+                       if t.name == "device-control-ha-read" and t.is_alive() and t not in before]
+            self.assertEqual(len(running), 1, "the tick didn't leave one read running")
+            gate.set()
+            running[0].join(5)
+            self.assertFalse(running[0].is_alive())
+            gate.clear()
+            return out
+
+        start = self.now
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [])
+        self.assertEqual(appliances.pending(), {})
+        self.now += dt.timedelta(seconds=30)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: start + dt.timedelta(hours=2)})
+        self.now = start + dt.timedelta(hours=2)
+        self.broker.calls.clear()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self.states[self.HEATERS]["state"], "off")
+        self.now += dt.timedelta(seconds=30)
+        self.broker.calls.clear()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [])
+        self.assertEqual(self.switched(), [])
+        self.assertEqual(appliances.pending(), {})
+
     def test_worker_ticks_start_every_tick_however_long_one_takes(self):
         """#76 review: a slow tick (here 25 s of reads) doesn't push the next
         one back: the loop waits the rest of TICK, never TICK after it."""
