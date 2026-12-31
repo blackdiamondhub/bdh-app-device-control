@@ -1338,6 +1338,9 @@ class AssistantHeaterFanToolTests(TestCase):
         from bdh_sdk import Stay
         from bdh_sdk.testing import FakeBroker
         from device_control import appliances
+        appliances._reset()  # a deadline a test left unsaved stays in memory
+        self.addCleanup(appliances._reset)
+        from device_control import appliances
 
         self.broker = FakeBroker(grants=("settings.get", "ha.get_all_states", "ha.get_entity_states",
                                          "ha.call_service", "tools.*", "state.*"),
@@ -1610,6 +1613,42 @@ class AssistantHeaterFanToolTests(TestCase):
             answer = self.call("set_heaters_fans", {"action": "on",
                                                     "devices": "deck heaters and powder room exhaust fan"})
         self.assertEqual(answer, {"ok": True, "result": "The Powder Room Exhaust Fan is on. " + warning})
+
+    def test_heaters_left_on_with_their_timer_unsaved_still_go_off_on_time(self):
+        """#76 lead ruling: fail safe. A guest's on whose timer can't be saved,
+        and whose off again fails too, keeps its deadline in memory: the
+        worker turns the heaters off on time, and retries the save every tick
+        until the store takes it."""
+        import datetime as dt
+
+        from device_control import worker
+        self._set_minutes(45)
+        self.broker.on("ha.call_service",
+                       lambda p: [False, "boom"] if p["service"] == "turn_off" else [True, None])
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save:
+            answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+            self.assertFalse(answer["ok"])
+            self.assertIn("Please turn them off when you're done.", answer["error"])
+            at = (self.now + dt.timedelta(minutes=45)).isoformat()
+            self.assertEqual(self.pending(), {self.HEATERS: at})
+            self.assertIsNone(self._stored_raw())
+            for _ in range(2):  # not due: the save is retried every tick
+                tries = save.call_count
+                with self.assertLogs("device_control", "WARNING"):
+                    self.assertEqual(worker.tick(), [])
+                self.assertGreater(save.call_count, tries)
+            self.broker.on("ha.call_service", lambda p: [True, None])
+            self.now += dt.timedelta(minutes=45)
+            self.broker.calls.clear()
+            with self.assertLogs("device_control", "WARNING"):
+                self.assertEqual(worker.tick(), [self.HEATERS])
+            self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+            self.assertEqual(self.pending(), {})
+        # The store back: the next write saves what memory holds.
+        self._set_minutes(45)
+        self.tile("on")
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(minutes=45)).isoformat()})
+        self.assertEqual(self._stored_raw(), {self.HEATERS: (self.now + dt.timedelta(minutes=45)).isoformat()})
 
     def test_admin_on_that_cant_clear_a_guest_timer_says_so(self):
         """#76 review: an admin's on is only reported untimed once the guest's

@@ -1127,6 +1127,9 @@ class HubProxyFrameAncestors:
 class GuestApiTests(PlanTestBase):
     def setUp(self):
         super().setUp()
+        from device_control import appliances
+        appliances._reset()  # a deadline a test left unsaved stays in memory
+        self.addCleanup(appliances._reset)
         self.pub = self.publish_doc()
         self.ha = FakeHA({
             CATALOG_LIGHT: on(**DIMMABLE, brightness=128),

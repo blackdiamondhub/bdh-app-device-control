@@ -313,6 +313,13 @@ def _flush_unwritten():
         logger.warning("The auto-off deadlines still aren't saved; retrying next time")
 
 
+def _reset():
+    """Forget the deadlines this process knows (tests: each has its own store)."""
+    global _gen, _known, _stored_gen, _writing
+    with _GEN_LOCK:
+        _gen, _known, _stored_gen, _writing = 0, (0, None), 0, False
+
+
 def pending():
     """entity_id -> aware datetime it goes off. Nothing is pending only when
     the settings store says the auto-off is 0 (an unanswered read shows the
@@ -459,17 +466,19 @@ def switch_timed(entity_id, on, admin, send, undo=None):
             except Exception:  # noqa: BLE001 - the deadlines, whatever failed
                 logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
                 at, known = None, False
+            gen = _gen  # what the store must hold, even if this changed nothing
     finally:
         _local.changes = None
     # The lock is released: written now, a slow store holds up only this reply.
-    if known and (not changes or _flush(changes[-1].gen)):
+    if known and _flush(gen):
         return True, None, at
     change = _merged(changes)
     with _LOCK:
         if on and not admin and at is not None and change is not None and _gen != change.gen \
                 and (_known[1] or {}).get(entity_id) != at:
             return True, None, at  # switched again since: that switch's outcome stands
-        _revert(change)
+        if not on or admin:
+            _revert(change)
         if not on:
             return True, None, None
         if admin:
@@ -480,11 +489,17 @@ def switch_timed(entity_id, on, admin, send, undo=None):
             back, back_err = (undo or (lambda: send(False)))()
         except HA_ERRORS as exc:
             back, back_err = False, exc
-        dropped = _drop(entity_id, at) if at is not None else None
+        dropped = None
+        if back and not _revert(change) and at is not None:
+            dropped = _drop(entity_id, at)
     if dropped is not None:
         _flush(dropped.gen, tries=1)
     if not back:
-        logger.error("Couldn't turn %s off again (%s): it is on with no auto-off", entity_id, back_err)
+        # Fail safe: it's on, so its deadline stays in memory. The worker
+        # still turns it off on time and retries the write every tick
+        # (_flush_unwritten); only a restart before then loses it.
+        logger.error("Couldn't turn %s off again (%s): it is on with its auto-off unsaved",
+                     entity_id, back_err)
         return False, NO_TIMER_STILL_ON, None
     return False, NO_TIMER, None
 
