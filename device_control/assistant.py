@@ -121,7 +121,7 @@ def _heaters_fans_param(required):
 def _auto_off_note(mode):
     if mode == ADMIN or not appliances.AUTO_OFF_IDS:
         return ""
-    minutes = appliances.auto_off_minutes()
+    minutes = appliances.current_minutes()[0]
     if not minutes:
         return ""
     span = f"{minutes // 60} hours" if minutes % 60 == 0 and minutes > 60 else (
@@ -484,7 +484,7 @@ def _list_heaters_fans(args):
     except appliances.NoMatch as exc:
         raise ToolError(str(exc)) from None
     states = _device_states(items)
-    due = appliances.pending()
+    due = appliances.pending_for_display([d["entity_id"] for d in items])
     texts = {d["entity_id"]: _device_text(d, states.get(d["entity_id"]), due) for d in items}
     if len(items) == 1:
         return f"{items[0]['label']}: {texts[items[0]['entity_id']]}."
@@ -513,30 +513,44 @@ def _set_heaters_fans(args, mode):
         if len({d["floor"] for d in lit}) > 1:
             raise ToolError(str(exc)) from None
         items = lit
-    failed = []
-    for d in items:
+    failed, timer = [], {}
+    timed, at, down = [], None, False
+    for i, d in enumerate(items):
+        # The same rule as the Deck tab and the floor plan, applied with the
+        # switch as one step (appliances.switch_timed).
         try:
-            ok, err = appliances.switch(d, on)
+            ok, err, when = appliances.switch_timed(
+                d["entity_id"], on, mode == ADMIN, lambda turn_on, d=d: appliances.switch(d, turn_on))
         except HA_ERRORS as exc:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], exc)
-            raise ToolError(HEATERS_FANS_DOWN) from None
+            # Home Assistant or the hub went away part way: what already
+            # happened (a heater left on with no timer) must still be said.
+            failed.extend(items[i:])
+            down = True
+            break
         if not ok:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], err)
-            failed.append(d)
-    if len(failed) == len(items):
-        raise ToolError(f"Home Assistant couldn't switch {_light_names(items)[0]}.")
-    done = [d for d in items if d not in failed]
-    timed = []
-    for d in done:
-        if d["entity_id"] not in appliances.AUTO_OFF_IDS:
-            continue
-        if on and mode != ADMIN:
-            at = appliances.schedule_off(d["entity_id"])
-            if at is not None:
-                timed.append(d)
-        else:
-            # Off, or an admin turning it on: no auto-off pending.
-            appliances.cancel_off(d["entity_id"])
+            code = appliances.timer_code(err)
+            if code in appliances.TIMER_ERRORS:
+                timer.setdefault(code, []).append((d, err.at))
+            else:
+                failed.append(d)
+        elif when is not None:
+            at = when
+            timed.append(d)
+    done = [d for d in items if d not in failed and not any(d is x for xs in timer.values() for x, _ in xs)]
+    if down and not (done or timer):
+        raise ToolError(HEATERS_FANS_DOWN)
+    notes = []
+    if failed and (done or timer):
+        named, plural = _light_names(failed)
+        notes.append(f"{_cap(named)} didn't respond.")
+    for code, xs in timer.items():
+        notes.append(_timer_text(code, [d for d, _ in xs], next((w for _, w in xs if w is not None), None)))
+    if not done:
+        if not timer:
+            raise ToolError(f"Home Assistant couldn't switch {_light_names(items)[0]}.")
+        raise ToolError(" ".join(notes))
     named, plural = _light_names(done)
     text = f"{_cap(named)} {'are' if plural else 'is'} {'on' if on else 'off'}."
     if timed:
@@ -546,10 +560,25 @@ def _set_heaters_fans(args, mode):
         else:
             t_named, _ = _light_names(timed)
             text += f" {_cap(t_named)} will turn off at {when}."
-    if failed:
-        named, plural = _light_names(failed)
-        text += f" {_cap(named)} didn't respond."
-    return text
+    return " ".join([text, *notes])
+
+
+def _timer_text(code, items, at=None):
+    """What to say when the auto-off couldn't be saved or cleared for
+    ``items`` (``code``: :class:`appliances.TimerError`'s); ``at``: the off
+    time still pending in memory, if known."""
+    named, plural = _light_names(items)
+    they, are = ("they", "are") if plural else ("it", "is")
+    them, their = ("them", "their") if plural else ("it", "its")
+    if code == appliances.NO_TIMER_STILL_ON:
+        when = f" at {appliances.clock(at)}" if at is not None else ""
+        return (f"{_cap(named)} {are} on and should turn off on {their} own{when}, but I couldn't save "
+                f"the auto-off timer. To be sure, please turn {them} off when you're done.")
+    if code == appliances.OLD_TIMER_KEPT:
+        return (f"{_cap(named)} {are} on, but an earlier auto-off timer couldn't be cleared, "
+                f"so {they} may still turn off on it.")
+    return (f"I couldn't start the auto-off timer for {named}, so I turned {them} off again. "
+            "Try again in a minute.")
 
 
 def run_tool(tool_id, args, mode=None):

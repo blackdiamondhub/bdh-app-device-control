@@ -145,8 +145,8 @@ function mount(root) {
     }
     function toast(msg) {
         if (dead) return;   // the view is gone (Back to editing): no toast in the editor
-        if (window.bdh && typeof window.bdh.toast === 'function') window.bdh.toast(msg);
-        else {
+        // The SDK's bdh.toast returns false when the page isn't in the hub: draw it here then.
+        if (!(window.bdh && typeof window.bdh.toast === 'function' && window.bdh.toast(msg) !== false)) {
             var t = document.getElementById('dcp-toast') || root.appendChild(el('div', 'dcp-toast'));
             t.id = 'dcp-toast';
             t.textContent = msg;
@@ -174,6 +174,7 @@ function mount(root) {
         });
     }
     function lc(s) { return (s || '').toLowerCase(); }
+    function lcFirst(s) { return (s || '').replace(/^./, function (c) { return c.toLowerCase(); }); }
 
     function floorsOf(kind) {
         return plan.floors.filter(function (f) { return f.kind === kind; });
@@ -791,7 +792,11 @@ function mount(root) {
             if (s.position != null) return shadePosText(s.position);
             return { open: 'Up', closed: 'Down', opening: 'Going up', closing: 'Going down' }[s.state] || s.state;
         }
-        if (s.state === 'on') return d.kind === 'light' && s.brightness != null ? 'On · ' + s.brightness + '%' : 'On';
+        if (s.state === 'on') {
+            if (d.kind === 'light' && s.brightness != null) return 'On · ' + s.brightness + '%';
+            // A heater a guest turned on: "On until 8:25 PM" (the server's wording).
+            return s.until || 'On';
+        }
         return s.state === 'off' ? 'Off' : s.state;
     }
 
@@ -1140,7 +1145,8 @@ function mount(root) {
         var dimmable = d.kind === 'light' && s.dimmable;
         if (!dimmable) {
             // A fan, heater or plain switch (opened from a phone dot): on/off only.
-            p.appendChild(el('div', 'dcp-panel-value', on ? 'On' : 'Off'));
+            // A heater on a guest's auto-off says when it goes off.
+            p.appendChild(el('div', 'dcp-panel-value', on ? (s.until || 'On') : 'Off'));
             var sw = el('button', 'dcp-panel-btn', on ? 'Turn off' : 'Turn on');
             sw.type = 'button';
             sw.addEventListener('click', function () { act(d, on ? 'off' : 'on', null); });
@@ -1313,6 +1319,8 @@ function mount(root) {
     function act(d, action, value) {
         var prev = states[d.id] ? JSON.parse(JSON.stringify(states[d.id])) : null;
         var s = states[d.id] = states[d.id] || {};
+        delete s.off_at;   // the server says when (and if) it goes off again
+        delete s.until;
         if (action === 'on') { s.state = 'on'; if (value != null) s.brightness = value; }
         else if (action === 'off') s.state = 'off';
         else if (action === 'set_position') s.position = value;
@@ -1331,11 +1339,29 @@ function mount(root) {
                     return loadPlan();
                 }
                 if (!j.ok) {
-                    if (prev) states[d.id] = prev; else delete states[d.id];
+                    if (j.on) {
+                        // On after all, its auto-off unsaved: show it on, with the
+                        // off time still pending if sent (the toast says why).
+                        s.state = 'on';
+                        if (j.until) {
+                            s.off_at = j.off_at;
+                            s.until = j.until;
+                        } else {
+                            delete s.off_at;
+                            delete s.until;
+                        }
+                    } else if (prev) states[d.id] = prev; else delete states[d.id];
                     busy[d.id] = 0;
                     repaint();
                     toast(d.label + ': ' + (j.error || 'not responding right now').replace(/^./, function (c) { return c.toLowerCase(); }));
                     return;
+                }
+                if (j.until) {
+                    // A deck heater a guest turned on: say when it goes off.
+                    s.off_at = j.off_at;
+                    s.until = j.until;
+                    repaint();
+                    toast(d.label + ': ' + lcFirst(j.until));
                 }
                 setTimeout(function () { if (dead) return; busy[d.id] = 0; fetchStates(); }, 2500);
             })
@@ -1402,6 +1428,12 @@ function mount(root) {
                 ' not included' + (lOn ? ' (' + lOn + ' on)' : '');
             c.appendChild(el('div', 'dcp-sum-sub', txt));
         }
+        // A heater a guest turned on (any floor): a tap on the wall toggles it
+        // with no panel, so this is where the time stays visible.
+        plan.devices.forEach(function (d) {
+            var s = states[d.id];
+            if (s && s.state === 'on' && s.until) c.appendChild(el('div', 'dcp-sum-until', d.label + ' ' + lcFirst(s.until)));
+        });
         if (haDown) c.appendChild(el('div', 'dcp-sum-warn', "Home Assistant isn't answering. Showing the last known state."));
         renderMoreRow();
     }
@@ -1481,7 +1513,7 @@ function mount(root) {
         close.type = 'button';
         head.appendChild(close);
         sh.appendChild(head);
-        sh.appendChild(el('p', 'dcp-sheet-sub', "Lights the owner added here because they aren't drawn on a floor."));
+        sh.appendChild(el('p', 'dcp-sheet-sub', "Lights the admin added here because they aren't drawn on a floor."));
         var byFloor = {};
         moreDevices().forEach(function (d) {
             var k = d.floor ? floorName(d.floor) : 'Other';

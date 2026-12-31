@@ -37,8 +37,8 @@ spec = PluginSpec(
             minimum=0,
             maximum=720,
             unit="min",
-            help="When a guest turns the deck heaters on with the assistant, turn them off "
-                 "again after this many minutes. 0 leaves them on.",
+            help="When a guest turns the deck heaters on, from the screen or with the assistant, "
+                 "turn them off again after this many minutes. 0 leaves them on.",
         ),
     ),
     # The floor plan editor (admins only).

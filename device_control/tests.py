@@ -358,6 +358,211 @@ class DeviceControlShadesSliderTest(StaticLiveServerTestCase):
             )
 
 
+@tag('selenium')
+class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
+    """#76: the Deck Heaters tile shows "On until 8:25 PM" while a guest's
+    auto-off is pending, inside its card, at the wall screen's and a phone's
+    width; the time goes away when the heaters are off, and the wall tile
+    keeps its size either way."""
+
+    HEATERS = "switch.patio_deck_heaters"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+        from tests.selenium_helpers import get_chrome_options
+        cls.browser = webdriver.Chrome(options=get_chrome_options())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        self.ha = {self.HEATERS: {"state": "on", "attributes": {"friendly_name": "Deck Heaters"}}}
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=ZoneInfo("America/Vancouver"))
+        for p in (patch("device_control.views.get_entity_states", side_effect=lambda ids: {
+                      e: s for e, s in self.ha.items() if e in ids}),
+                  patch("device_control.views.appliances.pending", return_value={self.HEATERS: at})):
+            p.start()
+            self.addCleanup(p.stop)
+        tz = override_settings(TIME_ZONE="America/Vancouver")
+        tz.enable()
+        self.addCleanup(tz.disable)
+
+    def open_deck(self, width, height):
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        self.browser.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
+            'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': width <= 600})
+        self.browser.get(self.live_server_url + reverse("device_control"))
+        tab = WebDriverWait(self.browser, 10).until(
+            lambda b: b.find_element(By.CSS_SELECTOR, '.dc-tab[data-tab="deck"]'))
+        tab.click()
+        return WebDriverWait(self.browser, 10).until(
+            lambda b: b.find_element(By.ID, "offat-switchpatio_deck_heaters"))
+
+    def shot(self, name, width, height):
+        shots = os.environ.get("DC_SHOTS")
+        if shots:
+            self.browser.save_screenshot(os.path.join(shots, "%s_%dx%d.png" % (name, width, height)))
+
+    def settled(self):
+        """No transition or finite animation still running (layout is final)."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 5).until(lambda x: not x.execute_script(
+            "return document.getAnimations().filter(a => a.playState === 'running'"
+            " && a.effect && a.effect.getComputedTiming().iterations !== Infinity).length"))
+
+    def open_deck_ready(self, width, height):
+        """open_deck, the heaters shown off, and a page that can post. In a
+        fresh test browser (and now and then later) the live test server's
+        page can come up without its session cookie, so every post gets the
+        hub's 403 "csrf": load it again until a harmless post doesn't."""
+        probe = """const done = arguments[0];
+            fetch(ACTION_URL, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF},
+                               body: JSON.stringify({entity_id: 'switch.not_a_device', action: 'on', type: 'switch'})})
+              .then(r => r.text()).then(t => done(t.indexOf('"csrf"') < 0)).catch(() => done(false));"""
+        for _ in range(5):
+            line = self.open_deck(width, height)
+            self.wait_off()
+            if self.browser.execute_async_script(probe):
+                return line
+        self.fail("every post got the hub's csrf 403")
+
+    def wait_off(self):
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 10).until(lambda x: x.execute_script(
+            "return entityStates['%s'] && entityStates['%s'].state === 'off'" % (self.HEATERS, self.HEATERS)))
+
+    def test_off_time_on_the_tile(self):
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self.browser
+        for width, height in ((1920, 1080), (1280, 800), (390, 844)):
+            with self.subTest(width=width):
+                self.ha[self.HEATERS]["state"] = "off"
+                line = self.open_deck(width, height)
+                self.wait_off()
+                card = b.find_element(By.ID, "card-switchpatio_deck_heaters")
+                toggle = card.find_element(By.CSS_SELECTOR, ".dc-toggle")
+                self.settled()
+                off_card, off_toggle = card.rect, toggle.rect
+                self.assertFalse(line.is_displayed())
+                self.shot("5_tile_off", width, height)
+                self.ha[self.HEATERS]["state"] = "on"
+                b.execute_script("fetchStates()")
+                WebDriverWait(b, 10).until(lambda x: line.is_displayed())
+                self.assertEqual(line.text, "On until 8:25 PM")
+                # All of it: not cut off with an ellipsis (the phone row).
+                self.assertLessEqual(b.execute_script("return arguments[0].scrollWidth - arguments[0].clientWidth", line), 0)
+                # At least the name's size.
+                size = "return parseFloat(getComputedStyle(arguments[0]).fontSize)"
+                name = card.find_element(By.CSS_SELECTOR, ".dc-card-name")
+                self.assertGreaterEqual(b.execute_script(size, line), b.execute_script(size, name))
+                c, r = card.rect, line.rect
+                self.assertGreaterEqual(r["x"], c["x"])
+                self.assertLessEqual(r["x"] + r["width"], c["x"] + c["width"] + 1)
+                self.assertLessEqual(r["y"] + r["height"], c["y"] + c["height"] + 1)
+                t = toggle.rect
+                self.assertLessEqual(t["x"] + t["width"], c["x"] + c["width"] + 1)
+                if width > 600:
+                    # The wall tile doesn't move under the finger: the same
+                    # size, the toggle in the same place, off and on (once
+                    # the on state's transitions have finished).
+                    self.settled()
+                    c, t = card.rect, toggle.rect
+                    self.assertEqual(c["height"], off_card["height"])
+                    self.assertEqual(t["y"], off_toggle["y"])
+                self.shot("5_tile_guest_on", width, height)
+                # Off: the time goes (and the tile keeps its size).
+                self.ha[self.HEATERS]["state"] = "off"
+                b.execute_script("fetchStates()")
+                WebDriverWait(b, 10).until(lambda x: not line.is_displayed())
+                if width > 600:
+                    self.assertEqual(card.rect["height"], off_card["height"])
+
+    def test_a_timer_error_shows_the_plans_message_on_the_tile(self):
+        """#76 review: a guest's on whose deadline couldn't be saved. The tile
+        shows the plan's message with the name in front, plus the badge, and
+        the state it's in now: off again, or (when that failed too) on, still
+        showing the off time its deadline in memory keeps (#76 UX copy)."""
+        import datetime as dt
+        import time
+
+        from django.utils import timezone
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        from device_control import appliances
+        undo_ok = {"v": True}
+        self.addCleanup(appliances._reset)  # the deadline this leaves in memory
+        at = appliances.pending()[self.HEATERS]  # setUp's 8:25 PM
+        start = at - dt.timedelta(minutes=120)  # a guest's on now is due at 8:25 PM
+        due = {}
+
+        def call(domain, service, eid, extra_data=None):
+            if service == "turn_on":
+                self.ha[self.HEATERS]["state"] = "on"
+                return True, None
+            if undo_ok["v"]:
+                self.ha[self.HEATERS]["state"] = "off"
+                return True, None
+            return False, "boom"
+        for p in (patch("device_control.views.call_service", side_effect=call),
+                  patch("device_control.appliances._save", side_effect=RuntimeError("state store down")),
+                  patch("device_control.appliances.auto_off_minutes", return_value=120),
+                  patch("device_control.appliances._now",
+                        side_effect=lambda now=None: timezone.localtime(now) if now else start),
+                  patch("device_control.views.appliances.pending", side_effect=lambda: dict(due))):
+            p.start()
+            self.addCleanup(p.stop)
+        b = self.browser
+        still_on = ("Deck Heaters: they're on and should still turn off at 8:25 PM, but the auto-off timer "
+                    "couldn't be saved. To be sure, please turn them off when you're done.")
+        off_again = "Deck Heaters: couldn't start the auto-off timer, so they're off again. Try again in a minute."
+        for undone, error in ((True, off_again), (False, still_on)):
+            for width, height in ((1920, 1015), (390, 844)):
+                with self.subTest(undone=undone, width=width):
+                    appliances._reset()
+                    undo_ok["v"] = undone
+                    due.clear()
+                    if not undone:
+                        due[self.HEATERS] = at  # what memory keeps, as the poll shows it
+                    self.ha[self.HEATERS]["state"] = "off"
+                    line = self.open_deck_ready(width, height)
+                    b.execute_script("document.getElementById('btn-switchpatio_deck_heaters').click()")
+                    # The hub's toast (bdh.toast; opened on its own, the page's).
+                    toast = WebDriverWait(b, 10).until(lambda x: next(
+                        (e for e in x.find_elements(By.CSS_SELECTOR, ".bdh-toast, #dc-toast.show")
+                         if e.is_displayed() and "auto-off" in e.text), None))
+                    self.assertEqual(toast.text, error)
+                    card = b.find_element(By.ID, "card-switchpatio_deck_heaters")
+                    self.assertTrue(card.find_elements(By.CSS_SELECTOR, ".dc-fail-badge"))
+                    self.assertEqual(b.find_element(By.ID, "btn-switchpatio_deck_heaters").is_selected(),
+                                     not undone)
+                    if undone:
+                        self.assertFalse(line.is_displayed())   # off: no time
+                    else:
+                        # On, its deadline kept in memory: the time stays, from
+                        # the reply and from the polls after it.
+                        self.assertTrue(line.is_displayed())
+                        self.assertEqual(line.text, "On until 8:25 PM")
+                    t = toast.rect
+                    self.assertGreaterEqual(t["x"], 0)
+                    self.assertLessEqual(t["x"] + t["width"], width)
+                    if not undone:
+                        self.shot("6_tile_still_on_error", width, height)
+                    WebDriverWait(b, 15).until(lambda x: not x.execute_script("return toggleCooldowns.size"))
+                    if not undone:
+                        b.execute_script("fetchStates()")
+                        time.sleep(0.5)
+                        self.assertEqual(line.text, "On until 8:25 PM")
+
+
 class ScenesTests(TestCase):
     STATES = [
         {"entity_id": "scene.movie", "state": "x",
@@ -1161,6 +1366,9 @@ class AssistantHeaterFanToolTests(TestCase):
         from bdh_sdk import Stay
         from bdh_sdk.testing import FakeBroker
         from device_control import appliances
+        appliances._reset()  # a deadline a test left unsaved stays in memory
+        self.addCleanup(appliances._reset)
+        from device_control import appliances
 
         self.broker = FakeBroker(grants=("settings.get", "ha.get_all_states", "ha.get_entity_states",
                                          "ha.call_service", "tools.*", "state.*"),
@@ -1174,8 +1382,14 @@ class AssistantHeaterFanToolTests(TestCase):
                        lambda p: {eid: dict(self.states[eid], entity_id=eid)
                                   for eid in p["entity_ids"] if eid in self.states})
         self.failing = set()
-        self.broker.on("ha.call_service",
-                       lambda p: [False, "boom"] if p["entity_id"] in self.failing else [True, None])
+
+        def ha_call(p):  # HA's state follows a switch it takes (the worker's safety net reads it)
+            if p["entity_id"] in self.failing:
+                return [False, "boom"]
+            if p["entity_id"] in self.states and p["service"] in ("turn_on", "turn_off"):
+                self.states[p["entity_id"]] = {"state": p["service"][5:], "attributes": {}}
+            return [True, None]
+        self.broker.on("ha.call_service", ha_call)
         appliances.cancel_off(self.HEATERS)
         self.addCleanup(appliances.cancel_off, self.HEATERS)
         self.now = dt.datetime(2026, 11, 27, 19, 40, tzinfo=ZoneInfo("America/Vancouver"))
@@ -1285,14 +1499,1582 @@ class AssistantHeaterFanToolTests(TestCase):
                          "The Deck Heaters are on.")
         self.assertEqual(self.pending(), {})
 
-    def test_controls_page_takes_over_from_the_auto_off(self):
-        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
-        with patch("device_control.views.call_service", return_value=(True, None)):
+    def tile(self, action, admin=False):
+        """The Deck tab tile's toggle (device_control_action), as a guest or an admin."""
+        if admin:
+            from django.contrib.auth import get_user_model
+            user = get_user_model().objects.create_user("tile_admin", password="x", is_staff=True)
+            self.client.force_login(user)
+        def taken(domain, service, entity_id, *a, **kw):  # HA's state follows (the worker reads it)
+            self.states[entity_id] = {"state": service[5:], "attributes": {}}
+            return True, None
+        with patch("device_control.views.call_service", side_effect=taken) as call:
             response = self.client.post(reverse("device_control_action"),
-                                        data=json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"}),
+                                        data=json.dumps({"entity_id": self.HEATERS, "action": action,
+                                                         "type": "switch"}),
                                         content_type="application/json")
+        if admin:
+            self.client.logout()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(call.call_args.args[:3], ("switch", "turn_" + action, self.HEATERS))
+        return response.json()
+
+    def tile_states(self):
+        response = self.client.get(reverse("device_control_states"))
         self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_tile_on_schedules_the_auto_off(self):
+        """#76: the Deck tab tile gets the voice rule. A guest turning the
+        heaters on starts the countdown, the tile says when, and the worker
+        turns them off when it's due."""
+        import datetime as dt
+
+        from device_control import worker
+        self.assertEqual(self.tile("on").get("off_at"), "9:40 PM")
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertEqual(self.tile_states()[self.HEATERS]["off_at"], "9:40 PM")
+        # One wording for every screen, from the server (appliances.until).
+        self.assertEqual(self.tile_states()[self.HEATERS]["until"], "On until 9:40 PM")
+        self.broker.calls.clear()
+        self.now += dt.timedelta(minutes=119)
+        self.assertEqual(worker.tick(), [])
+        self.now += dt.timedelta(minutes=1)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
         self.assertEqual(self.pending(), {})
+
+    def test_tile_on_again_restarts_the_countdown(self):
+        import datetime as dt
+        self.tile("on")
+        self.now += dt.timedelta(minutes=30)
+        self.assertEqual(self.tile("on").get("off_at"), "10:10 PM")
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
+
+    def test_tile_off_cancels_the_auto_off(self):
+        for start in ("voice", "tile"):
+            with self.subTest(start=start):
+                if start == "voice":
+                    self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+                else:
+                    self.tile("on")
+                self.assertEqual(list(self.pending()), [self.HEATERS])
+                self.assertNotIn("off_at", self.tile("off"))
+                self.assertEqual(self.pending(), {})
+
+    def test_admin_tile_is_exempt_and_clears_a_guest_auto_off(self):
+        """Same rule as voice: an admin's on has no auto-off, and replaces a guest's."""
+        self.tile("on")
+        self.assertEqual(list(self.pending()), [self.HEATERS])
+        self.assertNotIn("off_at", self.tile("on", admin=True))
+        self.assertEqual(self.pending(), {})
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+
+    def test_tile_auto_off_disabled(self):
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 0
+        self.assertNotIn("off_at", self.tile("on"))
+        self.assertEqual(self.pending(), {})
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+
+    def test_tile_shows_the_time_only_while_on_and_pending(self):
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 45
+        self.tile("on")
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.states["switch.powder_room_exhaust_fan"] = {"state": "on", "attributes": {}}
+        states = self.tile_states()
+        self.assertEqual(states[self.HEATERS]["off_at"], "8:25 PM")
+        self.assertNotIn("off_at", states["switch.powder_room_exhaust_fan"])  # fans have no auto-off
+        # Turned off at the switch (or by HA's own automation): no time shown.
+        self.states[self.HEATERS] = {"state": "off", "attributes": {}}
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+
+    def test_tile_toggle_is_refused_for_the_heaters(self):
+        """#76 review: a toggle can't start or clear the auto-off (its
+        direction isn't known), so the heaters' tile route takes on/off only.
+        Other switches still toggle."""
+        with patch("device_control.views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_action"),
+                                 data=json.dumps({"entity_id": self.HEATERS, "action": "toggle",
+                                                  "type": "switch"}),
+                                 content_type="application/json")
+            self.assertEqual(r.status_code, 400)
+            call.assert_not_called()
+            r = self.client.post(reverse("device_control_action"),
+                                 data=json.dumps({"entity_id": "switch.powder_room_exhaust_fan",
+                                                  "action": "toggle", "type": "switch"}),
+                                 content_type="application/json")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(call.call_args.args[:3], ("switch", "toggle", "switch.powder_room_exhaust_fan"))
+        self.assertEqual(self.pending(), {})
+
+    def test_tile_on_without_a_saved_auto_off_is_turned_off_again(self):
+        """#76 review: if the deadline can't be saved (retried once), a
+        guest's on isn't reported done: the heaters go off again and the
+        tile fails. If even that off fails, the answer says they're on."""
+        from device_control import appliances
+        body = json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"})
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save, \
+                patch("device_control.views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(r.json(), {"ok": False, "error": "Couldn't start the auto-off timer, so they're off again. Try again in a minute.", "on": False})
+            self.assertEqual([c.args[:3] for c in call.call_args_list],
+                             [("switch", "turn_on", self.HEATERS), ("switch", "turn_off", self.HEATERS)])
+            self.assertEqual(save.call_count, 2)
+            call.reset_mock()
+            call.side_effect = [(True, None), (False, "boom")]
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+            self.assertEqual(r.status_code, 500)
+            # Still on, its deadline kept in memory: the tile keeps the time.
+            self.assertEqual(r.json(), {"ok": False, "on": True, "off_at": "9:40 PM", "until": "On until 9:40 PM",
+                                        "error": "They're on and should still turn off at 9:40 PM, but the "
+                                                 "auto-off timer couldn't be saved. To be sure, please turn "
+                                                 "them off when you're done."})
+        # Voice says so too, and doesn't claim a time.
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.assertEqual(answer, {"ok": False, "error": "I couldn't start the auto-off timer for the Deck Heaters, "
+                                                        "so I turned them off again. Try again in a minute."})
+        self.assertEqual(self.switched()[-2:], [("switch", "turn_on", self.HEATERS),
+                                                ("switch", "turn_off", self.HEATERS)])
+
+    def test_voice_says_when_heaters_are_left_on_with_no_timer(self):
+        """#76 review: the off after a failed save failed too. Voice tells the
+        guest to turn them off, alone and alongside a fan that worked."""
+        self.broker.on("ha.call_service",
+                       lambda p: [False, "boom"] if p["service"] == "turn_off" else [True, None])
+        warning = ("The Deck Heaters are on and should turn off on their own at 9:40 PM, but I couldn't save "
+                   "the auto-off timer. To be sure, please turn them off when you're done.")
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}),
+                             {"ok": False, "error": warning})
+            answer = self.call("set_heaters_fans", {"action": "on",
+                                                    "devices": "deck heaters and powder room exhaust fan"})
+        self.assertEqual(answer, {"ok": True, "result": "The Powder Room Exhaust Fan is on. " + warning})
+
+    def test_still_on_copy_by_number_and_time(self):
+        """#76 UX: heaters left on with their timer unsaved. The tile and plan
+        line and voice say when they should still go off (or "on their own"
+        with no time), in the singular for one device, and ask the guest to
+        be sure."""
+        import datetime as dt
+
+        from device_control import appliances, assistant
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=self.now.tzinfo)
+        code = appliances.NO_TIMER_STILL_ON
+        tail = "but the auto-off timer couldn't be saved. To be sure, please turn %s off when you're done."
+        self.assertEqual(appliances.timer_message(code, self.HEATERS, at),
+                         "They're on and should still turn off at 8:25 PM, " + tail % "them")
+        self.assertEqual(appliances.timer_message(code, self.HEATERS),
+                         "They're on and should still turn off on their own, " + tail % "them")
+        with patch("device_control.appliances.plural", return_value=False):
+            self.assertEqual(appliances.timer_message(code, self.HEATERS, at),
+                             "It's on and should still turn off at 8:25 PM, " + tail % "it")
+            self.assertEqual(appliances.timer_message(code, self.HEATERS),
+                             "It's on and should still turn off on its own, " + tail % "it")
+        self.assertTrue(appliances.plural(self.HEATERS))
+        heaters = appliances.resolve("deck heaters")
+        one = [dict(heaters[0], label="Deck Heater")]
+        said = "but I couldn't save the auto-off timer. To be sure, please turn %s off when you're done."
+        self.assertEqual(assistant._timer_text(code, heaters, at),
+                         "The Deck Heaters are on and should turn off on their own at 8:25 PM, " + said % "them")
+        self.assertEqual(assistant._timer_text(code, heaters),
+                         "The Deck Heaters are on and should turn off on their own, " + said % "them")
+        self.assertEqual(assistant._timer_text(code, one, at),
+                         "The Deck Heater is on and should turn off on its own at 8:25 PM, " + said % "it")
+        self.assertEqual(assistant._timer_text(code, one),
+                         "The Deck Heater is on and should turn off on its own, " + said % "it")
+
+    def test_timer_errors_are_matched_by_code_not_text(self):
+        """#76 lead: the tile and voice tell a timer error by its code. Other
+        wording for the same code is still one (on, with its time); an HA
+        error that happens to read like one isn't."""
+        from device_control import appliances
+        body = json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"})
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")), \
+                patch("device_control.appliances.timer_message", return_value="Reworded."), \
+                patch("device_control.views.call_service", side_effect=[(True, None), (False, "boom")]):
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.json(), {"ok": False, "error": "Reworded.", "on": True,
+                                    "off_at": "9:40 PM", "until": "On until 9:40 PM"})
+        appliances._reset()
+        lookalike = "Couldn't start the auto-off timer, so they're off again. Try again in a minute."
+        with patch("device_control.views.call_service", return_value=(False, lookalike)):
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn("on", r.json())
+        self.broker.on("ha.call_service", lambda p: [False, lookalike])
+        answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.assertEqual(answer, {"ok": False, "error": "Home Assistant couldn't switch the Deck Heaters."})
+
+    def test_heaters_left_on_with_their_timer_unsaved_still_go_off_on_time(self):
+        """#76 lead ruling: fail safe. A guest's on whose timer can't be saved,
+        and whose off again fails too, keeps its deadline in memory: the
+        worker turns the heaters off on time, and retries the save every tick
+        until the store takes it."""
+        import datetime as dt
+
+        from device_control import worker
+        self._set_minutes(45)
+        self.broker.on("ha.call_service",
+                       lambda p: [False, "boom"] if p["service"] == "turn_off" else [True, None])
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save:
+            answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+            self.assertFalse(answer["ok"])
+            self.assertIn("please turn them off when you're done.", answer["error"])
+            at = (self.now + dt.timedelta(minutes=45)).isoformat()
+            self.assertEqual(self.pending(), {self.HEATERS: at})
+            self.assertIsNone(self._stored_raw())
+            for _ in range(2):  # not due: the save is retried every tick
+                tries = save.call_count
+                with self.assertLogs("device_control", "WARNING"):
+                    self.assertEqual(worker.tick(), [])
+                self.assertGreater(save.call_count, tries)
+            self.broker.on("ha.call_service", lambda p: [True, None])
+            self.now += dt.timedelta(minutes=45)
+            self.broker.calls.clear()
+            with self.assertLogs("device_control", "WARNING"):
+                self.assertEqual(worker.tick(), [self.HEATERS])
+            self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+            self.assertEqual(self.pending(), {})
+        # The store back: the next write saves what memory holds.
+        self._set_minutes(45)
+        self.tile("on")
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(minutes=45)).isoformat()})
+        self.assertEqual(self._stored_raw(), {self.HEATERS: (self.now + dt.timedelta(minutes=45)).isoformat()})
+
+    def _on_off_fails(self, on):
+        """A send for switch_timed: the ON goes through, the OFF doesn't."""
+        self.sent.append(on)
+        return (True, None) if on else (False, "boom")
+
+    def test_a_guest_on_with_its_deadlines_unread_still_gets_a_timer(self):
+        """#76 review: a fresh process can't read the deadlines, HA takes the
+        ON and refuses the OFF again. The heaters get a deadline in memory
+        anyway (the setting's fallback), the worker writes it once the store
+        answers, keeping the store's other deadlines, and turns them off on time."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        other = "switch.somewhere_else"
+        later = (self.now + dt.timedelta(hours=5)).isoformat()
+        app_state("device_control").set(appliances.AUTO_OFF_KEY, {other: later})
+        appliances._reset()  # a fresh process
+        self.sent = []
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")):
+            ok, err, at = appliances.switch_timed(self.HEATERS, True, False, self._on_off_fails)
+            self.assertFalse(ok)
+            self.assertEqual(appliances.timer_code(err), appliances.NO_TIMER_STILL_ON)
+            self.assertEqual(at, self.now + dt.timedelta(hours=2))
+            self.assertEqual(err.at, at)
+            self.assertEqual(self.sent, [True, False])
+            with self.assertLogs("device_control", "WARNING"):
+                self.assertEqual(worker.tick(), [])  # not due; can't write yet
+        self.assertEqual(self._stored_raw(), {other: later})
+        worker.tick()  # the store answers: written, merged
+        self.assertEqual(self._stored_raw(), {other: later, self.HEATERS: at.isoformat()})
+        self.now = at
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self._stored_raw(), {other: later})
+
+    def test_an_off_clears_an_unsaved_timer_for_good(self):
+        """#76 review: heaters on with their timer unsaved, then a guest's
+        OFF that HA takes while the store still fails. The deadline stays
+        cleared: in memory now, and in the store once it answers; nothing
+        turns them off later."""
+        from device_control import appliances, worker
+        self.sent = []
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            ok, err, at = appliances.switch_timed(self.HEATERS, True, False, self._on_off_fails)
+            self.assertEqual(appliances.timer_code(err), appliances.NO_TIMER_STILL_ON)
+            self.assertEqual(appliances.pending(), {self.HEATERS: at})
+            with self.assertLogs("device_control", "WARNING"):
+                self.assertEqual(appliances.switch_timed(self.HEATERS, False, False, lambda on: (True, None)),
+                                 (True, None, None))
+            self.assertEqual(appliances.pending(), {})
+            with self.assertLogs("device_control", "WARNING"):
+                worker.tick()
+            self.assertEqual(appliances.pending(), {})
+        worker.tick()
+        self.assertEqual(appliances.pending(), {})
+        self.assertFalse(self._stored_raw())
+        self.now = at
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self.switched(), [])
+
+    def test_a_due_off_reaches_ha_while_a_write_is_stuck(self):
+        """#76 review: the worker turns a due deadline off first and writes
+        after. A write stuck in the store (here another thread's retry)
+        never holds up the OFF."""
+        import threading
+        import time
+
+        from device_control import appliances, worker
+        self.sent = []
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, self._on_off_fails)
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        saving, release = threading.Event(), threading.Event()
+
+        writing = threading.Event()
+
+        def stuck(due):
+            writing.set()
+            saving.set()
+            release.wait(60)  # stuck until the test releases it
+            writing.clear()
+            raise RuntimeError("state store down")
+        self.addCleanup(release.set)
+        off_sent, during = threading.Event(), []
+
+        def ha(p):
+            # Event-based, no wall-clock limit: the OFF must reach HA while
+            # the write is still in progress (stuck until released below).
+            during.append(writing.is_set())
+            off_sent.set()
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+        self.now = at
+        ticked = []
+        with patch("device_control.appliances._save", side_effect=stuck), \
+                self.assertLogs("device_control", "WARNING"):
+            writer = threading.Thread(target=appliances._flush_unwritten)
+            writer.start()
+            self.assertTrue(saving.wait(5))
+            tick = threading.Thread(target=lambda: ticked.append(worker.tick()))
+            tick.start()
+            reached = off_sent.wait(5)  # released only after: a tick that waited on the write never gets here
+            release.set()
+            writer.join(5)
+            tick.join(5)
+        self.assertTrue(reached, "the due OFF waited on the write")
+        self.assertEqual(during, [True])
+        self.assertEqual(ticked, [[self.HEATERS]])
+
+    def test_an_off_with_its_deadline_unread_cancels_the_stored_one(self):
+        """#76 review: a fresh process can't read the deadlines; a guest's OFF
+        that HA takes leaves a cancellation, so the store's old deadline is
+        deleted once it answers and never turns off heaters switched on
+        later. An admin's ON then isn't reported as exempt while that
+        cancellation can't be written, and the guest's deadline it couldn't
+        clear stays: once the store answers it's kept and enforced."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        start = self.now
+        old = self.now + dt.timedelta(minutes=30)
+        app_state("device_control").set(appliances.AUTO_OFF_KEY, {self.HEATERS: old.isoformat()})
+        appliances._reset()  # a fresh process
+        ok = lambda on: (True, None)  # noqa: E731
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")), \
+                self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(appliances.switch_timed(self.HEATERS, False, False, ok), (True, None, None))
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {})
+        worker.tick()  # the store answers: the cancellation is written
+        self.assertFalse(self._stored_raw())
+        self.now = old + dt.timedelta(minutes=1)  # switched on elsewhere since
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self.switched(), [])
+        # An admin's ON, same start.
+        self.now = start
+        app_state("device_control").set(appliances.AUTO_OFF_KEY, {self.HEATERS: old.isoformat()})
+        appliances._reset()
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")), \
+                self.assertLogs("device_control", "WARNING"):
+            ok_, err, _at = appliances.switch_timed(self.HEATERS, True, True, ok)
+            self.assertFalse(ok_)
+            self.assertEqual(appliances.timer_code(err), appliances.OLD_TIMER_KEPT)
+            worker.tick()  # the saver can't read the store yet
+        self.assertEqual(worker.tick(), [])  # the store answers; not due
+        self.assertEqual(self._stored_raw(), {self.HEATERS: old.isoformat()})
+        self.assertEqual(appliances.pending(), {self.HEATERS: old})
+        self.now = old
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def _overlapping_cold_admin_ons(self, n):
+        """A fresh process with a guest's deadline stored and every deadline
+        read failing; ``n`` admin ONs overlap: each sends its command while
+        the earlier ones are still on their reads, which end only once the
+        last has sent. Every one is told the old timer may still apply; once
+        the store answers, that deadline is still there and is enforced."""
+        import datetime as dt
+        import threading
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        old = self.now + dt.timedelta(minutes=30)
+        app_state("device_control").set(appliances.AUTO_OFF_KEY, {self.HEATERS: old.isoformat()})
+        appliances._reset()  # a fresh process
+        sent = [threading.Event() for _ in range(n)]
+        self.addCleanup(sent[-1].set)
+        reads = {}
+
+        def stored(*args, **kwargs):
+            name = threading.current_thread().name
+            reads[name] = reads.get(name, 0) + 1
+            if reads[name] == 3 and name != f"admin{n - 1}":
+                sent[-1].wait(5)  # its last read, until the last ON has gone out
+            raise RuntimeError("state store down")
+
+        def send(i):
+            def go(on):
+                sent[i].set()
+                return True, None
+            return go
+        results, threads = {}, []
+        with patch("device_control.appliances._stored", side_effect=stored), \
+                self.assertLogs("device_control", "WARNING"):
+            for i in range(n):
+                t = threading.Thread(name=f"admin{i}", target=lambda i=i: results.__setitem__(
+                    i, appliances.switch_timed(self.HEATERS, True, True, send(i))))
+                t.start()
+                threads.append(t)
+                self.assertTrue(sent[i].wait(5))
+            for t in threads:
+                t.join(10)
+        for i in range(n):
+            with self.subTest(request=i):
+                ok, err, _at = results[i]
+                self.assertFalse(ok)
+                self.assertEqual(appliances.timer_code(err), appliances.OLD_TIMER_KEPT)
+        self.assertEqual(worker.tick(), [])  # the store answers; not due
+        self.assertEqual(self._stored_raw(), {self.HEATERS: old.isoformat()})
+        self.assertEqual(appliances.pending(), {self.HEATERS: old})
+        self.now = old
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def test_two_overlapping_cold_admin_ons_leave_the_guest_timer(self):
+        """#76 review: a failed admin clear leaves nothing the saver could
+        apply, even when a second admin ON overlaps it."""
+        self._overlapping_cold_admin_ons(2)
+
+    def test_three_overlapping_cold_admin_ons_leave_the_guest_timer(self):
+        self._overlapping_cold_admin_ons(3)
+
+    def _heaters_on(self):
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+
+    def test_safety_net_after_a_late_admin_delete_and_a_restart(self):
+        """#76 lead ruling (safety net): an admin's clear times out; a guest's
+        newer ON saves its timer; the timed-out delete then lands and the app
+        restarts before anything repairs the store. The heaters are still on
+        and no deadline is left anywhere: the worker's safety net times them,
+        and they go off within the setting plus a tick."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        appliances.switch_timed(self.HEATERS, True, False, ok)
+        flaky, _seen = self._save_times_out_once()
+        with flaky, self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(appliances.switch_timed(self.HEATERS, True, True, ok), (True, None, None))
+        self.now += dt.timedelta(minutes=5)
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        self._heaters_on()
+        app_state("device_control").delete(appliances.AUTO_OFF_KEY)  # the late delete
+        appliances._reset()  # a restart before any repair
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])  # seen on: timed now
+        net = self.now + dt.timedelta(hours=2)
+        self.assertEqual(appliances.pending(), {self.HEATERS: net})
+        self.assertEqual(self._stored_raw(), {self.HEATERS: net.isoformat()})  # saved, best effort
+        self.now = net - dt.timedelta(seconds=30)
+        self.assertEqual(worker.tick(), [])
+        self.now = net
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(worker.tick(), [])  # off now: nothing more
+        self.assertEqual(appliances.pending(), {})
+
+    def test_safety_net_with_the_store_down_at_startup(self):
+        """#76 lead ruling (safety net): the app starts with the heaters on and
+        the state store down. Nothing is known of their deadline; the worker
+        times them anyway (in memory) and turns them off on time, the store
+        still down."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        self._heaters_on()
+        appliances._reset()  # a fresh process
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")), \
+                patch("device_control.appliances._save", side_effect=RuntimeError("state store down")), \
+                self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+            self.now += dt.timedelta(minutes=119)
+            self.assertEqual(worker.tick(), [])
+            self.now += dt.timedelta(minutes=1)
+            self.broker.calls.clear()
+            self.assertEqual(worker.tick(), [self.HEATERS])
+            self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+            self.assertEqual(worker.tick(), [])
+
+    def test_safety_net_with_every_store_down_from_cold_uses_the_default(self):
+        """#76 lead ruling: the guarantee holds with the stores down. A fresh
+        process that has never read the setting (the settings store down)
+        and can't read or write the deadlines times heaters that are on with
+        the default 120 minutes, and turns them off then."""
+        import datetime as dt
+
+        from bdh_sdk import settings as sdk_settings
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self._set_minutes(45)  # what the store would say, if it answered
+        self._heaters_on()
+        appliances._reset()  # a fresh process
+        self.broker.on("settings.get", down)
+        sdk_settings._store.clear()
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")), \
+                patch("device_control.appliances._save", side_effect=RuntimeError("state store down")), \
+                self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+            self.now += dt.timedelta(minutes=119)
+            self.assertEqual(worker.tick(), [])
+            self.now += dt.timedelta(minutes=1)
+            self.broker.calls.clear()
+            self.assertEqual(worker.tick(), [self.HEATERS])
+            self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def test_safety_net_uses_the_last_setting_read_while_the_store_is_down(self):
+        """#76 lead ruling: the settings store goes down after answering 45; the
+        net times heaters that are on with 45, not the default."""
+        import datetime as dt
+
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+        self._set_minutes(45)
+        appliances._reset()
+        self.assertEqual(worker.tick(), [])  # reads 45; nothing on yet
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self.broker.on("settings.get", down)
+        self._heaters_on()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances._known[1], {self.HEATERS: self.now + dt.timedelta(minutes=45)})
+
+    def _off_missed(self):
+        """HA answers OFF with success but the heaters stay on (a relay missed it)."""
+        def ha(p):
+            if p["service"] == "turn_on":
+                self.states[p["entity_id"]] = {"state": "on", "attributes": {}}
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+
+    def test_a_due_off_that_ha_acks_but_misses_is_resent_never_retimed(self):
+        """#76 review: HA takes the due OFF (success) but the heaters still
+        read on. The original deadline stays, in memory and the store, and
+        the OFF goes again the next tick; the safety net never gives them a
+        fresh countdown. A read that's missing after the OFF does the same.
+        Once HA reads off, the deadline is cleared."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self._off_missed()
+        self.now = at
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self.states[self.HEATERS]["state"], "on")
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})  # not now + 2 h
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        # The next read is missing (HA reports nothing): still owed, resent.
+        self.broker.on("ha.get_entity_states", lambda p: {})
+        self.now += dt.timedelta(seconds=30)
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        # HA takes it and reads off: done.
+        self.broker.on("ha.get_entity_states",
+                       lambda p: {eid: dict(self.states[eid], entity_id=eid)
+                                  for eid in p["entity_ids"] if eid in self.states})
+        self.states[self.HEATERS] = {"state": "off", "attributes": {}}
+        self.now += dt.timedelta(seconds=30)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(appliances.pending(), {})
+        self.assertFalse(self._stored_raw())
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self.switched(), [])
+
+    def test_a_shorter_setting_brings_a_running_timer_in(self):
+        """#76 review: a guest's 120-minute timer is running and the setting
+        drops to 15. The next tick brings it in to now + 15, once (it doesn't
+        creep), and the heaters go off then."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self.assertEqual(at, self.now + dt.timedelta(hours=2))
+        self._set_minutes(15)
+        limit = self.now + dt.timedelta(minutes=15)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: limit})
+        self.assertEqual(self._stored_raw(), {self.HEATERS: limit.isoformat()})
+        self.now += dt.timedelta(minutes=5)
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: limit})  # not moved on
+        self.now = limit
+        self.assertEqual(worker.tick(), [self.HEATERS])
+
+    def test_a_shorter_setting_bounds_a_stored_timer_after_a_restart(self):
+        """#76 review: a 120-minute timer is saved, the setting is changed to
+        15 and the app restarts with the heaters on, the settings store down
+        at first (the net's default, 120, bounds nothing). The first tick
+        that reads 15 brings the stored timer in to now + 15."""
+        import datetime as dt
+
+        from bdh_sdk import settings as sdk_settings
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self._set_minutes(15)
+        appliances._reset()  # a restart
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self.broker.on("settings.get", down)
+        sdk_settings._store.clear()
+        self.now += dt.timedelta(minutes=1)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        self.broker.handlers.pop("settings.get")
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        limit = self.now + dt.timedelta(minutes=15)
+        self.assertEqual(appliances.pending(), {self.HEATERS: limit})
+        self.now = limit
+        self.assertEqual(worker.tick(), [self.HEATERS])
+
+    def test_a_stuck_ha_read_never_holds_up_the_worker(self):
+        """#76 review: the worker's read of HA's states (after the due OFFs) is
+        stuck. The due OFF has gone out, the tick returns without it, and the
+        next tick sends the OFF again (unconfirmed) without starting another
+        read. Event-based: the read stays stuck until the test ends."""
+        import threading
+
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        release, reads = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def stuck(p):
+            reads.append(1)
+            release.wait(30)
+            return {}
+        self.broker.on("ha.get_entity_states", stuck)
+        self._off_missed()
+        self.now = at
+        out = []
+        with patch("device_control.appliances.HA_READ_SECONDS", 0.2, create=True), self.assertLogs("device_control", "WARNING"):
+            for _ in range(2):
+                self.broker.calls.clear()
+                t = threading.Thread(target=lambda: out.append(worker.tick()), daemon=True)
+                t.start()
+                t.join(5)
+                self.assertFalse(t.is_alive(), "the tick waited on HA's read")
+                self.assertFalse(release.is_set())
+                self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(out, [[self.HEATERS], [self.HEATERS]])
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+
+    def test_slow_ha_reads_still_time_heaters_on_after_a_restart(self):
+        """#76 review 8262614502: every read of HA's states takes longer than
+        the tick waits. The app has just restarted with the heaters on and no
+        deadline. Each read's result is used the next tick, so the heaters
+        get a deadline (from the tick that started the read), go off when it's
+        due, and the deadline clears once a late read sees them off.
+        Event-based: each read finishes only when the test lets it, after its
+        tick has stopped waiting."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances, worker
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        fast = self.broker.handlers["ha.get_entity_states"]
+
+        def slow(p):
+            gate.wait(10)
+            return fast(p)
+        self.broker.on("ha.get_entity_states", slow)
+        self._heaters_on()
+        appliances._reset()  # a restart: no deadline anywhere
+
+        def tick_then_finish_the_read():
+            before = set(threading.enumerate())  # another test's read may still be ending
+            with patch("device_control.appliances.HA_READ_SECONDS", 0.05):
+                out = worker.tick()
+            running = [t for t in threading.enumerate()
+                       if t.name == "device-control-ha-read" and t.is_alive() and t not in before]
+            self.assertEqual(len(running), 1, "the tick didn't leave one read running")
+            gate.set()
+            running[0].join(5)
+            self.assertFalse(running[0].is_alive())
+            gate.clear()
+            return out
+
+        start = self.now
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [])
+        self.assertEqual(appliances.pending(), {})
+        self.now += dt.timedelta(seconds=30)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: start + dt.timedelta(hours=2)})
+        self.now = start + dt.timedelta(hours=2)
+        self.broker.calls.clear()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self.states[self.HEATERS]["state"], "off")
+        self.now += dt.timedelta(seconds=30)
+        self.broker.calls.clear()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(tick_then_finish_the_read(), [])
+        self.assertEqual(self.switched(), [])
+        self.assertEqual(appliances.pending(), {})
+
+    def test_worker_ticks_start_every_tick_however_long_one_takes(self):
+        """#76 review: a slow tick (here 25 s of reads) doesn't push the next
+        one back: the loop waits the rest of TICK, never TICK after it."""
+        from device_control import worker
+        clock, waits = [1000.0], []
+
+        class Stop(Exception):
+            pass
+
+        class Wake:
+            def clear(self):
+                pass
+
+            def wait(self, seconds):
+                waits.append(seconds)
+                clock[0] += seconds
+                if len(waits) == 4:
+                    raise Stop
+
+        def slow_tick():
+            clock[0] += [25, 40, 0][len(waits) - 1]
+        with patch("device_control.worker._wake", Wake()), \
+                patch("device_control.worker.monotonic", side_effect=lambda: clock[0], create=True), \
+                patch("device_control.worker.tick", side_effect=slow_tick), \
+                self.assertRaises(Stop):
+            worker._loop()
+        self.assertEqual(waits, [worker.FIRST_DELAY, 5, 0, worker.TICK])
+
+    def test_an_admins_exemption_survives_an_unavailable_reading(self):
+        """#76 review: an admin's ON, then HA reads the heaters unavailable or
+        unknown (neither went off) and on again: still exempt, no timer.
+        Only a reading of off ends the exemption."""
+        from device_control import appliances, worker
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin"),
+                         {"ok": True, "result": "The Deck Heaters are on."})
+        for blip in ("unavailable", "unknown"):
+            self.states[self.HEATERS] = {"state": blip, "attributes": {}}
+            self.assertEqual(worker.tick(), [])
+            self._heaters_on()
+            self.assertEqual(worker.tick(), [])
+            self.assertEqual(appliances.pending(), {})
+
+    def test_an_admins_exemption_lasts_until_a_restart(self):
+        """#76 lead ruling (safety net): an admin's untimed ON is exempt for the
+        life of the process. After a restart the heaters fall under the
+        safety net and go off the setting later. Switched off and on by a
+        guest meanwhile, the exemption is gone."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin"),
+                         {"ok": True, "result": "The Deck Heaters are on."})
+        self.assertEqual(self.states[self.HEATERS]["state"], "on")
+        for _ in range(2):
+            self.assertEqual(worker.tick(), [])
+            self.assertEqual(appliances.pending(), {})
+            self.now += dt.timedelta(hours=3)
+        appliances._reset()  # a restart
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: self.now + dt.timedelta(hours=2)})
+        self.now += dt.timedelta(hours=2)
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        # Exempt again, then seen off (switched at the wall): the exemption ends.
+        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin")
+        self.assertEqual(worker.tick(), [])
+        self.states[self.HEATERS] = {"state": "off", "attributes": {}}
+        self.assertEqual(worker.tick(), [])
+        self._heaters_on()  # on again at the wall
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: self.now + dt.timedelta(hours=2)})
+
+    def test_safety_net_never_fires_with_the_auto_off_at_0(self):
+        """#76 lead ruling (safety net): with the setting at 0 heaters that are
+        on are left alone, however long; nor when the setting can't be read
+        fresh. Back on (45 min), the worker times them and turns them off."""
+        import datetime as dt
+
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+        self._heaters_on()
+        appliances._reset()
+        self._set_minutes(0)
+        for _ in range(3):
+            self.assertEqual(worker.tick(), [])
+            self.assertEqual(appliances.pending(), {})
+            self.now += dt.timedelta(hours=3)
+        self.assertEqual(self.switched(), [])
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self.broker.on("settings.get", down)
+        self._stale_zero()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(self._stored_raw(), None)
+        self.broker.handlers.pop("settings.get")
+        self._set_minutes(45)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: self.now + dt.timedelta(minutes=45)})
+        self.now += dt.timedelta(minutes=45)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def test_a_stuck_save_never_holds_up_the_next_due_off(self):
+        """#76 review: a deadline in memory only, its save stuck in the store
+        across the deadline. A tick just before it doesn't wait on the save,
+        and the next one turns the heaters off on time; the saver runs apart."""
+        import datetime as dt
+        import threading
+        import time
+
+        from device_control import appliances, worker
+        self.sent = []
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, self._on_off_fails)
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        saving, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(due):
+            saving.set()
+            release.wait(5)
+            raise RuntimeError("state store down")
+        self.broker.on("ha.call_service", lambda p: [True, None])
+        self.now = at - dt.timedelta(seconds=10)
+        with patch("device_control.appliances._save", side_effect=stuck), \
+                self.assertLogs("device_control", "WARNING"):
+            start = time.monotonic()
+            self.assertEqual(worker.tick(), [])
+            took = time.monotonic() - start
+            self.assertTrue(saving.is_set())
+            self.assertLess(took, 2, "the tick waited on the save")
+            self.now = at + dt.timedelta(seconds=20)
+            self.broker.calls.clear()
+            start = time.monotonic()
+            self.assertEqual(worker.tick(), [self.HEATERS])
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+            release.set()
+            worker.tick()
+        self.assertEqual(appliances.pending(), {})
+
+    def _save_times_out_once(self):
+        """``_save`` whose first write raises (a timeout: it may land later)."""
+        from device_control import appliances
+        real, seen = appliances._save, []
+
+        def save(due):
+            seen.append(dict(due))
+            if len(seen) == 1:
+                raise RuntimeError("timed out")
+            return real(due)
+        return patch("device_control.appliances._save", side_effect=save), seen
+
+    def test_a_late_delete_never_erases_a_newer_timer(self):
+        """#76 review: an OFF's delete times out and its retry saves; a newer
+        guest ON saves its deadline; then the timed-out delete lands. The
+        countdown stays (memory is never read over), the store is rewritten,
+        and the heaters go off on time."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        appliances.switch_timed(self.HEATERS, True, False, ok)
+        flaky, _seen = self._save_times_out_once()
+        with flaky, self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(appliances.switch_timed(self.HEATERS, False, False, ok), (True, None, None))
+        self.now += dt.timedelta(minutes=10)
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        app_state("device_control").delete(appliances.AUTO_OFF_KEY)  # the late delete
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])  # not due; the store is put right
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        self.now = at
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def test_a_late_write_never_brings_back_an_older_timer(self):
+        """#76 review: a guest ON's first write times out and its retry saves;
+        an hour later a new ON saves a later deadline; then the first write
+        lands. The old deadline never turns the heaters off early."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        flaky, seen = self._save_times_out_once()
+        with flaky, self.assertLogs("device_control", "WARNING"):
+            _ok, _err, first = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self.now += dt.timedelta(hours=1)
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        app_state("device_control").set(appliances.AUTO_OFF_KEY,  # the late write
+                                        {eid: when.isoformat() for eid, when in seen[0].items()})
+        self.now = first + dt.timedelta(minutes=1)
+        self.broker.calls.clear()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(self.switched(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+
+    def test_an_on_that_may_have_reached_ha_is_timed_anyway(self):
+        """#76 review: a guest's ON that times out (or fails) may still have
+        reached HA: the heaters get a deadline anyway, written by the saver,
+        and the worker turns them off on time. An admin's failed ON adds none."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        from device_control.ha_client import HAError
+
+        def timeout(on):
+            raise HAError("timed out")
+        with self.assertRaises(HAError):
+            appliances.switch_timed(self.HEATERS, True, False, timeout)
+        at = self.now + dt.timedelta(hours=2)
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        worker.tick()
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        self.now += dt.timedelta(minutes=10)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(appliances.switch_timed(self.HEATERS, True, False, lambda on: (False, "timed out")),
+                             (False, "timed out", None))
+        at = self.now + dt.timedelta(hours=2)
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        self.assertEqual(appliances.switch_timed(self.HEATERS, True, True, lambda on: (False, "boom")),
+                         (False, "boom", None))
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})  # the admin's failed ON changes nothing
+        self.now = at
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def _hold_after_flush(self, thread_name):
+        """Hold ``thread_name``'s switch_timed between its failed write and
+        its failure handling, until released."""
+        import threading
+
+        from device_control import appliances
+        real = appliances._merged  # switch_timed's first step once its write failed
+        held, go = threading.Event(), threading.Event()
+
+        def merged(changes):
+            if threading.current_thread().name == thread_name and not held.is_set():
+                held.set()
+                go.wait(5)
+            return real(changes)
+        p = patch("device_control.appliances._merged", side_effect=merged)
+        p.start()
+        self.addCleanup(p.stop)
+        return held, go
+
+    def test_a_stale_failure_never_undoes_a_newer_on(self):
+        """#76 review: request A's ON (its deadlines unread) fails to save;
+        before A handles that, request B sends a newer ON. A doesn't send its
+        undo OFF over B's ON."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances
+        real_stored, real_save = appliances._stored, appliances._save
+        b_saving, b_release = threading.Event(), threading.Event()
+
+        def stored(*a, **k):
+            if threading.current_thread().name == "A":
+                raise RuntimeError("state store down")
+            return real_stored(*a, **k)
+
+        def save(due):
+            name = threading.current_thread().name
+            if name == "A":
+                raise RuntimeError("state store down")
+            if name == "B":
+                b_saving.set()
+                b_release.wait(5)
+            return real_save(due)
+        sent, results = [], {}
+
+        def send(who):
+            def go(on):
+                sent.append((who, on))
+                return True, None
+            return go
+        held, go = self._hold_after_flush("A")
+        with patch("device_control.appliances._stored", side_effect=stored), \
+                patch("device_control.appliances._save", side_effect=save), \
+                self.assertLogs("device_control", "WARNING"):
+            a = threading.Thread(name="A", target=lambda: results.update(
+                A=appliances.switch_timed(self.HEATERS, True, False, send("A"))))
+            a.start()
+            self.assertTrue(held.wait(5))
+            self.now += dt.timedelta(minutes=1)
+            b = threading.Thread(name="B", target=lambda: results.update(
+                B=appliances.switch_timed(self.HEATERS, True, False, send("B"))))
+            b.start()
+            self.assertTrue(b_saving.wait(5))
+            go.set()
+            a.join(5)
+            b_release.set()
+            b.join(5)
+        self.assertEqual(sent, [("A", True), ("B", True)])
+        b_at = self.now + dt.timedelta(hours=2)
+        self.assertEqual(results["B"], (True, None, b_at))
+        self.assertEqual(appliances.pending(), {self.HEATERS: b_at})
+
+    def test_a_failure_saved_meanwhile_isnt_undone(self):
+        """#76 review: request A's write fails, and before A handles that the
+        worker's retry saves it. A reports its ON done and sends no undo."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances
+        real_save = appliances._save
+
+        def save(due):
+            if threading.current_thread().name == "A":
+                raise RuntimeError("state store down")
+            return real_save(due)
+        sent, results = [], {}
+
+        def send(on):
+            sent.append(on)
+            return True, None
+        held, go = self._hold_after_flush("A")
+        with patch("device_control.appliances._save", side_effect=save), \
+                self.assertLogs("device_control", "WARNING"):
+            a = threading.Thread(name="A", target=lambda: results.update(
+                A=appliances.switch_timed(self.HEATERS, True, False, send)))
+            a.start()
+            self.assertTrue(held.wait(5))
+            appliances._flush_unwritten()  # the worker's retry, in this thread: saved
+            go.set()
+            a.join(5)
+        at = self.now + dt.timedelta(hours=2)
+        self.assertEqual(results["A"], (True, None, at))
+        self.assertEqual(sent, [True])
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+
+    def test_admin_on_that_cant_clear_a_guest_timer_says_so(self):
+        """#76 review: an admin's on is only reported untimed once the guest's
+        deadline is gone. If it can't be cleared, the tile and voice say the
+        old timer may still turn them off, and the deadline is still there."""
+        from django.contrib.auth import get_user_model
+
+        from device_control import appliances
+        self.tile("on")
+        before = self.pending()
+        self.assertEqual(list(before), [self.HEATERS])
+        self.client.force_login(get_user_model().objects.create_user("tile_admin", password="x", is_staff=True))
+        body = json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"})
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save, \
+                patch("device_control.views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+            self.assertEqual(save.call_count, 2)  # retried
+        self.client.logout()
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.json(), {"ok": False, "on": True, "error": "They're on, but an earlier auto-off timer "
+                                    "couldn't be cleared, so they may still turn off on it. Try again in a minute."})
+        self.assertEqual([c.args[:3] for c in call.call_args_list], [("switch", "turn_on", self.HEATERS)])
+        self.assertEqual(self.pending(), before)
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin")
+        self.assertEqual(answer, {"ok": False, "error": "The Deck Heaters are on, but an earlier auto-off timer "
+                                                        "couldn't be cleared, so they may still turn off on it."})
+        # The store back: cleared, and said plainly.
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin"),
+                         {"ok": True, "result": "The Deck Heaters are on."})
+        self.assertEqual(self.pending(), {})
+
+    def test_a_fan_that_fails_after_the_heaters_keeps_the_turn_them_off_warning(self):
+        """#76 review: heaters on with no timer (the save and the off again
+        failed), then the fan's call raises (the hub or HA went away). The
+        guest is still told to turn the heaters off. Nothing known (the first
+        call raises) still gets the generic answer."""
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, assistant
+        fan = appliances.resolve("powder room exhaust fan")[0]["entity_id"]
+
+        def call_service(p):
+            if p["entity_id"] == fan:
+                raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+            return [False, "boom"] if p["service"] == "turn_off" else [True, None]
+        self.broker.on("ha.call_service", call_service)
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            answer = self.call("set_heaters_fans", {"action": "on",
+                                                    "devices": "deck heaters and powder room exhaust fan"})
+        self.assertEqual(answer, {"ok": False, "error": (
+            "The Powder Room Exhaust Fan didn't respond. The Deck Heaters are on and should turn off on "
+            "their own at 9:40 PM, but I couldn't save the auto-off timer. To be sure, please turn them "
+            "off when you're done.")})
+        self.assertEqual(self.switched()[:2], [("switch", "turn_on", self.HEATERS),
+                                               ("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "powder room exhaust fan"}),
+                         {"ok": False, "error": assistant.HEATERS_FANS_DOWN})
+
+    def _set_minutes(self, minutes):
+        from bdh_sdk import settings as sdk_settings
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = minutes
+        sdk_settings._store.clear()  # the SDK caches settings for 5 s
+
+    def _stale_zero(self):
+        """A poll that read 0 answers late: 0 in the SDK's settings cache."""
+        import time
+
+        from bdh_sdk import settings as sdk_settings
+        sdk_settings._store._cache[("device_control", "heater_auto_off_minutes")] = (time.monotonic(), (True, 0))
+
+    def clock(self, minutes):
+        from device_control import appliances
+        import datetime as dt
+        return appliances.clock(self.now + dt.timedelta(minutes=minutes))
+
+    def _stored_raw(self):
+        from bdh_sdk.storage import app_state
+        from device_control import appliances
+        return app_state("device_control").get(appliances.AUTO_OFF_KEY)
+
+    def test_polls_at_setting_0_show_no_time_and_write_nothing(self):
+        """#76 review: with the setting at 0 the polls (Deck tab, voice's
+        status) show no countdown and never write: only locked paths clear
+        deadlines, so a poll can't wipe one a guest's on saves meanwhile."""
+        self.tile("on")
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        saved = self._stored_raw()
+        self.assertTrue(saved)
+        self._set_minutes(0)
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+        self.assertEqual(self.call("list_heaters_fans", {"devices": "deck heaters"})["result"],
+                         "Deck Heaters: on.")
+        self.assertEqual(self._stored_raw(), saved)
+
+    def test_worker_at_setting_0_turns_nothing_off_and_clears_the_deadlines(self):
+        """#76 review: the worker alone (no poll first): a due deadline from
+        before the setting went to 0 doesn't fire, and is cleared under the
+        lock. A failed clear isn't counted: it's retried next tick."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state as real_state
+        from device_control import worker
+        self.tile("on")
+        self.now += dt.timedelta(hours=3)  # long due
+        self._set_minutes(0)
+        self.broker.calls.clear()
+
+        class Flaky:
+            def __init__(self, app):
+                self.real = real_state(app)
+
+            def get(self, key, **kw):
+                return self.real.get(key, **kw)
+
+            def delete(self, key):
+                raise RuntimeError("state store down")
+
+        with patch("device_control.appliances.app_state", Flaky), self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertTrue(self._stored_raw())  # still there; cleared in memory, the next tick writes it
+        self.assertEqual(worker.tick(), [])
+        self.assertIsNone(self._stored_raw())
+        self.assertEqual(self.switched(), [])
+        # Back on: nothing old comes back; a new on is timed again.
+        self._set_minutes(45)
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(self.tile("on").get("off_at"), "11:25 PM")  # 10:40 PM + 45 min
+
+    def test_a_stale_zero_in_the_settings_cache_doesnt_clear_a_new_timer(self):
+        """#76 review: the timer was off (0) and is back on; a guest's on saved
+        a new deadline. A poll that read 0 before then answers last and puts
+        0 in the SDK's settings cache. The worker asks the store itself before
+        clearing: the new deadline stays, and turns the heaters off when due."""
+        import datetime as dt
+
+        from device_control import worker
+        self._set_minutes(0)
+        self._set_minutes(45)
+        self.assertEqual(self.tile("on").get("off_at"), "8:25 PM")
+        saved = self._stored_raw()
+        self._stale_zero()
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self._stored_raw(), saved)
+        self.now += dt.timedelta(minutes=46)
+        self.broker.calls.clear()
+        self._stale_zero()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertIsNone(self._stored_raw())
+
+    def test_a_settings_outage_past_the_deadline_still_turns_them_off_on_time(self):
+        """#76 lead ruling: fail safe. The settings store stops answering (the
+        cache holds a stale 0, or nothing) and stays down past the deadline:
+        the deadline is kept, and at the deadline the heaters go off. Only the
+        store's own 0 clears deadlines without turning anything off."""
+        import datetime as dt
+
+        from bdh_sdk import settings as sdk_settings
+        from bdh_sdk.testing import FakeBroker
+        from device_control import worker
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        for stale in (True, False):
+            with self.subTest(stale_zero=stale):
+                self.broker.handlers.pop("settings.get", None)
+                self._set_minutes(45)
+                self.assertEqual(self.tile("on").get("off_at"), self.clock(45))
+                saved = self._stored_raw()
+                self.broker.on("settings.get", down)
+                if stale:
+                    self._stale_zero()
+                else:
+                    sdk_settings._store.clear()
+                with self.assertLogs("device_control", "WARNING"):
+                    self.assertEqual(worker.tick(), [])   # not due yet: kept
+                self.assertEqual(self._stored_raw(), saved)
+                self.now += dt.timedelta(minutes=45)       # due, the store still down
+                self.broker.calls.clear()
+                with self.assertLogs("device_control", "WARNING"):
+                    self.assertEqual(worker.tick(), [self.HEATERS])
+                self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+                self.assertIsNone(self._stored_raw())
+        # The store back and saying 0: cleared, nothing turned off.
+        self.broker.handlers.pop("settings.get", None)
+        self._set_minutes(45)
+        self.tile("on")
+        self._set_minutes(0)
+        self.now += dt.timedelta(hours=3)
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [])
+        self.assertIsNone(self._stored_raw())
+        self.assertEqual(self.switched(), [])
+
+    def _pause_the_worker_at_its_setting_read(self, now_minutes):
+        """Run a worker tick ``now_minutes`` from now in a thread, held at its
+        settings read (outside the lock) until the returned ``go()``; ``go``
+        returns the tick's result."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances, worker
+        entered, release = threading.Event(), threading.Event()
+        real = appliances.auto_off_minutes
+        result = []
+
+        def slow():
+            if threading.current_thread() is t:
+                entered.set()
+                release.wait(10)   # a read that hangs
+            return real()
+        p = patch("device_control.appliances.auto_off_minutes", side_effect=slow)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(release.set)
+        when = self.now + dt.timedelta(minutes=now_minutes)
+        t = threading.Thread(target=lambda: result.append(worker.tick(when)), daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(5))
+
+        def go():
+            release.set()
+            t.join(5)
+            p.stop()
+            return result[0]
+        return go
+
+    def test_a_manual_off_doesnt_wait_behind_a_slow_worker_read(self):
+        """#76 lead ruling: the worker reads the setting outside the lock. While
+        its read hangs, a guest's off from the Deck tab reaches HA at once;
+        the worker then finds the deadline gone and sends nothing."""
+        import time
+
+        self.tile("on")
+        go = self._pause_the_worker_at_its_setting_read(180)  # due
+        self.broker.calls.clear()
+        start = time.monotonic()
+        self.tile("off")       # asserts the off was sent to HA
+        waited = time.monotonic() - start
+        self.assertLess(waited, 2, "the off waited behind the worker's read")
+        self.assertEqual(go(), [])               # the worker found the deadline gone...
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(self.switched(), [])    # ...and sent nothing
+
+    def test_an_on_that_takes_the_lock_first_beats_a_due_worker_off(self):
+        """#76 review: the reverse order of the race tests. The worker has read
+        a due deadline and is still reading the setting when a guest's or an
+        admin's on takes the lock first: the worker sees the deadline changed
+        (or gone) and sends nothing; the on's countdown (or none) stands."""
+        import datetime as dt
+
+        for mode in ("guest", "admin"):
+            with self.subTest(mode=mode):
+                self._set_minutes(45)
+                self.tile("on")
+                go = self._pause_the_worker_at_its_setting_read(60)  # due
+                self.now += dt.timedelta(minutes=1)  # the on's deadline differs
+                self.broker.calls.clear()
+                answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode=mode)
+                self.assertTrue(answer["ok"], answer)
+                self.assertEqual(go(), [])
+                self.assertEqual(self.switched(), [("switch", "turn_on", self.HEATERS)])
+                expected = {} if mode == "admin" else {
+                    self.HEATERS: (self.now + dt.timedelta(minutes=45)).isoformat()}
+                self.assertEqual(self.pending(), expected)
+
+    def test_a_guest_on_with_a_stale_zero_keeps_a_timer(self):
+        """#76 review: the settings cache holds a stale 0 and the store can't
+        confirm it. A guest's on (here while the worker is between reading a
+        due deadline and taking the lock) is still timed, with the last value
+        the store gave; the worker sees the new deadline and leaves it. Only
+        the store's own 0 lets an on go untimed."""
+        import datetime as dt
+
+        from bdh_sdk.testing import FakeBroker
+        from device_control import worker
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self._set_minutes(45)
+        self.assertEqual(self.tile("on").get("off_at"), self.clock(45))
+        go = self._pause_the_worker_at_its_setting_read(60)  # due
+        self.now += dt.timedelta(minutes=1)  # the on's deadline differs
+        self.broker.on("settings.get", down)
+        self._stale_zero()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(self.tile("on").get("off_at"), self.clock(45))
+        saved = self._stored_raw()
+        self.assertEqual(saved, {self.HEATERS: (self.now + dt.timedelta(minutes=45)).isoformat()})
+        self.broker.calls.clear()
+        self.assertEqual(go(), [])
+        self.assertEqual(self._stored_raw(), saved)
+        self.assertEqual(self.switched(), [])
+        # Due: turned off, the store still down.
+        self.now += dt.timedelta(minutes=45)
+        self._stale_zero()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        # The store says 0: an on is untimed.
+        self.broker.handlers.pop("settings.get")
+        self._set_minutes(0)
+        self.assertIsNone(self.tile("on").get("off_at"))
+        self.assertIsNone(self._stored_raw())
+
+    def test_a_cold_or_expired_settings_lookup_doesnt_hold_a_due_off(self):
+        """#76 review: the settings store hangs while the SDK's cache is
+        empty or expired (an ordinary lookup would retry for ~30 s). The
+        worker's read has a total limit; past it the due heaters go off."""
+        import datetime as dt
+        import threading
+        import time
+
+        from bdh_sdk import settings as sdk_settings
+        from device_control import worker
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+
+        def stuck(p):
+            hang.wait(40)
+            return {"found": True, "value": 45}
+        for cache in ("cold", "expired"):
+            with self.subTest(cache=cache):
+                self.broker.handlers.pop("settings.get", None)
+                self._set_minutes(45)
+                self.tile("on")
+                self.now += dt.timedelta(minutes=46)  # due
+                self.broker.on("settings.get", stuck)
+                sdk_settings._store.clear()
+                if cache == "expired":
+                    sdk_settings._store._cache[("device_control", "heater_auto_off_minutes")] = (
+                        time.monotonic() - 60, (True, 45))
+                self.broker.calls.clear()
+                with patch("device_control.appliances.SETTING_READ_SECONDS", 0.5, create=True), \
+                        self.assertLogs("device_control", "WARNING"):
+                    start = time.monotonic()
+                    self.assertEqual(worker.tick(), [self.HEATERS])
+                    took = time.monotonic() - start
+                self.assertLess(took, 2, "the due off waited on the settings read")
+                self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+                self.assertIsNone(self._stored_raw())
+
+    def test_a_failed_deadline_read_shows_no_time_but_keeps_the_controls(self):
+        """#76 review: the Deck tab and voice's status poll answer with what
+        HA said and no countdown when the deadlines can't be read (a fresh
+        process: memory doesn't know them yet); fans never depend on them. The
+        worker and the switch paths still see the failure. A process that
+        knows its deadlines answers from memory, store or not."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        self.tile("on")
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.states["switch.powder_room_exhaust_fan"] = {"state": "on", "attributes": {}}
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")):
+            self.assertEqual(self.tile_states()[self.HEATERS]["off_at"], "9:40 PM")
+            self.assertEqual(worker.tick(), [])  # not due
+        appliances._reset()  # a fresh process
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")):
+            states = self.tile_states()
+            self.assertEqual(states[self.HEATERS]["state"], "on")
+            self.assertNotIn("off_at", states[self.HEATERS])
+            self.assertEqual(states["switch.powder_room_exhaust_fan"]["state"], "on")
+            self.assertEqual(self.call("list_heaters_fans", {"devices": "deck heaters"})["result"],
+                             "Deck Heaters: on.")
+            self.assertEqual(self.call("list_heaters_fans", {"devices": "powder room fan"})["result"],
+                             "Powder Room Exhaust Fan: on.")
+            # The worker knows none yet, and says so.
+            with self.assertLogs("device_control", "WARNING"):
+                self.assertEqual(worker.tick(), [])
+            # A new countdown can't be written without reading the store's first.
+            self.now += dt.timedelta(minutes=1)
+            r = self.client.post(reverse("device_control_action"),
+                                 data=json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"}),
+                                 content_type="application/json")
+            self.assertEqual(r.json()["error"], "Couldn't start the auto-off timer, so they're off again. Try again in a minute.")
+
+    def _hold_the_worker_off(self):
+        """Make the worker's due OFF block inside Home Assistant until
+        released; record the order commands complete in."""
+        import threading
+        self.completed = []
+        entered, release = threading.Event(), threading.Event()
+
+        def ha(p):
+            if p["service"] == "turn_off" and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            self.completed.append(p["service"])
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+        return entered, release
+
+    def _race(self, mode):
+        """A worker OFF that's due, overlapped by a voice/screen ON in ``mode``."""
+        import datetime as dt
+        import threading
+        import time
+
+        from device_control import worker
+        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.now += dt.timedelta(hours=2)  # due
+        entered, release = self._hold_the_worker_off()
+        out = {}
+        tick = threading.Thread(target=lambda: out.setdefault("tick", worker.tick()))
+        tick.start()
+        self.assertTrue(entered.wait(5))
+        on = threading.Thread(target=lambda: out.setdefault(
+            "on", self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode=mode)))
+        on.start()
+        time.sleep(0.3)  # the ON is waiting for the worker, not racing it
+        release.set()
+        tick.join(5)
+        on.join(5)
+        return out
+
+    def test_worker_off_cannot_erase_a_guests_new_countdown(self):
+        """#76 review: the worker's due OFF and a guest's ON at the same time.
+        The ON goes after the OFF, so the heaters end up on, and its fresh
+        deadline survives the worker's write."""
+        import datetime as dt
+        out = self._race("guest")
+        self.assertEqual(out["tick"], [self.HEATERS])
+        self.assertTrue(out["on"]["ok"], out["on"])
+        self.assertEqual(self.completed, ["turn_off", "turn_on"])
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
+
+    def test_worker_off_cannot_cut_an_admins_on_short(self):
+        out = self._race("admin")
+        self.assertEqual(out["on"], {"ok": True, "result": "The Deck Heaters are on."})
+        self.assertEqual(self.completed, ["turn_off", "turn_on"])
+        self.assertEqual(self.pending(), {})
+
+    def test_worker_clears_only_the_deadline_it_acted_on(self):
+        """Compare-and-clear: a deadline replaced while the OFF was in flight is kept."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        self.tile("on")
+        self.now += dt.timedelta(hours=2)
+        fresh = {}
+
+        def ha(p):
+            # The deadline is replaced in memory while the OFF is in flight
+            # (a switch would wait for the worker's lock; this doesn't).
+            fresh["at"] = self.now + dt.timedelta(hours=2)
+            appliances._change(appliances._known[1], {self.HEATERS: fresh["at"]})
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(appliances.pending(), {self.HEATERS: fresh["at"]})
+        self.assertTrue(appliances._flush(appliances._gen))  # what a switch does after the lock
+        self.assertEqual(self._stored_raw(), {self.HEATERS: fresh["at"].isoformat()})
+
+    def test_deck_tile_has_the_off_time_line(self):
+        """The heaters' tile carries the (empty until pending) "On until" line;
+        other on/off tiles don't. Its text is the server's (one wording)."""
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertIn('class="dc-card-offat is-empty" id="offat-switchpatio_deck_heaters"', html)
+        self.assertNotIn('id="offat-switchpowder_room_exhaust_fan"', html)
+        self.assertIn("info.until", html)
+        self.assertNotIn("Off at", html)
 
     def test_fans(self):
         self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "powder room fan"}),
@@ -1338,12 +3120,17 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(self.switched(), [])
 
     def test_home_assistant_down(self):
+        import datetime as dt
+
         from device_control import assistant
         self.broker.grants = ["settings.get", "tools.*", "state.*"]
         self.assertEqual(self.call("list_heaters_fans"), {"ok": False, "error": assistant.HEATERS_FANS_DOWN})
-        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}),
-                         {"ok": False, "error": assistant.HEATERS_FANS_DOWN})
-        self.assertEqual(self.pending(), {})
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}),
+                             {"ok": False, "error": assistant.HEATERS_FANS_DOWN})
+        # #76 review: an ON that failed may still have reached HA, so it's
+        # timed anyway (the worker's OFF is harmless if they're off).
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
 
     def test_worker_starts_only_in_the_server(self):
         from device_control import worker
