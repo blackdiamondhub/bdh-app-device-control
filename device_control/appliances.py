@@ -173,17 +173,54 @@ class DeadlinesNotSaved(RuntimeError):
     """A change to the deadlines couldn't be written to the store."""
 
 
-#: switch_timed errors. A guest's ON whose deadline couldn't be saved: off again.
-NO_TIMER = "Couldn't start the auto-off timer, so they're off again. Try again in a minute."
-#: ... and turning it off again failed too: it is on with no timer.
-NO_TIMER_STILL_ON = ("Couldn't start the auto-off timer, so they'll stay on. "
-                     "Please turn them off when you're done.")
+#: switch_timed error codes (:class:`TimerError`). A guest's ON whose deadline
+#: couldn't be saved: off again.
+NO_TIMER = "no_timer"
+#: ... and turning it off again failed too: on, its deadline kept in memory only.
+NO_TIMER_STILL_ON = "no_timer_still_on"
 #: An admin's ON whose old (guest) deadline couldn't be cleared.
-OLD_TIMER_KEPT = ("They're on, but an earlier auto-off timer couldn't be cleared, "
-                  "so they may still turn off on it. Try again in a minute.")
-#: Errors after which the device is on.
+OLD_TIMER_KEPT = "old_timer_kept"
+#: Codes after which the device is on.
 STILL_ON = frozenset({NO_TIMER_STILL_ON, OLD_TIMER_KEPT})
 TIMER_ERRORS = STILL_ON | {NO_TIMER}
+
+
+def plural(entity_id):
+    """Whether the device's name is plural ("Deck Heaters")."""
+    name = next((d["name"] for ds in GROUPS.values() for d in ds if d["entity_id"] == entity_id), "")
+    last = name.split()[-1].casefold() if name else "s"
+    return last.endswith("s") and not last.endswith("ss")
+
+
+def timer_message(code, entity_id=None, at=None):
+    """What the tile and the plan say (after "Deck Heaters: ") for an error
+    ``code``; ``at``: the off time still pending in memory, if known."""
+    many = plural(entity_id) if entity_id else True
+    if code == NO_TIMER:
+        return "Couldn't start the auto-off timer, so they're off again. Try again in a minute."
+    if code == OLD_TIMER_KEPT:
+        return ("They're on, but an earlier auto-off timer couldn't be cleared, "
+                "so they may still turn off on it. Try again in a minute.")
+    they_are, them = ("They're", "them") if many else ("It's", "it")
+    when = f"at {clock(at)}" if at is not None else ("on their own" if many else "on its own")
+    return (f"{they_are} on and should still turn off {when}, but the auto-off timer couldn't be saved. "
+            f"To be sure, please turn {them} off when you're done.")
+
+
+class TimerError(str):
+    """A :func:`switch_timed` error: the message the tile and plan show, with
+    its ``code`` (match on that, never the text) and ``at``, the off time
+    still pending in memory (:data:`NO_TIMER_STILL_ON`), or None."""
+
+    def __new__(cls, code, entity_id=None, at=None):
+        self = super().__new__(cls, timer_message(code, entity_id, at))
+        self.code, self.at = code, at
+        return self
+
+
+def timer_code(error):
+    """``error``'s :class:`TimerError` code, or None (any other error)."""
+    return getattr(error, "code", None)
 
 
 def _stored(seconds=STATE_READ_SECONDS):
@@ -436,7 +473,8 @@ def switch_timed(entity_id, on, admin, send, undo=None):
     ``send(turn_on)`` sends the Home Assistant command and returns
     ``(ok, error)`` (it may raise ``HA_ERRORS``); ``undo()`` turns it off
     again after a failed ON (default ``send(False)``; give it its own time
-    budget). Returns ``(ok, error, at)``, ``at`` the off time or None. For an
+    budget). Returns ``(ok, error, at)``, ``at`` the off time or None (with
+    :data:`NO_TIMER_STILL_ON`, the one still pending in memory). For an
     auto-off device the command and the change to the deadlines in memory
     happen under the lock the worker holds, so the two can't interleave; the
     deadlines are written to the store after it (tried twice), so the next
@@ -483,7 +521,7 @@ def switch_timed(entity_id, on, admin, send, undo=None):
             return True, None, None
         if admin:
             logger.error("%s is on, but its old auto-off couldn't be cleared", entity_id)
-            return False, OLD_TIMER_KEPT, None
+            return False, TimerError(OLD_TIMER_KEPT, entity_id), None
         logger.error("No auto-off saved for %s; turning it off again", entity_id)
         try:
             back, back_err = (undo or (lambda: send(False)))()
@@ -492,6 +530,7 @@ def switch_timed(entity_id, on, admin, send, undo=None):
         dropped = None
         if back and not _revert(change) and at is not None:
             dropped = _drop(entity_id, at)
+        kept = None if back else (_known[1] or {}).get(entity_id)
     if dropped is not None:
         _flush(dropped.gen, tries=1)
     if not back:
@@ -500,8 +539,8 @@ def switch_timed(entity_id, on, admin, send, undo=None):
         # (_flush_unwritten); only a restart before then loses it.
         logger.error("Couldn't turn %s off again (%s): it is on with its auto-off unsaved",
                      entity_id, back_err)
-        return False, NO_TIMER_STILL_ON, None
-    return False, NO_TIMER, None
+        return False, TimerError(NO_TIMER_STILL_ON, entity_id, kept), kept
+    return False, TimerError(NO_TIMER, entity_id), None
 
 
 def off_at(entity_id, state, due=None):

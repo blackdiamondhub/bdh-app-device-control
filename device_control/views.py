@@ -257,8 +257,13 @@ def device_control_action(request):
         return JsonResponse(body)
     else:
         # 500: Home Assistant did its part; the auto-off couldn't be saved.
-        if error in appliances.TIMER_ERRORS:
-            # "on": the device is on after all (the page shows it, and the message).
-            return JsonResponse({"ok": False, "error": error, "on": error in appliances.STILL_ON},
-                                status=500)
+        code = appliances.timer_code(error)
+        if code in appliances.TIMER_ERRORS:
+            # "on": the device is on after all (the page shows it, and the
+            # message), with the off time still pending in memory, if any.
+            body = {"ok": False, "error": error, "on": code in appliances.STILL_ON}
+            if at is not None:
+                body["off_at"] = appliances.clock(at)
+                body["until"] = appliances.until(at)
+            return JsonResponse(body, status=500)
         return JsonResponse({"ok": False, "error": error}, status=502)

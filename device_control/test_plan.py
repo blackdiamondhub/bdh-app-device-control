@@ -1349,7 +1349,7 @@ class GuestApiTests(PlanTestBase):
                 patch("device_control.appliances.auto_off_minutes", return_value=120):
             r = self.act("heater", "on")
             self.assertEqual(r.status_code, 500)
-            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER, "on": False})
+            self.assertEqual(r.json(), {"ok": False, "error": "Couldn't start the auto-off timer, so they're off again. Try again in a minute.", "on": False})
             self.assertEqual([c.args[:3] for c in self.call.call_args_list],
                              [("switch", "turn_on", "switch.patio_deck_heaters"),
                               ("switch", "turn_off", "switch.patio_deck_heaters")])
@@ -1358,7 +1358,13 @@ class GuestApiTests(PlanTestBase):
             self.call.side_effect = [(True, None), (False, "boom")]
             r = self.act("heater", "on")
             self.assertEqual(r.status_code, 500)
-            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER_STILL_ON, "on": True})
+            # Still on, its deadline kept in memory: the plan keeps the time.
+            j = r.json()
+            at = appliances.clock(appliances.pending()["switch.patio_deck_heaters"])
+            self.assertEqual(j, {"ok": False, "on": True, "off_at": at, "until": "On until " + at,
+                                 "error": "They're on and should still turn off at %s, but the auto-off timer "
+                                          "couldn't be saved. To be sure, please turn them off when you're "
+                                          "done." % at})
 
     def test_the_undo_off_gets_its_own_time(self):
         """#76 review: the ON, the wait for the lock and the deadline writes
@@ -1388,7 +1394,7 @@ class GuestApiTests(PlanTestBase):
                 patch("device_control.appliances.auto_off_minutes", return_value=120), \
                 patch("device_control.plan_views.ACTION_DEADLINE", 0.2):
             r = self.act("heater", "on")
-        self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER, "on": False})
+        self.assertEqual(r.json(), {"ok": False, "error": "Couldn't start the auto-off timer, so they're off again. Try again in a minute.", "on": False})
         self.assertEqual(sent, ["turn_on", "turn_off"])
 
     def test_a_plan_off_reaches_ha_while_the_worker_reads(self):
@@ -1631,7 +1637,8 @@ class GuestApiTests(PlanTestBase):
         with patch("device_control.appliances.app_state", broken):
             r = self.act("heater", "on")
         self.assertEqual(r.status_code, 500)
-        self.assertEqual(r.json(), {"ok": False, "error": appliances.OLD_TIMER_KEPT, "on": True})
+        self.assertEqual(r.json(), {"ok": False, "on": True, "error": "They're on, but an earlier auto-off timer "
+                                    "couldn't be cleared, so they may still turn off on it. Try again in a minute."})
         self.assertEqual(self.called(), ["switch.patio_deck_heaters"])
         self.assertEqual(broken.return_value.delete.call_count, 2)
         # An off still is: a deadline left behind only turns off what's off.
@@ -8664,6 +8671,91 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         self.ha.states[heater_eid] = {"state": "off", "attributes": {}}
         b.execute_script("document.querySelector(arguments[0]).click()", sel)
         wait.until(lambda x: x.execute_script(self.SUM_UNTIL_JS) is None)
+
+    def test_heaters_left_on_with_their_timer_unsaved_keep_their_time(self):
+        """#76 UX: a guest's on whose timer couldn't be saved, and whose off
+        again failed too. The deadline is kept in memory, so the plan still
+        shows "On until 8:25 PM" (wall summary and title, the phone sheet)
+        and the toast asks the guest to be sure and turn them off."""
+        import datetime as dt
+        import time
+        from zoneinfo import ZoneInfo
+
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        from device_control import appliances
+        heater_eid, heater = self._heater_outside()
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=ZoneInfo("America/Vancouver"))
+        due = {}
+
+        def switch_timed(eid, on, admin, send, undo=None):
+            ok, err = send(on)
+            if not on:
+                due.clear()
+                return ok, err, None
+            due[eid] = at  # the off again failed: memory keeps the deadline
+            return False, appliances.TimerError(appliances.NO_TIMER_STILL_ON, eid, at), at
+        for p in (patch("device_control.plan_views.appliances.switch_timed", side_effect=switch_timed),
+                  patch("device_control.appliances.pending", side_effect=lambda: dict(due))):
+            p.start()
+            self.addCleanup(p.stop)
+        said = ("Deck heaters: they're on and should still turn off at 8:25 PM, but the auto-off timer "
+                "couldn't be saved. To be sure, please turn them off when you're done.")
+        record = """
+            window.__toasts = [];
+            if (window.bdh && typeof bdh.toast === 'function') {
+                const o = bdh.toast; bdh.toast = function (m) { __toasts.push(String(m)); return o.apply(this, arguments); };
+            }
+            new MutationObserver(() => { const t = document.getElementById('dcp-toast');
+                if (t && t.classList.contains('show')) __toasts.push(t.textContent); })
+              .observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});"""
+        sel = '.dcp-layer .dcp-btn[data-device="%s"]' % heater
+        value = "const v = document.querySelector('.dcp-panel .dcp-panel-value'); return v && v.textContent.trim();"
+        for width, height in ((1920, 1015), (390, 844)):
+            with self.subTest(width=width):
+                due.clear()
+                self.ha.states[heater_eid] = {"state": "off", "attributes": {}}
+                b = self.browser
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": 1, "mobile": width <= 600})
+                self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                # A fresh test browser's page can come up without its session
+                # cookie (the hub's 403 "csrf"): load it again until it posts.
+                for _ in range(4):
+                    self._open_guest(b)
+                    wait = WebDriverWait(b, 15)
+                    wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+                    wait.until(lambda x: x.execute_script("return !!document.querySelector(arguments[0])", sel))
+                    time.sleep(0.4)
+                    b.execute_script(record)
+                    if width > 600:
+                        b.execute_script("document.querySelector(arguments[0]).click()", sel)
+                    else:
+                        r = b.execute_script(
+                            "return document.querySelector(arguments[0]).getBoundingClientRect().toJSON()", sel)
+                        b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+                        wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS) == "Deck heaters")
+                        wait.until(lambda x: x.execute_script(
+                            "const b = [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]"
+                            ".find(e => e.textContent.trim() === 'Turn on'); if (!b) return false; b.click(); return true;"))
+                    toast = wait.until(lambda x: x.execute_script("return __toasts.join(' | ')"))
+                    if "csrf" not in toast:
+                        break
+                self.assertIn(said, toast)
+                if width > 600:
+                    wait.until(lambda x: x.execute_script(self.SUM_UNTIL_JS) == "Deck heaters on until 8:25 PM")
+                    self.assertEqual(b.execute_script("return document.querySelector(arguments[0]).title", sel),
+                                     "Deck heaters: On until 8:25 PM")
+                else:
+                    wait.until(lambda x: x.execute_script(value) == "On until 8:25 PM")
+                if os.environ.get("DC_SHOTS"):
+                    time.sleep(0.6)  # the toast has faded in
+                    self._shots("6_plan_still_on_error_%dx%d.png" % (width, height))
+                time.sleep(3)  # act's follow-up poll has repainted from the server: still there
+                if width > 600:
+                    self.assertEqual(b.execute_script(self.SUM_UNTIL_JS), "Deck heaters on until 8:25 PM")
+                else:
+                    self.assertEqual(b.execute_script(value), "On until 8:25 PM")
 
     # ── #60: a shade's position slider; #61: Mirror ─────────────────────
 

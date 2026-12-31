@@ -1340,10 +1340,16 @@ function mount(root) {
                 }
                 if (!j.ok) {
                     if (j.on) {
-                        // On after all, with no auto-off: show it on (the toast says why).
+                        // On after all, its auto-off unsaved: show it on, with the
+                        // off time still pending if sent (the toast says why).
                         s.state = 'on';
-                        delete s.off_at;
-                        delete s.until;
+                        if (j.until) {
+                            s.off_at = j.off_at;
+                            s.until = j.until;
+                        } else {
+                            delete s.off_at;
+                            delete s.until;
+                        }
                     } else if (prev) states[d.id] = prev; else delete states[d.id];
                     busy[d.id] = 0;
                     repaint();

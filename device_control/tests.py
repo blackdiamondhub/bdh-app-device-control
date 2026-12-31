@@ -488,13 +488,20 @@ class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
     def test_a_timer_error_shows_the_plans_message_on_the_tile(self):
         """#76 review: a guest's on whose deadline couldn't be saved. The tile
         shows the plan's message with the name in front, plus the badge, and
-        the state it's in now: off again, or (when that failed too) on, with
-        no time."""
+        the state it's in now: off again, or (when that failed too) on, still
+        showing the off time its deadline in memory keeps (#76 UX copy)."""
+        import datetime as dt
+        import time
+
+        from django.utils import timezone
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
         from device_control import appliances
         undo_ok = {"v": True}
+        at = appliances.pending()[self.HEATERS]  # setUp's 8:25 PM
+        start = at - dt.timedelta(minutes=120)  # a guest's on now is due at 8:25 PM
+        due = {}
 
         def call(domain, service, eid, extra_data=None):
             if service == "turn_on":
@@ -506,14 +513,24 @@ class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
             return False, "boom"
         for p in (patch("device_control.views.call_service", side_effect=call),
                   patch("device_control.appliances._save", side_effect=RuntimeError("state store down")),
-                  patch("device_control.views.appliances.pending", return_value={})):
+                  patch("device_control.appliances.auto_off_minutes", return_value=120),
+                  patch("device_control.appliances._now",
+                        side_effect=lambda now=None: timezone.localtime(now) if now else start),
+                  patch("device_control.views.appliances.pending", side_effect=lambda: dict(due))):
             p.start()
             self.addCleanup(p.stop)
         b = self.browser
-        for undone, error in ((True, appliances.NO_TIMER), (False, appliances.NO_TIMER_STILL_ON)):
-            for width, height in ((1920, 1080), (390, 844)):
+        still_on = ("Deck Heaters: they're on and should still turn off at 8:25 PM, but the auto-off timer "
+                    "couldn't be saved. To be sure, please turn them off when you're done.")
+        off_again = "Deck Heaters: couldn't start the auto-off timer, so they're off again. Try again in a minute."
+        for undone, error in ((True, off_again), (False, still_on)):
+            for width, height in ((1920, 1015), (390, 844)):
                 with self.subTest(undone=undone, width=width):
+                    appliances._reset()
                     undo_ok["v"] = undone
+                    due.clear()
+                    if not undone:
+                        due[self.HEATERS] = at  # what memory keeps, as the poll shows it
                     self.ha[self.HEATERS]["state"] = "off"
                     line = self.open_deck_ready(width, height)
                     b.execute_script("document.getElementById('btn-switchpatio_deck_heaters').click()")
@@ -521,18 +538,29 @@ class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
                     toast = WebDriverWait(b, 10).until(lambda x: next(
                         (e for e in x.find_elements(By.CSS_SELECTOR, ".bdh-toast, #dc-toast.show")
                          if e.is_displayed() and "auto-off" in e.text), None))
-                    self.assertEqual(toast.text, "Deck Heaters: " + error[0].lower() + error[1:])
+                    self.assertEqual(toast.text, error)
                     card = b.find_element(By.ID, "card-switchpatio_deck_heaters")
                     self.assertTrue(card.find_elements(By.CSS_SELECTOR, ".dc-fail-badge"))
                     self.assertEqual(b.find_element(By.ID, "btn-switchpatio_deck_heaters").is_selected(),
                                      not undone)
-                    self.assertFalse(line.is_displayed())   # no time: there's no timer
+                    if undone:
+                        self.assertFalse(line.is_displayed())   # off: no time
+                    else:
+                        # On, its deadline kept in memory: the time stays, from
+                        # the reply and from the polls after it.
+                        self.assertTrue(line.is_displayed())
+                        self.assertEqual(line.text, "On until 8:25 PM")
                     t = toast.rect
                     self.assertGreaterEqual(t["x"], 0)
                     self.assertLessEqual(t["x"] + t["width"], width)
                     if not undone:
-                        self.shot("5_tile_error_toast", width, height)
+                        self.shot("6_tile_still_on_error", width, height)
                     WebDriverWait(b, 15).until(lambda x: not x.execute_script("return toggleCooldowns.size"))
+                    if not undone:
+                        b.execute_script("fetchStates()")
+                        time.sleep(0.5)
+                        self.assertEqual(line.text, "On until 8:25 PM")
+        appliances._reset()
 
 
 class ScenesTests(TestCase):
@@ -1583,7 +1611,7 @@ class AssistantHeaterFanToolTests(TestCase):
                 patch("device_control.views.call_service", return_value=(True, None)) as call:
             r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
             self.assertEqual(r.status_code, 500)
-            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER, "on": False})
+            self.assertEqual(r.json(), {"ok": False, "error": "Couldn't start the auto-off timer, so they're off again. Try again in a minute.", "on": False})
             self.assertEqual([c.args[:3] for c in call.call_args_list],
                              [("switch", "turn_on", self.HEATERS), ("switch", "turn_off", self.HEATERS)])
             self.assertEqual(save.call_count, 2)
@@ -1591,7 +1619,11 @@ class AssistantHeaterFanToolTests(TestCase):
             call.side_effect = [(True, None), (False, "boom")]
             r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
             self.assertEqual(r.status_code, 500)
-            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER_STILL_ON, "on": True})
+            # Still on, its deadline kept in memory: the tile keeps the time.
+            self.assertEqual(r.json(), {"ok": False, "on": True, "off_at": "9:40 PM", "until": "On until 9:40 PM",
+                                        "error": "They're on and should still turn off at 9:40 PM, but the "
+                                                 "auto-off timer couldn't be saved. To be sure, please turn "
+                                                 "them off when you're done."})
         # Voice says so too, and doesn't claim a time.
         with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
             answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
@@ -1605,14 +1637,70 @@ class AssistantHeaterFanToolTests(TestCase):
         guest to turn them off, alone and alongside a fan that worked."""
         self.broker.on("ha.call_service",
                        lambda p: [False, "boom"] if p["service"] == "turn_off" else [True, None])
-        warning = ("The Deck Heaters are on, but I couldn't start their auto-off timer. "
-                   "Please turn them off when you're done.")
+        warning = ("The Deck Heaters are on and should turn off on their own at 9:40 PM, but I couldn't save "
+                   "the auto-off timer. To be sure, please turn them off when you're done.")
         with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
             self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}),
                              {"ok": False, "error": warning})
             answer = self.call("set_heaters_fans", {"action": "on",
                                                     "devices": "deck heaters and powder room exhaust fan"})
         self.assertEqual(answer, {"ok": True, "result": "The Powder Room Exhaust Fan is on. " + warning})
+
+    def test_still_on_copy_by_number_and_time(self):
+        """#76 UX: heaters left on with their timer unsaved. The tile and plan
+        line and voice say when they should still go off (or "on their own"
+        with no time), in the singular for one device, and ask the guest to
+        be sure."""
+        import datetime as dt
+
+        from device_control import appliances, assistant
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=self.now.tzinfo)
+        code = appliances.NO_TIMER_STILL_ON
+        tail = "but the auto-off timer couldn't be saved. To be sure, please turn %s off when you're done."
+        self.assertEqual(appliances.timer_message(code, self.HEATERS, at),
+                         "They're on and should still turn off at 8:25 PM, " + tail % "them")
+        self.assertEqual(appliances.timer_message(code, self.HEATERS),
+                         "They're on and should still turn off on their own, " + tail % "them")
+        with patch("device_control.appliances.plural", return_value=False):
+            self.assertEqual(appliances.timer_message(code, self.HEATERS, at),
+                             "It's on and should still turn off at 8:25 PM, " + tail % "it")
+            self.assertEqual(appliances.timer_message(code, self.HEATERS),
+                             "It's on and should still turn off on its own, " + tail % "it")
+        self.assertTrue(appliances.plural(self.HEATERS))
+        heaters = appliances.resolve("deck heaters")
+        one = [dict(heaters[0], label="Deck Heater")]
+        said = "but I couldn't save the auto-off timer. To be sure, please turn %s off when you're done."
+        self.assertEqual(assistant._timer_text(code, heaters, at),
+                         "The Deck Heaters are on and should turn off on their own at 8:25 PM, " + said % "them")
+        self.assertEqual(assistant._timer_text(code, heaters),
+                         "The Deck Heaters are on and should turn off on their own, " + said % "them")
+        self.assertEqual(assistant._timer_text(code, one, at),
+                         "The Deck Heater is on and should turn off on its own at 8:25 PM, " + said % "it")
+        self.assertEqual(assistant._timer_text(code, one),
+                         "The Deck Heater is on and should turn off on its own, " + said % "it")
+
+    def test_timer_errors_are_matched_by_code_not_text(self):
+        """#76 lead: the tile and voice tell a timer error by its code. Other
+        wording for the same code is still one (on, with its time); an HA
+        error that happens to read like one isn't."""
+        from device_control import appliances
+        body = json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"})
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")), \
+                patch("device_control.appliances.timer_message", return_value="Reworded."), \
+                patch("device_control.views.call_service", side_effect=[(True, None), (False, "boom")]):
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.json(), {"ok": False, "error": "Reworded.", "on": True,
+                                    "off_at": "9:40 PM", "until": "On until 9:40 PM"})
+        appliances._reset()
+        lookalike = "Couldn't start the auto-off timer, so they're off again. Try again in a minute."
+        with patch("device_control.views.call_service", return_value=(False, lookalike)):
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn("on", r.json())
+        self.broker.on("ha.call_service", lambda p: [False, lookalike])
+        answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.assertEqual(answer, {"ok": False, "error": "Home Assistant couldn't switch the Deck Heaters."})
 
     def test_heaters_left_on_with_their_timer_unsaved_still_go_off_on_time(self):
         """#76 lead ruling: fail safe. A guest's on whose timer can't be saved,
@@ -1628,7 +1716,7 @@ class AssistantHeaterFanToolTests(TestCase):
         with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save:
             answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
             self.assertFalse(answer["ok"])
-            self.assertIn("Please turn them off when you're done.", answer["error"])
+            self.assertIn("please turn them off when you're done.", answer["error"])
             at = (self.now + dt.timedelta(minutes=45)).isoformat()
             self.assertEqual(self.pending(), {self.HEATERS: at})
             self.assertIsNone(self._stored_raw())
@@ -1668,7 +1756,8 @@ class AssistantHeaterFanToolTests(TestCase):
             self.assertEqual(save.call_count, 2)  # retried
         self.client.logout()
         self.assertEqual(r.status_code, 500)
-        self.assertEqual(r.json(), {"ok": False, "error": appliances.OLD_TIMER_KEPT, "on": True})
+        self.assertEqual(r.json(), {"ok": False, "on": True, "error": "They're on, but an earlier auto-off timer "
+                                    "couldn't be cleared, so they may still turn off on it. Try again in a minute."})
         self.assertEqual([c.args[:3] for c in call.call_args_list], [("switch", "turn_on", self.HEATERS)])
         self.assertEqual(self.pending(), before)
         with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
@@ -1698,8 +1787,9 @@ class AssistantHeaterFanToolTests(TestCase):
             answer = self.call("set_heaters_fans", {"action": "on",
                                                     "devices": "deck heaters and powder room exhaust fan"})
         self.assertEqual(answer, {"ok": False, "error": (
-            "The Powder Room Exhaust Fan didn't respond. The Deck Heaters are on, but I couldn't start "
-            "their auto-off timer. Please turn them off when you're done.")})
+            "The Powder Room Exhaust Fan didn't respond. The Deck Heaters are on and should turn off on "
+            "their own at 9:40 PM, but I couldn't save the auto-off timer. To be sure, please turn them "
+            "off when you're done.")})
         self.assertEqual(self.switched()[:2], [("switch", "turn_on", self.HEATERS),
                                                ("switch", "turn_off", self.HEATERS)])
         self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "powder room exhaust fan"}),
@@ -2011,7 +2101,7 @@ class AssistantHeaterFanToolTests(TestCase):
             r = self.client.post(reverse("device_control_action"),
                                  data=json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"}),
                                  content_type="application/json")
-            self.assertEqual(r.json()["error"], appliances.NO_TIMER)
+            self.assertEqual(r.json()["error"], "Couldn't start the auto-off timer, so they're off again. Try again in a minute.")
 
     def _hold_the_worker_off(self):
         """Make the worker's due OFF block inside Home Assistant until

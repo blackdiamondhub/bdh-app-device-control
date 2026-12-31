@@ -744,9 +744,13 @@ def guest_action(request):
         ok, error, at = False, str(exc), None
     if not ok:
         logger.warning("Plan action %s on %s failed: %s", action, eid, error)
-        if error in appliances.TIMER_ERRORS:
-            return JsonResponse({"ok": False, "error": error, "on": error in appliances.STILL_ON},
-                                status=500)
+        code = appliances.timer_code(error)
+        if code in appliances.TIMER_ERRORS:
+            # "on": on after all, with the off time still pending in memory, if any.
+            body = {"ok": False, "error": error, "on": code in appliances.STILL_ON}
+            if at is not None:
+                body.update(off_at=appliances.clock(at), until=appliances.until(at))
+            return JsonResponse(body, status=500)
         return JsonResponse({"ok": False, "error": "Not responding right now"}, status=502)
     if at is not None:
         return JsonResponse({"ok": True, "off_at": appliances.clock(at), "until": appliances.until(at)})

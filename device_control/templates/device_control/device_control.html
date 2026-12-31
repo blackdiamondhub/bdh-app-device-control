@@ -933,12 +933,18 @@
         .then(r => r.json())
         .then(data => {
             if (!data.ok && data.on && data.error) {
-                // On after all, but with no auto-off (or an old one): keep it
-                // shown on; the badge and the message (as the plan says it).
+                // On after all, with its auto-off unsaved (or an old one): keep
+                // it shown on, with the off time still pending if the server
+                // sent one; the badge and the message (as the plan says it).
                 if (entityStates[entityId]) {
                     entityStates[entityId].state = 'on';
-                    delete entityStates[entityId].off_at;
-                    delete entityStates[entityId].until;
+                    if (data.until) {
+                        entityStates[entityId].off_at = data.off_at;
+                        entityStates[entityId].until = data.until;
+                    } else {
+                        delete entityStates[entityId].off_at;
+                        delete entityStates[entityId].until;
+                    }
                 }
                 updateUI();
                 showFailure(entityId);

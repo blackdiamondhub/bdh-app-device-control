@@ -530,22 +530,23 @@ def _set_heaters_fans(args, mode):
             break
         if not ok:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], err)
-            if err in appliances.TIMER_ERRORS:
-                timer.setdefault(err, []).append(d)
+            code = appliances.timer_code(err)
+            if code in appliances.TIMER_ERRORS:
+                timer.setdefault(code, []).append((d, err.at))
             else:
                 failed.append(d)
         elif when is not None:
             at = when
             timed.append(d)
-    done = [d for d in items if d not in failed and not any(d in ds for ds in timer.values())]
+    done = [d for d in items if d not in failed and not any(d is x for xs in timer.values() for x, _ in xs)]
     if down and not (done or timer):
         raise ToolError(HEATERS_FANS_DOWN)
     notes = []
     if failed and (done or timer):
         named, plural = _light_names(failed)
         notes.append(f"{_cap(named)} didn't respond.")
-    for err, ds in timer.items():
-        notes.append(_timer_text(err, ds))
+    for code, xs in timer.items():
+        notes.append(_timer_text(code, [d for d, _ in xs], next((w for _, w in xs if w is not None), None)))
     if not done:
         if not timer:
             raise ToolError(f"Home Assistant couldn't switch {_light_names(items)[0]}.")
@@ -562,15 +563,18 @@ def _set_heaters_fans(args, mode):
     return " ".join([text, *notes])
 
 
-def _timer_text(err, items):
-    """What to say when the auto-off couldn't be saved or cleared for ``items``."""
+def _timer_text(code, items, at=None):
+    """What to say when the auto-off couldn't be saved or cleared for
+    ``items`` (``code``: :class:`appliances.TimerError`'s); ``at``: the off
+    time still pending in memory, if known."""
     named, plural = _light_names(items)
     they, are = ("they", "are") if plural else ("it", "is")
     them, their = ("them", "their") if plural else ("it", "its")
-    if err == appliances.NO_TIMER_STILL_ON:
-        return (f"{_cap(named)} {are} on, but I couldn't start {their} auto-off timer. "
-                f"Please turn {them} off when you're done.")
-    if err == appliances.OLD_TIMER_KEPT:
+    if code == appliances.NO_TIMER_STILL_ON:
+        when = f" at {appliances.clock(at)}" if at is not None else ""
+        return (f"{_cap(named)} {are} on and should turn off on {their} own{when}, but I couldn't save "
+                f"the auto-off timer. To be sure, please turn {them} off when you're done.")
+    if code == appliances.OLD_TIMER_KEPT:
         return (f"{_cap(named)} {are} on, but an earlier auto-off timer couldn't be cleared, "
                 f"so {they} may still turn off on it.")
     return (f"I couldn't start the auto-off timer for {named}, so I turned {them} off again. "
