@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 import zipfile
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
@@ -1308,7 +1308,7 @@ class GuestApiTests(PlanTestBase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), {"ok": True})
         self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_off", "switch.patio_deck_heaters"))
-        after.assert_called_once_with("switch.patio_deck_heaters", False, admin=False, minutes=None)
+        after.assert_called_once_with("switch.patio_deck_heaters", False, admin=False, minutes=None, snap=ANY)
 
     def test_heater_on_starts_the_auto_off_for_guests_only(self):
         """#76: the plan's heater button gets the voice rule: a guest's on
@@ -1320,12 +1320,12 @@ class GuestApiTests(PlanTestBase):
                 patch("device_control.plan_views.appliances.after_switch", return_value=at) as after:
             r = self.act("heater", "on")
             self.assertEqual(r.json(), {"ok": True, "off_at": "8:25 PM", "until": "On until 8:25 PM"})
-            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=False, minutes=120)
+            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=False, minutes=120, snap=ANY)
             after.reset_mock()
             after.return_value = None
             admin_client(self)
             self.assertEqual(self.act("heater", "on").json(), {"ok": True})
-            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=True, minutes=None)
+            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=True, minutes=None, snap=ANY)
             # Lights never touch the auto-off.
             after.reset_mock()
             self.act("light", "off")
@@ -1387,6 +1387,91 @@ class GuestApiTests(PlanTestBase):
             r = self.act("heater", "on")
         self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER, "on": False})
         self.assertEqual(sent, ["turn_on", "turn_off"])
+
+    def test_a_plan_off_reaches_ha_while_the_worker_reads(self):
+        """#76 review: the worker's reads (deadlines, setting) happen outside
+        the lock. Whichever of them hangs, a guest's off from the floor plan
+        reaches HA within its budget, and the worker, once its read returns,
+        finds the deadline gone and sends nothing."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances
+        heater = "switch.patio_deck_heaters"
+        self.ha.states[heater] = on()
+        stored = {}
+
+        class Memory:  # the app's state, readable from the worker's thread
+            def __init__(self, app):
+                pass
+
+            def get(self, key, default=None, deadline=None):
+                gate()
+                return dict(stored[key]) if key in stored else default
+
+            def set(self, key, value):
+                stored[key] = dict(value)
+
+            def delete(self, key):
+                stored.pop(key, None)
+
+        def minutes():
+            gate()
+            return 120
+
+        worker_sent = []
+        self.addCleanup(lambda: hold.get("release") and hold["release"].set())
+        hold = {}
+
+        def gate():
+            # The worker's n-th read hangs (a slow broker); nothing else does.
+            if threading.current_thread() is not hold.get("thread"):
+                return
+            hold["reads"] += 1
+            if hold["reads"] == hold["n"]:
+                hold["entered"].set()
+                hold["release"].wait(10)
+
+        sent = []
+
+        def call(domain, service, eid, extra_data=None, deadline=None):
+            if deadline is not None and time.monotonic() >= deadline:
+                return False, "deadline passed"
+            sent.append(service)
+            return True, None
+        self.call.side_effect = call
+        due = dt.datetime(2026, 11, 27, 21, 40, tzinfo=dt.timezone.utc)
+        overlapped = 0
+        with patch("device_control.appliances.app_state", Memory), \
+                patch("device_control.appliances.auto_off_minutes", side_effect=minutes), \
+                patch("device_control.appliances.call_service",
+                      side_effect=lambda *a, **k: worker_sent.append(a[:3]) or (True, None)):
+            for n in range(1, 6):
+                stored[appliances.AUTO_OFF_KEY] = {heater: due.isoformat()}
+                sent.clear()
+                result = []
+                hold.update(n=n, reads=0, entered=threading.Event(), release=threading.Event())
+                t = threading.Thread(target=lambda: result.append(
+                    appliances.enforce_auto_off(due + dt.timedelta(minutes=1))), daemon=True)
+                hold["thread"] = t
+                t.start()
+                if not hold["entered"].wait(2):  # the worker has no n-th read
+                    t.join(5)
+                    break
+                with self.subTest(read=n):
+                    overlapped += 1
+                    start = time.monotonic()
+                    r = self.act("heater", "off")
+                    waited = time.monotonic() - start
+                    hold["release"].set()
+                    t.join(5)
+                    self.assertEqual(r.json(), {"ok": True})
+                    self.assertEqual(sent, ["turn_off"])
+                    self.assertLess(waited, 2, "the plan's off waited behind the worker's read")
+                    self.assertEqual(result, [[]])
+                    self.assertEqual(worker_sent, [])
+                    self.assertEqual(stored, {})
+        self.assertGreaterEqual(overlapped, 2)  # the deadlines' read and the setting's
 
     def test_admin_on_that_cant_clear_a_guest_timer_says_so(self):
         """#76 review: with a guest's deadline stored and the store failing

@@ -121,7 +121,7 @@ def _heaters_fans_param(required):
 def _auto_off_note(mode):
     if mode == ADMIN or not appliances.AUTO_OFF_IDS:
         return ""
-    minutes = appliances.auto_off_minutes()
+    minutes = appliances.current_minutes()[0]
     if not minutes:
         return ""
     span = f"{minutes // 60} hours" if minutes % 60 == 0 and minutes > 60 else (

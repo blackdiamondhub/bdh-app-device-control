@@ -82,12 +82,49 @@ def switch(device, on):
 # ---------------------------------------------------------------- auto-off
 
 def auto_off_minutes():
-    """Minutes a heater a guest turned on stays on; 0 means it isn't turned off."""
+    """The setting as :func:`app_setting` answers it (from the SDK's cache
+    unless inside ``strict``); use :func:`read_minutes` to decide anything."""
     try:
         value = int(app_setting(APP, AUTO_OFF_SETTING, DEFAULT_AUTO_OFF_MINUTES, cast=int))
     except (TypeError, ValueError):
         return DEFAULT_AUTO_OFF_MINUTES
     return max(0, value)
+
+
+#: Total time limits, in seconds, for the auto-off's reads: retries, a cold
+#: or expired SDK cache and the broker's refresh included. Past the limit the
+#: read counts as failed.
+SETTING_READ_SECONDS = 3.0   # the worker's read of the setting
+STATE_READ_SECONDS = 3.0     # the worker's and the polls' read of the deadlines
+SWITCH_READ_SECONDS = 1.5    # each read before a switch (inside its HA budget)
+
+#: The last value the settings store itself gave (None: none yet).
+_last_minutes = None
+
+
+def read_minutes(seconds=SETTING_READ_SECONDS):
+    """The setting read from the store now (never the SDK's cache), within
+    ``seconds`` in all; None when it couldn't be read in time. Only this
+    answer may clear or skip a deadline."""
+    global _last_minutes
+    try:
+        with strict(deadline=time.monotonic() + seconds):
+            minutes = auto_off_minutes()
+    except Exception:  # noqa: BLE001 - SettingsUnavailable, a timeout, a broker error
+        logger.warning("Couldn't read the auto-off setting within %.1f s", seconds, exc_info=True)
+        return None
+    _last_minutes = minutes
+    return minutes
+
+
+def current_minutes(seconds=SWITCH_READ_SECONDS):
+    """``(minutes, authoritative)``. Without an answer from the store in
+    ``seconds``: the last value it gave if that wasn't 0, else the default,
+    never 0 (an unconfirmed 0 never turns the auto-off off)."""
+    minutes = read_minutes(seconds)
+    if minutes is not None:
+        return minutes, True
+    return (_last_minutes or DEFAULT_AUTO_OFF_MINUTES), False
 
 
 def _now(now=None):
@@ -96,16 +133,29 @@ def _now(now=None):
     return timezone.localtime(now or timezone.now())
 
 
-#: Orders every auto-off device's switching and its deadline as one step:
-#: the screen routes, voice and the worker hold it across the Home Assistant
+#: Orders every auto-off device's switching and its deadline as one step: the
+#: screen routes, voice and the worker hold it across the Home Assistant
 #: command and the deadline's compare-and-set, so a due OFF can't erase a
 #: fresh countdown or cut a new ON short. Nothing else happens under it: the
-#: setting is read before it's taken, and the worker reads the setting and the
-#: deadlines outside it and re-checks the deadline once it has it, so a manual
-#: switch never waits behind a slow read. Reads for display don't write. One
-#: server process runs the routes and the worker (worker.should_start), so a
-#: process lock covers them all.
+#: setting and the deadlines are read (each within a time limit) before it's
+#: taken, and the comparison under it is in memory (:func:`_current`), so a
+#: manual switch never waits behind a read. One server process runs the
+#: routes and the worker (worker.should_start), so a process lock covers them
+#: all, and this process is the deadlines' only writer.
 _LOCK = threading.RLock()
+
+#: Guards the write generation below (taken briefly, never across I/O).
+_GEN_LOCK = threading.Lock()
+#: Bumped by every successful deadline write (:func:`_save`).
+_gen = 0
+#: ``(generation, deadlines)``: what the store holds as of that generation,
+#: from the last successful write or a read no write overlapped.
+_known = (0, None)
+
+
+class DeadlinesUnknown(RuntimeError):
+    """Under :data:`_LOCK`, the deadlines couldn't be told without a read."""
+
 
 #: switch_timed errors. A guest's ON whose deadline couldn't be saved: off again.
 NO_TIMER = "Couldn't start the auto-off timer, so they're off again. Try again in a minute."
@@ -120,18 +170,56 @@ STILL_ON = frozenset({NO_TIMER_STILL_ON, OLD_TIMER_KEPT})
 TIMER_ERRORS = STILL_ON | {NO_TIMER}
 
 
-def _stored():
-    raw = app_state(APP).get(AUTO_OFF_KEY) or {}
+def _stored(seconds=STATE_READ_SECONDS):
+    """The deadlines in the store, read within ``seconds`` in all (raises if not)."""
+    raw = app_state(APP).get(AUTO_OFF_KEY, deadline=time.monotonic() + seconds) or {}
     return {eid: dt.datetime.fromisoformat(at) for eid, at in raw.items()}
 
 
+def _snapshot(seconds=STATE_READ_SECONDS):
+    """``(generation, deadlines)`` read now, outside :data:`_LOCK`; raises if the read fails."""
+    global _known
+    gen = _gen
+    due = _stored(seconds)
+    with _GEN_LOCK:
+        if _gen == gen:
+            _known = (gen, dict(due))
+    return gen, due
+
+
+def _current(snap):
+    """Under :data:`_LOCK`, without I/O: the deadlines now, given ``snap``
+    (:func:`_snapshot`, read before the lock). If something was written since,
+    the last write says what's stored. Raises :class:`DeadlinesUnknown` when
+    the snapshot failed (None) or no write since it is known."""
+    if snap is not None:
+        gen, due = snap
+        if gen == _gen:
+            return dict(due)
+    gen, known = _known
+    if snap is not None and gen == _gen and known is not None:
+        return dict(known)
+    raise DeadlinesUnknown("the auto-off deadlines couldn't be read")
+
+
+def _try_snapshot(seconds):
+    try:
+        return _snapshot(seconds)
+    except Exception:  # noqa: BLE001 - the state store, whatever failed
+        logger.warning("Couldn't read the auto-off deadlines within %.1f s", seconds, exc_info=True)
+        return None
+
+
 def pending():
-    """entity_id -> aware datetime it goes off. With the setting at 0 nothing
-    is pending. Never writes: deadlines left from before the setting went to 0
-    are cleared by the worker, under the lock (:func:`enforce_auto_off`)."""
-    if not auto_off_minutes():
+    """entity_id -> aware datetime it goes off. Nothing is pending only when
+    the settings store says the auto-off is 0 (an unanswered read shows the
+    deadlines the worker would still enforce). Never writes: the worker clears
+    deadlines left from before the setting went to 0 (:func:`enforce_auto_off`).
+    Raises if the deadlines can't be read."""
+    minutes, authoritative = current_minutes(SWITCH_READ_SECONDS)
+    if authoritative and not minutes:
         return {}
-    return _stored()
+    return _snapshot()[1]
 
 
 def pending_for_display(entity_ids=None):
@@ -149,49 +237,61 @@ def pending_for_display(entity_ids=None):
 
 
 def _save(due):
+    global _gen, _known
     if due:
         app_state(APP).set(AUTO_OFF_KEY, {eid: at.isoformat() for eid, at in due.items()})
     else:
         app_state(APP).delete(AUTO_OFF_KEY)
+    with _GEN_LOCK:
+        _gen += 1
+        _known = (_gen, dict(due))
 
 
-def schedule_off(entity_id, now=None, minutes=None):
-    """Turn ``entity_id`` off after ``minutes`` (default: the setting, read
-    before taking the lock); returns when, or None (no auto-off)."""
+_READ = object()
+
+
+def schedule_off(entity_id, now=None, minutes=None, snap=_READ):
+    """Turn ``entity_id`` off after ``minutes`` (default: the setting); returns
+    when, or None (no auto-off: only when the store said 0). The setting and
+    the deadlines (``snap``) are read before the lock unless given."""
     if minutes is None:
-        minutes = auto_off_minutes()
+        minutes = current_minutes()[0]
+    if snap is _READ:
+        snap = _try_snapshot(SWITCH_READ_SECONDS)
     with _LOCK:
         if not minutes:
-            cancel_off(entity_id)
+            cancel_off(entity_id, snap=snap)
             return None
         at = _now(now) + dt.timedelta(minutes=minutes)
-        due = _stored()
+        due = _current(snap)
         due[entity_id] = at
         _save(due)
         return at
 
 
-def cancel_off(entity_id):
+def cancel_off(entity_id, snap=_READ):
     """Clear ``entity_id``'s deadline, whatever the setting says (raises if the store fails)."""
+    if snap is _READ:
+        snap = _try_snapshot(SWITCH_READ_SECONDS)
     with _LOCK:
-        due = _stored()
+        due = _current(snap)
         if due.pop(entity_id, None) is not None:
             _save(due)
 
 
-def after_switch(entity_id, on, admin, minutes=None):
+def after_switch(entity_id, on, admin, minutes=None, snap=_READ):
     """The one auto-off rule, after ``entity_id`` was switched successfully.
 
     On, by anyone but an admin: (re)start its countdown. Off, or on by an
     admin: nothing pending. Returns the off time, or None. Devices without
     ``auto_off`` are left alone. Raises if the deadline can't be saved;
     callers switch through :func:`switch_timed`, which handles that.
-    ``minutes``: the setting, if already read."""
+    ``minutes`` and ``snap``: the setting and the deadlines, if already read."""
     if entity_id not in AUTO_OFF_IDS:
         return None
     if on and not admin:
-        return schedule_off(entity_id, minutes=minutes)
-    cancel_off(entity_id)
+        return schedule_off(entity_id, minutes=minutes, snap=snap)
+    cancel_off(entity_id, snap=snap)
     return None
 
 
@@ -214,16 +314,18 @@ def switch_timed(entity_id, on, admin, send, undo=None):
     if entity_id not in AUTO_OFF_IDS:
         ok, err = send(on)
         return ok, err, None
-    # The setting is read before the lock: only the switch and the deadline
-    # write happen under it.
-    minutes = auto_off_minutes() if on and not admin else None
+    # Read before the lock, each within its limit: only the switch and the
+    # deadline's compare-and-set happen under it. A guest's ON without an
+    # answer from the settings store is timed anyway (current_minutes).
+    minutes = current_minutes()[0] if on and not admin else None
+    snap = _try_snapshot(SWITCH_READ_SECONDS)
     with _LOCK:
         ok, err = send(on)
         if not ok:
             return False, err, None
         for attempt in (1, 2):
             try:
-                return True, None, after_switch(entity_id, on, admin=admin, minutes=minutes)
+                return True, None, after_switch(entity_id, on, admin=admin, minutes=minutes, snap=snap)
             except Exception:  # noqa: BLE001 - the state store, whatever failed
                 logger.warning("Couldn't update the auto-off of %s (try %d)", entity_id, attempt,
                                exc_info=True)
@@ -256,28 +358,37 @@ def enforce_auto_off(now=None):
     """Turn off what's due; returns the entity ids turned off. Failures are retried next time.
 
     Fails safe: a due deadline is enforced unless the settings store itself
-    (not the SDK's cache) says the auto-off is 0; only then are the deadlines
-    cleared, without turning anything off. A failed or slow settings read
-    still turns the heaters off on time.
+    says, within :data:`SETTING_READ_SECONDS`, that the auto-off is 0; only
+    then are the deadlines cleared, without turning anything off. A failed,
+    slow or cold settings read still turns the heaters off on time, and so
+    does a failed deadline read, from the last deadlines this process knew.
 
-    The setting and the deadlines are read outside :data:`_LOCK`, so a guest's
-    or admin's switch never waits behind them. Under the lock, per device,
-    only the deadline is re-checked (it must be the one read) before the OFF
-    and cleared after it (compare-and-clear), so a countdown restarted or
-    cancelled meanwhile wins."""
-    due = _stored()
+    Every read happens before :data:`_LOCK` is taken, so a guest's or admin's
+    switch never waits behind one. Under the lock, per device, the deadline
+    is compared in memory with the one read (:func:`_current`) before the OFF
+    and cleared after it only if it's still that one, so a countdown
+    restarted or cancelled meanwhile wins."""
+    try:
+        snap = _snapshot(STATE_READ_SECONDS)
+    except Exception:  # noqa: BLE001 - the state store, whatever failed
+        gen, known = _known
+        if known is None:
+            raise
+        logger.warning("Couldn't read the auto-off deadlines; enforcing the last known ones", exc_info=True)
+        snap = (gen, dict(known))
+    due = snap[1]
     if not due:
         return []
-    if _setting_says_off():
+    if read_minutes(SETTING_READ_SECONDS) == 0:
         cleared = []
         with _LOCK:
-            fresh = _stored()
+            current = _current(snap)
             for eid, at in due.items():
-                if fresh.get(eid) == at:
-                    fresh.pop(eid)
+                if current.get(eid) == at:
+                    current.pop(eid)
                     cleared.append(eid)
             if cleared:
-                _save(fresh)
+                _save(current)
         if cleared:
             logger.info("Auto-off is off: cleared the pending deadlines (%s)", ", ".join(cleared))
         return []
@@ -287,8 +398,7 @@ def enforce_auto_off(now=None):
         if at > now:
             continue
         with _LOCK:
-            fresh = _stored()
-            if fresh.get(eid) != at:
+            if _current(snap).get(eid) != at:
                 continue  # restarted or cancelled since it was read
             domain = eid.split(".", 1)[0]
             try:
@@ -300,36 +410,11 @@ def enforce_auto_off(now=None):
                 continue
             logger.info("Auto-off: turned %s off", eid)
             done.append(eid)
-            after = _stored()
-            if after.get(eid) == at:
-                after.pop(eid)
-                _save(after)
+            current = _current(snap)
+            if current.get(eid) == at:
+                current.pop(eid)
+                _save(current)
     return done
-
-
-#: How long the worker waits for the settings store to confirm a 0.
-CONFIRM_SECONDS = 5.0
-
-
-def _setting_says_off():
-    """True only when the settings store, read now, says the auto-off is 0.
-
-    The cached setting answers first; a 0 there is confirmed with the store
-    itself (``strict``), since a poll that read 0 can land in the cache after
-    the timer was turned back on. A failed or slow read counts as "not off":
-    the deadlines are kept and enforced (turning the heaters off on schedule
-    is the safe outcome). Called outside :data:`_LOCK`."""
-    try:
-        if auto_off_minutes():
-            return False
-        with strict(deadline=time.monotonic() + CONFIRM_SECONDS):
-            minutes = auto_off_minutes()
-    except Exception:  # noqa: BLE001 - SettingsUnavailable, a broker error: fail safe
-        logger.warning("Couldn't confirm the auto-off is off; enforcing the deadlines", exc_info=True)
-        return False
-    if minutes:
-        logger.info("The auto-off is %d min, not 0 (an old cached value): keeping the deadlines", minutes)
-    return not minutes
 
 
 def until(value):
