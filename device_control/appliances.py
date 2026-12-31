@@ -454,8 +454,8 @@ def _verify():
     with _WRITE_LOCK:
         with _GEN_LOCK:
             gen, due = _known
-            if _gen != gen or _partial is not None or _stored_gen != gen:
-                return  # a newer change; its write comes next
+            if due is None or _gen != gen or _partial is not None or _stored_gen != gen:
+                return  # nothing known, or a newer change; its write comes next
         try:
             stored = _stored()
             if stored == due:
@@ -584,17 +584,70 @@ def cancel_off(entity_id, snap=_READ):
 def after_switch(entity_id, on, admin, minutes=None, snap=_READ):
     """The one auto-off rule, after ``entity_id`` was switched successfully.
 
-    On, by anyone but an admin: (re)start its countdown. Off, or on by an
-    admin: nothing pending. Returns the off time, or None. Devices without
-    ``auto_off`` are left alone. Raises if the deadline can't be saved;
-    callers switch through :func:`switch_timed`, which handles that.
-    ``minutes`` and ``snap``: the setting and the deadlines, if already read."""
+    On, by anyone but an admin: (re)start its countdown. Off: nothing
+    pending. Returns the off time, or None. Devices without ``auto_off`` are
+    left alone. Raises if the deadline can't be saved; callers switch
+    through :func:`switch_timed`, which handles that. ``minutes`` and
+    ``snap``: the setting and the deadlines, if already read.
+
+    On by an admin: nothing here. Its clear of an old deadline is made by
+    :func:`switch_timed` after the lock, in the store first and in memory
+    only once that write is confirmed (:func:`_admin_clear`), so an admin
+    ON whose clear fails leaves nothing behind."""
     if entity_id not in AUTO_OFF_IDS:
         return None
     if on and not admin:
         return schedule_off(entity_id, minutes=minutes, snap=snap)
-    cancel_off(entity_id, snap=snap)
+    if not on:
+        cancel_off(entity_id, snap=snap)
     return None
+
+
+def _admin_clear(entity_id, seq, tries=2):
+    """Outside :data:`_LOCK`: an admin's ON (command number ``seq``) went
+    through; clear ``entity_id``'s old deadline. The deadlines are read from
+    the store if memory doesn't know them all, written without it, and only
+    then is memory changed, if nothing changed it since. Nothing is left
+    behind otherwise: no tombstone, no change for the saver. Returns True
+    once it's cleared (or there was none), False if not (the old deadline
+    stands), None if a newer command went out first (its outcome stands)."""
+    global _gen, _known, _partial, _stored_gen, _suspect
+    for attempt in range(1, tries + 1):
+        wrote = False
+        with _WRITE_LOCK:
+            with _GEN_LOCK:
+                if _seq != seq:
+                    return None
+                gen, known, partial, in_sync = _gen, _known[1], _partial, _stored_gen == _gen
+            try:
+                if known is None or partial is not None:
+                    stored = _stored()
+                    base = stored if known is None else _merge(stored, known, partial)
+                else:
+                    base = dict(known)
+                due = {eid: at for eid, at in base.items() if eid != entity_id}
+                if due != base or not in_sync:
+                    _save(due)
+                    wrote = True
+            except Exception:  # noqa: BLE001 - the state store, whatever failed
+                logger.warning("Couldn't clear the auto-off of %s (try %d)", entity_id, attempt, exc_info=True)
+                with _GEN_LOCK:
+                    _suspect = time.monotonic()  # a timed-out write may still land
+                continue
+        with _LOCK:  # memory follows the confirmed write, if it's still current
+            with _GEN_LOCK:
+                if _gen == gen and _seq == seq:
+                    _gen += 1
+                    _known, _partial = (_gen, due), None
+                    if wrote or in_sync:
+                        _stored_gen = _gen
+                    return True
+                if wrote:
+                    # Memory changed meanwhile: the store is rewritten from it
+                    # (the saver; a newer request's own write).
+                    _stored_gen = min(_stored_gen, _gen - 1)
+                    _suspect = time.monotonic()
+    return False
 
 
 def _merged(changes):
@@ -646,7 +699,8 @@ def switch_timed(entity_id, on, admin, send, undo=None):
       deadlines couldn't even be read): :data:`NO_TIMER_STILL_ON`. The
       worker turns it off on time and retries the write every tick;
     - an admin's ON is on but may still go off on an old deadline:
-      :data:`OLD_TIMER_KEPT`;
+      :data:`OLD_TIMER_KEPT`. Its clear is written before memory changes
+      (:func:`_admin_clear`), so a failed one leaves nothing behind;
     - an OFF is done, and its deadline stays cleared in memory: the worker
       retries the write; it never comes back.
 
@@ -677,11 +731,14 @@ def switch_timed(entity_id, on, admin, send, undo=None):
                 if timed:
                     _hold(entity_id, minutes, snap)
                 return False, err, None
-            try:
-                at, known = after_switch(entity_id, on, admin=admin, minutes=minutes, snap=snap), True
-            except Exception:  # noqa: BLE001 - the deadlines, whatever failed
-                logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
-                at, known = None, False
+            if on and admin:
+                at, known = None, True  # cleared after the lock (_admin_clear)
+            else:
+                try:
+                    at, known = after_switch(entity_id, on, admin=admin, minutes=minutes, snap=snap), True
+                except Exception:  # noqa: BLE001 - the deadlines, whatever failed
+                    logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
+                    at, known = None, False
             gen = _gen  # what the store must hold, even if this changed nothing
     finally:
         _local.changes = None
@@ -689,6 +746,13 @@ def switch_timed(entity_id, on, admin, send, undo=None):
             _local.held = False
             _save_in_background()
     # The lock is released: written now, a slow store holds up only this reply.
+    if on and admin:
+        cleared = _admin_clear(entity_id, seq)
+        if cleared:
+            return True, None, None
+        if cleared is False:
+            logger.error("%s is on, but its old auto-off couldn't be cleared", entity_id)
+        return False, TimerError(OLD_TIMER_KEPT, entity_id), None
     if known and _flush(gen):
         return True, None, at
     change = _merged(changes)
@@ -706,15 +770,9 @@ def switch_timed(entity_id, on, admin, send, undo=None):
         if newer:
             # A newer command went out since: its outcome stands. Nothing of
             # this one is undone or reverted.
-            if admin:
-                return False, TimerError(OLD_TIMER_KEPT, entity_id), None
             if mine is None:
                 return True, None, None
             return False, TimerError(NO_TIMER_STILL_ON, entity_id, mine), mine
-        if admin:
-            _revert(change)
-            logger.error("%s is on, but its old auto-off couldn't be cleared", entity_id)
-            return False, TimerError(OLD_TIMER_KEPT, entity_id), None
         logger.error("No auto-off saved for %s; turning it off again", entity_id)
         try:
             back, back_err = (undo or (lambda: send(False)))()

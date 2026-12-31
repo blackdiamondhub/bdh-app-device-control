@@ -1327,8 +1327,11 @@ class GuestApiTests(PlanTestBase):
             after.reset_mock()
             after.return_value = None
             admin_client(self)
-            self.assertEqual(self.act("heater", "on").json(), {"ok": True})
-            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=True, minutes=None, snap=ANY)
+            # An admin's ON clears the old timer after the lock, store first.
+            with patch("device_control.appliances._admin_clear", return_value=True) as clear:
+                self.assertEqual(self.act("heater", "on").json(), {"ok": True})
+            clear.assert_called_once_with("switch.patio_deck_heaters", ANY)
+            after.assert_not_called()
             # Lights never touch the auto-off.
             after.reset_mock()
             self.act("light", "off")

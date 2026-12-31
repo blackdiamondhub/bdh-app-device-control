@@ -1886,6 +1886,68 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(worker.tick(), [self.HEATERS])
         self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
 
+    def _overlapping_cold_admin_ons(self, n):
+        """A fresh process with a guest's deadline stored and every deadline
+        read failing; ``n`` admin ONs overlap: each sends its command while
+        the earlier ones are still on their reads, which end only once the
+        last has sent. Every one is told the old timer may still apply; once
+        the store answers, that deadline is still there and is enforced."""
+        import datetime as dt
+        import threading
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        old = self.now + dt.timedelta(minutes=30)
+        app_state("device_control").set(appliances.AUTO_OFF_KEY, {self.HEATERS: old.isoformat()})
+        appliances._reset()  # a fresh process
+        sent = [threading.Event() for _ in range(n)]
+        self.addCleanup(sent[-1].set)
+        reads = {}
+
+        def stored(*args, **kwargs):
+            name = threading.current_thread().name
+            reads[name] = reads.get(name, 0) + 1
+            if reads[name] == 3 and name != f"admin{n - 1}":
+                sent[-1].wait(5)  # its last read, until the last ON has gone out
+            raise RuntimeError("state store down")
+
+        def send(i):
+            def go(on):
+                sent[i].set()
+                return True, None
+            return go
+        results, threads = {}, []
+        with patch("device_control.appliances._stored", side_effect=stored), \
+                self.assertLogs("device_control", "WARNING"):
+            for i in range(n):
+                t = threading.Thread(name=f"admin{i}", target=lambda i=i: results.__setitem__(
+                    i, appliances.switch_timed(self.HEATERS, True, True, send(i))))
+                t.start()
+                threads.append(t)
+                self.assertTrue(sent[i].wait(5))
+            for t in threads:
+                t.join(10)
+        for i in range(n):
+            with self.subTest(request=i):
+                ok, err, _at = results[i]
+                self.assertFalse(ok)
+                self.assertEqual(appliances.timer_code(err), appliances.OLD_TIMER_KEPT)
+        self.assertEqual(worker.tick(), [])  # the store answers; not due
+        self.assertEqual(self._stored_raw(), {self.HEATERS: old.isoformat()})
+        self.assertEqual(appliances.pending(), {self.HEATERS: old})
+        self.now = old
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def test_two_overlapping_cold_admin_ons_leave_the_guest_timer(self):
+        """#76 review: a failed admin clear leaves nothing the saver could
+        apply, even when a second admin ON overlaps it."""
+        self._overlapping_cold_admin_ons(2)
+
+    def test_three_overlapping_cold_admin_ons_leave_the_guest_timer(self):
+        self._overlapping_cold_admin_ons(3)
+
     def test_a_stuck_save_never_holds_up_the_next_due_off(self):
         """#76 review: a deadline in memory only, its save stuck in the store
         across the deadline. A tick just before it doesn't wait on the save,
