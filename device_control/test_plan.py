@@ -8431,7 +8431,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 self.ha.states[eid] = on() if service == "turn_on" else {"state": "off", "attributes": {}}
             return True, None
 
-        def after(eid, turn_on, admin=False, minutes=None):
+        def after(eid, turn_on, admin=False, minutes=None, snap=None):
             due.clear()
             if turn_on and not admin:
                 due[eid] = at
