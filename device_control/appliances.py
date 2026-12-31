@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 
-from bdh_sdk.settings import SettingsUnavailable, app_setting, strict
+from bdh_sdk.settings import app_setting, strict
 from bdh_sdk.storage import app_state
 
 from .device_config import DECK_DEVICES, FAN_DEVICES
@@ -98,10 +98,13 @@ def _now(now=None):
 
 #: Orders every auto-off device's switching and its deadline as one step:
 #: the screen routes, voice and the worker hold it across the Home Assistant
-#: command and the state write, so a due OFF can't erase a fresh countdown or
-#: cut a new ON short. Every write to the deadlines happens under it; reads
-#: for display don't write. One server process runs the routes and the worker
-#: (worker.should_start), so a process lock covers them all.
+#: command and the deadline's compare-and-set, so a due OFF can't erase a
+#: fresh countdown or cut a new ON short. Nothing else happens under it: the
+#: setting is read before it's taken, and the worker reads the setting and the
+#: deadlines outside it and re-checks the deadline once it has it, so a manual
+#: switch never waits behind a slow read. Reads for display don't write. One
+#: server process runs the routes and the worker (worker.should_start), so a
+#: process lock covers them all.
 _LOCK = threading.RLock()
 
 #: switch_timed errors. A guest's ON whose deadline couldn't be saved: off again.
@@ -152,10 +155,12 @@ def _save(due):
         app_state(APP).delete(AUTO_OFF_KEY)
 
 
-def schedule_off(entity_id, now=None):
-    """Turn ``entity_id`` off after the setting's minutes; returns when, or None (no auto-off)."""
-    with _LOCK:
+def schedule_off(entity_id, now=None, minutes=None):
+    """Turn ``entity_id`` off after ``minutes`` (default: the setting, read
+    before taking the lock); returns when, or None (no auto-off)."""
+    if minutes is None:
         minutes = auto_off_minutes()
+    with _LOCK:
         if not minutes:
             cancel_off(entity_id)
             return None
@@ -174,17 +179,18 @@ def cancel_off(entity_id):
             _save(due)
 
 
-def after_switch(entity_id, on, admin):
+def after_switch(entity_id, on, admin, minutes=None):
     """The one auto-off rule, after ``entity_id`` was switched successfully.
 
     On, by anyone but an admin: (re)start its countdown. Off, or on by an
     admin: nothing pending. Returns the off time, or None. Devices without
     ``auto_off`` are left alone. Raises if the deadline can't be saved;
-    callers switch through :func:`switch_timed`, which handles that."""
+    callers switch through :func:`switch_timed`, which handles that.
+    ``minutes``: the setting, if already read."""
     if entity_id not in AUTO_OFF_IDS:
         return None
     if on and not admin:
-        return schedule_off(entity_id)
+        return schedule_off(entity_id, minutes=minutes)
     cancel_off(entity_id)
     return None
 
@@ -208,13 +214,16 @@ def switch_timed(entity_id, on, admin, send, undo=None):
     if entity_id not in AUTO_OFF_IDS:
         ok, err = send(on)
         return ok, err, None
+    # The setting is read before the lock: only the switch and the deadline
+    # write happen under it.
+    minutes = auto_off_minutes() if on and not admin else None
     with _LOCK:
         ok, err = send(on)
         if not ok:
             return False, err, None
         for attempt in (1, 2):
             try:
-                return True, None, after_switch(entity_id, on, admin=admin)
+                return True, None, after_switch(entity_id, on, admin=admin, minutes=minutes)
             except Exception:  # noqa: BLE001 - the state store, whatever failed
                 logger.warning("Couldn't update the auto-off of %s (try %d)", entity_id, attempt,
                                exc_info=True)
@@ -246,30 +255,41 @@ def off_at(entity_id, state, due=None):
 def enforce_auto_off(now=None):
     """Turn off what's due; returns the entity ids turned off. Failures are retried next time.
 
-    Holds :data:`_LOCK` across the OFF and the state write, and clears only
-    the deadline it acted on (compare-and-clear), so a countdown restarted
-    meanwhile survives. With the setting at 0 nothing is turned off and any
-    deadlines left are cleared here (raising, to be retried, if that fails),
-    but only once the store itself says 0 (:func:`_confirmed_minutes`): the
-    settings cache can briefly hold a 0 read before the timer was turned
-    back on, and then the deadlines are enforced as usual."""
-    with _LOCK:
-        due = _stored()
-        if not due:
-            return []
-        if not auto_off_minutes():
-            minutes = _confirmed_minutes()
-            if minutes is None:
-                return []
-            if not minutes:
-                app_state(APP).delete(AUTO_OFF_KEY)
-                logger.info("Auto-off is off: cleared the pending deadlines")
-                return []
-        now = _now(now)
-        done = []
-        for eid, at in list(due.items()):
-            if at > now:
-                continue
+    Fails safe: a due deadline is enforced unless the settings store itself
+    (not the SDK's cache) says the auto-off is 0; only then are the deadlines
+    cleared, without turning anything off. A failed or slow settings read
+    still turns the heaters off on time.
+
+    The setting and the deadlines are read outside :data:`_LOCK`, so a guest's
+    or admin's switch never waits behind them. Under the lock, per device,
+    only the deadline is re-checked (it must be the one read) before the OFF
+    and cleared after it (compare-and-clear), so a countdown restarted or
+    cancelled meanwhile wins."""
+    due = _stored()
+    if not due:
+        return []
+    if _setting_says_off():
+        cleared = []
+        with _LOCK:
+            fresh = _stored()
+            for eid, at in due.items():
+                if fresh.get(eid) == at:
+                    fresh.pop(eid)
+                    cleared.append(eid)
+            if cleared:
+                _save(fresh)
+        if cleared:
+            logger.info("Auto-off is off: cleared the pending deadlines (%s)", ", ".join(cleared))
+        return []
+    now = _now(now)
+    done = []
+    for eid, at in due.items():
+        if at > now:
+            continue
+        with _LOCK:
+            fresh = _stored()
+            if fresh.get(eid) != at:
+                continue  # restarted or cancelled since it was read
             domain = eid.split(".", 1)[0]
             try:
                 ok, err = call_service(domain, "turn_off", eid)
@@ -279,36 +299,37 @@ def enforce_auto_off(now=None):
                 logger.warning("Auto-off of %s failed (%s); will retry", eid, err)
                 continue
             logger.info("Auto-off: turned %s off", eid)
-            done.append((eid, at))
-        if done:
-            fresh = _stored()
-            cleared = [eid for eid, at in done if fresh.get(eid) == at]
-            for eid in cleared:
-                fresh.pop(eid)
-            if cleared:
-                _save(fresh)
-        return [eid for eid, _at in done]
+            done.append(eid)
+            after = _stored()
+            if after.get(eid) == at:
+                after.pop(eid)
+                _save(after)
+    return done
 
 
 #: How long the worker waits for the settings store to confirm a 0.
 CONFIRM_SECONDS = 5.0
 
 
-def _confirmed_minutes():
-    """The auto-off minutes as the settings store says now (not the SDK's
-    cache), or None if it can't be read (keep the deadlines, ask again next
-    tick). A poll that read 0 can land in the cache after the timer was
-    turned back on and a guest's ON saved a new deadline; clearing on that
-    would leave the heaters on with no timer."""
+def _setting_says_off():
+    """True only when the settings store, read now, says the auto-off is 0.
+
+    The cached setting answers first; a 0 there is confirmed with the store
+    itself (``strict``), since a poll that read 0 can land in the cache after
+    the timer was turned back on. A failed or slow read counts as "not off":
+    the deadlines are kept and enforced (turning the heaters off on schedule
+    is the safe outcome). Called outside :data:`_LOCK`."""
     try:
+        if auto_off_minutes():
+            return False
         with strict(deadline=time.monotonic() + CONFIRM_SECONDS):
             minutes = auto_off_minutes()
-    except SettingsUnavailable:
-        logger.warning("Couldn't confirm the auto-off is off; keeping the deadlines", exc_info=True)
-        return None
+    except Exception:  # noqa: BLE001 - SettingsUnavailable, a broker error: fail safe
+        logger.warning("Couldn't confirm the auto-off is off; enforcing the deadlines", exc_info=True)
+        return False
     if minutes:
         logger.info("The auto-off is %d min, not 0 (an old cached value): keeping the deadlines", minutes)
-    return minutes
+    return not minutes
 
 
 def until(value):

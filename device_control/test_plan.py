@@ -1308,7 +1308,7 @@ class GuestApiTests(PlanTestBase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), {"ok": True})
         self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_off", "switch.patio_deck_heaters"))
-        after.assert_called_once_with("switch.patio_deck_heaters", False, admin=False)
+        after.assert_called_once_with("switch.patio_deck_heaters", False, admin=False, minutes=None)
 
     def test_heater_on_starts_the_auto_off_for_guests_only(self):
         """#76: the plan's heater button gets the voice rule: a guest's on
@@ -1320,12 +1320,12 @@ class GuestApiTests(PlanTestBase):
                 patch("device_control.plan_views.appliances.after_switch", return_value=at) as after:
             r = self.act("heater", "on")
             self.assertEqual(r.json(), {"ok": True, "off_at": "8:25 PM", "until": "On until 8:25 PM"})
-            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=False)
+            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=False, minutes=120)
             after.reset_mock()
             after.return_value = None
             admin_client(self)
             self.assertEqual(self.act("heater", "on").json(), {"ok": True})
-            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=True)
+            after.assert_called_once_with("switch.patio_deck_heaters", True, admin=True, minutes=None)
             # Lights never touch the auto-off.
             after.reset_mock()
             self.act("light", "off")
@@ -8346,7 +8346,7 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
                 self.ha.states[eid] = on() if service == "turn_on" else {"state": "off", "attributes": {}}
             return True, None
 
-        def after(eid, turn_on, admin=False):
+        def after(eid, turn_on, admin=False, minutes=None):
             due.clear()
             if turn_on and not admin:
                 due[eid] = at
