@@ -656,19 +656,6 @@ def _service_for(device, action, value, attrs):
     return domain, service, None
 
 
-def _after_success(entity_id, on, admin=False):
-    """Apply the auto-off rule; returns the off time ("8:25 PM") or None."""
-    if entity_id in appliances.AUTO_OFF_IDS:
-        # The same rule as voice and the Deck tab: on by anyone but an admin
-        # starts the auto-off countdown; off (or an admin's on) clears it.
-        try:
-            at = appliances.after_switch(entity_id, on, admin=admin)
-            return appliances.clock(at) if at is not None else None
-        except Exception:  # noqa: BLE001
-            logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
-    return None
-
-
 REFUSED = {
     "denied": (403, "This app needs permission for that device"),
     "missing": (409, "Not available"),
@@ -736,16 +723,26 @@ def guest_action(request):
     if isinstance(svc, str):
         return _bad(svc)
     domain, service, extra = svc
+    deadline = time.monotonic() + ACTION_DEADLINE
+
+    def send(turn_on):
+        name = service if eid not in appliances.AUTO_OFF_IDS else ("turn_on" if turn_on else "turn_off")
+        return call_service(domain, name, eid, extra_data=extra, deadline=deadline)
+
     try:
-        ok, error = call_service(domain, service, eid, extra_data=extra,
-                                 deadline=time.monotonic() + ACTION_DEADLINE)
+        # The same rule as voice and the Deck tab: on by anyone but an admin
+        # starts the auto-off countdown; off (or an admin's on) clears it.
+        ok, error, at = appliances.switch_timed(eid, action == "on", is_admin(request), send)
     except HA_ERRORS as exc:
-        ok, error = False, str(exc)
+        ok, error, at = False, str(exc), None
     if not ok:
         logger.warning("Plan action %s on %s failed: %s", action, eid, error)
+        if error in (appliances.NO_TIMER, appliances.NO_TIMER_STILL_ON):
+            return JsonResponse({"ok": False, "error": error}, status=500)
         return JsonResponse({"ok": False, "error": "Not responding right now"}, status=502)
-    when = _after_success(eid, action == "on", is_admin(request))
-    return JsonResponse({"ok": True, "off_at": when} if when else {"ok": True})
+    if at is not None:
+        return JsonResponse({"ok": True, "off_at": appliances.clock(at)})
+    return JsonResponse({"ok": True})
 
 
 @require_POST
@@ -778,13 +775,15 @@ def guest_floor_off(request):
         if st.get("state") == "off":
             succeeded.append(eid)
             continue
+
+        def send(_turn_on, eid=eid):
+            return call_service(schema.entity_domain(eid), "turn_off", eid, deadline=deadline)
+
         try:
-            ok, _err = call_service(schema.entity_domain(eid), "turn_off", eid, deadline=deadline)
+            ok, _err, _at = appliances.switch_timed(eid, False, False, send)
         except HA_ERRORS:
             ok = False
         (succeeded if ok else failed).append(eid)
-        if ok:
-            _after_success(eid, False)
     return JsonResponse({"ok": not failed,
                          "succeeded": [names.get(e, e) for e in succeeded],
                          "failed": [names.get(e, e) for e in failed],

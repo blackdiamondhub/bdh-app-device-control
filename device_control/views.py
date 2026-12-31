@@ -227,22 +227,33 @@ def device_control_action(request):
     except (TypeError, ValueError):
         return JsonResponse({"error": "Invalid value"}, status=400)
 
+    timed = entity_id in appliances.AUTO_OFF_IDS
+    if timed and action not in ("on", "off"):
+        # A toggle's direction isn't known until HA has acted, so it can't
+        # start or clear the auto-off; the page only sends on and off.
+        return JsonResponse({"error": "That device only turns on or off"}, status=400)
+
+    def send(turn_on):
+        if timed:
+            svc = type_map["on" if turn_on else "off"][1]
+        else:
+            svc = service
+        return call_service(domain, svc, entity_id, extra_data=extra_data)
+
     try:
-        success, error = call_service(domain, service, entity_id, extra_data=extra_data)
+        # The same rule as voice: on by anyone but an admin starts the
+        # auto-off countdown; off (or an admin's on) clears it.
+        success, error, at = appliances.switch_timed(entity_id, action == "on",
+                                                     is_admin(request), send)
     except HA_ERRORS as exc:
-        success, error = False, str(exc)
+        success, error, at = False, str(exc), None
 
     if success:
         body = {"ok": True, "entity_id": entity_id, "action": action}
-        if entity_id in appliances.AUTO_OFF_IDS:
-            # The same rule as voice: on by anyone but an admin starts the
-            # auto-off countdown; off (or an admin's on) clears it.
-            try:
-                at = appliances.after_switch(entity_id, action == "on", admin=is_admin(request))
-                if at is not None:
-                    body["off_at"] = appliances.clock(at)
-            except Exception:  # noqa: BLE001
-                logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
+        if at is not None:
+            body["off_at"] = appliances.clock(at)
         return JsonResponse(body)
     else:
-        return JsonResponse({"ok": False, "error": error}, status=502)
+        # 500: Home Assistant did its part; the auto-off couldn't be saved.
+        no_timer = error in (appliances.NO_TIMER, appliances.NO_TIMER_STILL_ON)
+        return JsonResponse({"ok": False, "error": error}, status=500 if no_timer else 502)

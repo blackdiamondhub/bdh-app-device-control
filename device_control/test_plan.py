@@ -1331,6 +1331,47 @@ class GuestApiTests(PlanTestBase):
             self.act("light", "off")
             after.assert_not_called()
 
+    def test_heater_on_without_a_saved_auto_off_is_turned_off_again(self):
+        """#76 review: a guest's on that can't save its deadline isn't
+        reported done. The store is what fails here (after_switch is real):
+        it's retried once, then the heaters go off again and the guest is
+        told; if that off fails too, they're told to turn them off."""
+        from unittest.mock import MagicMock
+
+        from device_control import appliances
+        broken = MagicMock()
+        broken.return_value.get.return_value = {}
+        broken.return_value.set.side_effect = RuntimeError("state store down")
+        with patch("device_control.appliances.app_state", broken), \
+                patch("device_control.appliances.auto_off_minutes", return_value=120):
+            r = self.act("heater", "on")
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER})
+            self.assertEqual([c.args[:3] for c in self.call.call_args_list],
+                             [("switch", "turn_on", "switch.patio_deck_heaters"),
+                              ("switch", "turn_off", "switch.patio_deck_heaters")])
+            self.assertEqual(broken.return_value.set.call_count, 2)
+            self.call.reset_mock()
+            self.call.side_effect = [(True, None), (False, "boom")]
+            r = self.act("heater", "on")
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(r.json()["error"], appliances.NO_TIMER_STILL_ON)
+            # An admin's on has nothing to save: done, whatever the store says.
+            self.call.reset_mock()
+            self.call.side_effect = None
+            broken.return_value.get.side_effect = RuntimeError("state store down")
+            admin_client(self)
+            self.assertEqual(self.act("heater", "on").json(), {"ok": True})
+            self.assertEqual(self.called(), ["switch.patio_deck_heaters"])
+
+    def test_heater_toggle_is_refused(self):
+        """#76 review: a toggle can't start or clear the auto-off, so the
+        heater only takes on and off."""
+        for action in ("toggle", "open"):
+            r = self.act("heater", action)
+            self.assertEqual(r.status_code, 400, action)
+        self.call.assert_not_called()
+
     def test_states_carry_the_heater_off_time(self):
         import datetime as dt
         from zoneinfo import ZoneInfo
@@ -8219,6 +8260,82 @@ class GuestPhoneBrowserTests(StaticLiveServerTestCase):
         const e = document.elementFromPoint(arguments[0], arguments[1]);
         e.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, view: window,
                                                  clientX: arguments[0], clientY: arguments[1]}));"""
+
+    def test_a_heater_sheet_says_when_it_goes_off(self):
+        """#76 review: on a phone, a guest's Turn on in the deck heaters'
+        sheet shows when they go off ("On, off at 8:25 PM"), not just "On",
+        and the sheet says so again when it's closed and reopened (from the
+        states poll)."""
+        import datetime as dt
+        import time
+        from zoneinfo import ZoneInfo
+
+        from selenium.webdriver.support.ui import WebDriverWait
+        heater_eid = "switch.patio_deck_heaters"
+        at = dt.datetime(2026, 11, 27, 20, 25, tzinfo=ZoneInfo("America/Vancouver"))
+        tz = override_settings(TIME_ZONE="America/Vancouver")
+        tz.enable()
+        self.addCleanup(tz.disable)
+        # The heater on the Outside floor (no rooms): a dot that takes a tap.
+        heater = self._dev(heater_eid)
+        for d in self.doc["devices"]:
+            if d["id"] == heater:
+                d.update(floor=self.garden, counts_as="outside", label="Deck heaters")
+        for p in self.doc["pins"]:
+            if p["device"] == heater:
+                p.update(floor=self.garden, x=180, y=120)
+        store.publish(store.save_draft(self.doc, store.ensure_draft().revision).revision)
+        self.ha.states[heater_eid] = {"state": "off", "attributes": {}}
+        due = {}
+
+        def call(domain, service, eid, *a, **k):
+            if eid == heater_eid:
+                self.ha.states[eid] = on() if service == "turn_on" else {"state": "off", "attributes": {}}
+            return True, None
+
+        def after(eid, turn_on, admin=False):
+            due.clear()
+            if turn_on and not admin:
+                due[eid] = at
+                return at
+            return None
+        self.call.side_effect = call
+        # No broker here: the deadline store is the dict above.
+        for p in (patch("device_control.appliances.after_switch", side_effect=after),
+                  patch("device_control.appliances.pending", side_effect=lambda: dict(due))):
+            p.start()
+            self.addCleanup(p.stop)
+        b = self._phone()
+        self._open_guest(b)
+        wait = WebDriverWait(b, 15)
+        wait.until(lambda x: x.execute_script(self.OUTSIDE_JS))
+        sel = '.dcp-layer .dcp-btn[data-device="%s"]' % heater
+
+        def tap_heater():
+            wait.until(lambda x: x.execute_script("return !!document.querySelector(arguments[0])", sel))
+            time.sleep(0.4)  # the segment's switch has settled
+            r = b.execute_script("return document.querySelector(arguments[0]).getBoundingClientRect().toJSON()",
+                                 sel)
+            b.execute_script(self.CLICK_AT_JS, r["left"] + r["width"] / 2, r["top"] + r["height"] / 2)
+            wait.until(lambda x: x.execute_script(self.PANEL_NAME_JS) == "Deck heaters")
+
+        value = "const v = document.querySelector('.dcp-panel .dcp-panel-value'); return v && v.textContent.trim();"
+        tap_heater()
+        self.assertEqual(b.execute_script(value), "Off")
+        wait.until(lambda x: x.execute_script(
+            "const b = [...document.querySelectorAll('.dcp-panel .dcp-panel-btn')]"
+            ".find(e => e.textContent.trim() === 'Turn on'); if (!b) return false; b.click(); return true;"))
+        wait.until(lambda x: x.execute_script(value) == "On, off at 8:25 PM")
+        self.assertEqual(self.call.call_args.args[:3], ("switch", "turn_on", heater_eid))
+        # Closed and reopened after the next poll: still says when.
+        b.execute_script("document.querySelector('.dcp-stage').click()")
+        wait.until(lambda x: not x.execute_script(self.PANEL_NAME_JS))
+        time.sleep(3)  # act's follow-up poll (2.5 s) has repainted from the server
+        tap_heater()
+        self.assertEqual(b.execute_script(value), "On, off at 8:25 PM")
+        if os.environ.get("DC_SHOTS"):
+            time.sleep(4.5)  # any toast gone
+            self._shots("4_plan_guest_sheet_390x844.png")
 
     # ── #60: a shade's position slider; #61: Mirror ─────────────────────
 

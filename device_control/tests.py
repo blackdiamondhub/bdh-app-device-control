@@ -1444,6 +1444,149 @@ class AssistantHeaterFanToolTests(TestCase):
         self.states[self.HEATERS] = {"state": "off", "attributes": {}}
         self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
 
+    def test_tile_toggle_is_refused_for_the_heaters(self):
+        """#76 review: a toggle can't start or clear the auto-off (its
+        direction isn't known), so the heaters' tile route takes on/off only.
+        Other switches still toggle."""
+        with patch("device_control.views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_action"),
+                                 data=json.dumps({"entity_id": self.HEATERS, "action": "toggle",
+                                                  "type": "switch"}),
+                                 content_type="application/json")
+            self.assertEqual(r.status_code, 400)
+            call.assert_not_called()
+            r = self.client.post(reverse("device_control_action"),
+                                 data=json.dumps({"entity_id": "switch.powder_room_exhaust_fan",
+                                                  "action": "toggle", "type": "switch"}),
+                                 content_type="application/json")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(call.call_args.args[:3], ("switch", "toggle", "switch.powder_room_exhaust_fan"))
+        self.assertEqual(self.pending(), {})
+
+    def test_tile_on_without_a_saved_auto_off_is_turned_off_again(self):
+        """#76 review: if the deadline can't be saved (retried once), a
+        guest's on isn't reported done: the heaters go off again and the
+        tile fails. If even that off fails, the answer says they're on."""
+        from device_control import appliances
+        body = json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"})
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save, \
+                patch("device_control.views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER})
+            self.assertEqual([c.args[:3] for c in call.call_args_list],
+                             [("switch", "turn_on", self.HEATERS), ("switch", "turn_off", self.HEATERS)])
+            self.assertEqual(save.call_count, 2)
+            call.reset_mock()
+            call.side_effect = [(True, None), (False, "boom")]
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(r.json()["error"], appliances.NO_TIMER_STILL_ON)
+        # Voice says so too, and doesn't claim a time.
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.assertFalse(answer["ok"])
+        self.assertIn("Couldn't start the auto-off timer", answer["error"])
+        self.assertEqual(self.switched()[-2:], [("switch", "turn_on", self.HEATERS),
+                                                ("switch", "turn_off", self.HEATERS)])
+
+    def test_auto_off_set_to_0_drops_pending_deadlines(self):
+        """#76 review: deadlines saved before the setting went to 0 aren't
+        shown or enforced, and are cleared."""
+        import datetime as dt
+
+        from bdh_sdk.storage import app_state
+        from device_control import appliances, worker
+        self.tile("on")
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        self.assertEqual(self.tile_states()[self.HEATERS]["off_at"], "9:40 PM")
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 0
+        from bdh_sdk import settings as sdk_settings
+        sdk_settings._store.clear()  # the SDK caches settings for 5 s
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+        self.assertIsNone(app_state("device_control").get(appliances.AUTO_OFF_KEY))
+        self.broker.calls.clear()
+        self.now += dt.timedelta(hours=3)
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self.switched(), [])
+        # Back on: nothing old comes back; a new on is timed again.
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 45
+        sdk_settings._store.clear()
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(self.tile("on").get("off_at"), "11:25 PM")
+
+    def _hold_the_worker_off(self):
+        """Make the worker's due OFF block inside Home Assistant until
+        released; record the order commands complete in."""
+        import threading
+        self.completed = []
+        entered, release = threading.Event(), threading.Event()
+
+        def ha(p):
+            if p["service"] == "turn_off" and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            self.completed.append(p["service"])
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+        return entered, release
+
+    def _race(self, mode):
+        """A worker OFF that's due, overlapped by a voice/screen ON in ``mode``."""
+        import datetime as dt
+        import threading
+        import time
+
+        from device_control import worker
+        self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
+        self.now += dt.timedelta(hours=2)  # due
+        entered, release = self._hold_the_worker_off()
+        out = {}
+        tick = threading.Thread(target=lambda: out.setdefault("tick", worker.tick()))
+        tick.start()
+        self.assertTrue(entered.wait(5))
+        on = threading.Thread(target=lambda: out.setdefault(
+            "on", self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode=mode)))
+        on.start()
+        time.sleep(0.3)  # the ON is waiting for the worker, not racing it
+        release.set()
+        tick.join(5)
+        on.join(5)
+        return out
+
+    def test_worker_off_cannot_erase_a_guests_new_countdown(self):
+        """#76 review: the worker's due OFF and a guest's ON at the same time.
+        The ON goes after the OFF, so the heaters end up on, and its fresh
+        deadline survives the worker's write."""
+        import datetime as dt
+        out = self._race("guest")
+        self.assertEqual(out["tick"], [self.HEATERS])
+        self.assertTrue(out["on"]["ok"], out["on"])
+        self.assertEqual(self.completed, ["turn_off", "turn_on"])
+        self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
+
+    def test_worker_off_cannot_cut_an_admins_on_short(self):
+        out = self._race("admin")
+        self.assertEqual(out["on"], {"ok": True, "result": "The Deck Heaters are on."})
+        self.assertEqual(self.completed, ["turn_off", "turn_on"])
+        self.assertEqual(self.pending(), {})
+
+    def test_worker_clears_only_the_deadline_it_acted_on(self):
+        """Compare-and-clear: a deadline replaced while the OFF was in flight is kept."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        self.tile("on")
+        self.now += dt.timedelta(hours=2)
+        fresh = {}
+
+        def ha(p):
+            fresh["at"] = appliances.schedule_off(self.HEATERS)
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(appliances.pending(), {self.HEATERS: fresh["at"]})
+
     def test_deck_tile_has_the_off_time_line(self):
         """The heaters' tile carries the (hidden until pending) "Off at" line;
         other on/off tiles don't."""

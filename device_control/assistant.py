@@ -513,26 +513,29 @@ def _set_heaters_fans(args, mode):
         if len({d["floor"] for d in lit}) > 1:
             raise ToolError(str(exc)) from None
         items = lit
-    failed = []
+    failed, no_timer = [], []
+    timed, at = [], None
     for d in items:
+        # The same rule as the Deck tab and the floor plan, applied with the
+        # switch as one step (appliances.switch_timed).
         try:
-            ok, err = appliances.switch(d, on)
+            ok, err, when = appliances.switch_timed(
+                d["entity_id"], on, mode == ADMIN, lambda turn_on, d=d: appliances.switch(d, turn_on))
         except HA_ERRORS as exc:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], exc)
             raise ToolError(HEATERS_FANS_DOWN) from None
         if not ok:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], err)
-            failed.append(d)
-    if len(failed) == len(items):
-        raise ToolError(f"Home Assistant couldn't switch {_light_names(items)[0]}.")
-    done = [d for d in items if d not in failed]
-    timed, at = [], None
-    for d in done:
-        # The same rule as the Deck tab and the floor plan.
-        when = appliances.after_switch(d["entity_id"], on, admin=mode == ADMIN)
-        if when is not None:
+            (no_timer if err in (appliances.NO_TIMER, appliances.NO_TIMER_STILL_ON) else failed).append(d)
+        elif when is not None:
             at = when
             timed.append(d)
+    if no_timer and len(no_timer) + len(failed) == len(items):
+        raise ToolError(f"Couldn't start the auto-off timer for {_light_names(no_timer)[0]}. "
+                        "Try again in a minute.")
+    if len(failed) == len(items):
+        raise ToolError(f"Home Assistant couldn't switch {_light_names(items)[0]}.")
+    done = [d for d in items if d not in failed and d not in no_timer]
     named, plural = _light_names(done)
     text = f"{_cap(named)} {'are' if plural else 'is'} {'on' if on else 'off'}."
     if timed:
@@ -545,6 +548,9 @@ def _set_heaters_fans(args, mode):
     if failed:
         named, plural = _light_names(failed)
         text += f" {_cap(named)} didn't respond."
+    if no_timer:
+        named, _ = _light_names(no_timer)
+        text += f" Couldn't start the auto-off timer for {named}."
     return text
 
 
