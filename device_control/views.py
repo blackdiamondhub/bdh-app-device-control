@@ -148,7 +148,7 @@ def device_control_states(request):
         return response
 
     result = {}
-    due = appliances.pending() if any(e in appliances.AUTO_OFF_IDS for e in raw_states) else {}
+    due = appliances.pending_for_display(raw_states)
     for eid, data in raw_states.items():
         attrs = data.get("attributes", {})
         entry = {
@@ -159,6 +159,7 @@ def device_control_states(request):
         off_at = appliances.off_at(eid, data, due)
         if off_at:
             entry["off_at"] = off_at
+            entry["until"] = appliances.until(off_at)
         # Include position for covers
         pos = attrs.get("current_position")
         if pos is not None:
@@ -252,8 +253,12 @@ def device_control_action(request):
         body = {"ok": True, "entity_id": entity_id, "action": action}
         if at is not None:
             body["off_at"] = appliances.clock(at)
+            body["until"] = appliances.until(at)
         return JsonResponse(body)
     else:
         # 500: Home Assistant did its part; the auto-off couldn't be saved.
-        no_timer = error in (appliances.NO_TIMER, appliances.NO_TIMER_STILL_ON)
-        return JsonResponse({"ok": False, "error": error}, status=500 if no_timer else 502)
+        if error in appliances.TIMER_ERRORS:
+            # "on": the device is on after all (the page shows it, and the message).
+            return JsonResponse({"ok": False, "error": error, "on": error in appliances.STILL_ON},
+                                status=500)
+        return JsonResponse({"ok": False, "error": error}, status=502)

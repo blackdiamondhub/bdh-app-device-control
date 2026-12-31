@@ -50,6 +50,8 @@ def writable(entity_id):
 STALE_SAVE = "This plan was changed in another window. Reload to see the latest version."
 STALE_GUEST = "Plan updated, try again"
 ACTION_DEADLINE = 8.0
+#: Turning a heater off again when its auto-off couldn't be saved: a fresh budget.
+UNDO_DEADLINE = 8.0
 FLOOR_OFF_DEADLINE = 15.0
 ENTITY_DOMAINS = ("light", "cover", "fan")
 ENTITY_LIST_CAP = 500
@@ -580,6 +582,7 @@ def _device_state(device, reading, due=None):
     off_at = appliances.off_at(eid, data, due) if due else None
     if off_at:
         out["off_at"] = off_at
+        out["until"] = appliances.until(off_at)
     return out
 
 
@@ -610,8 +613,7 @@ def guest_states(request):
     if reading.all_failed:
         return JsonResponse({"error": "Home Assistant isn't answering", "ha_ok": False},
                             status=502)
-    due = appliances.pending() if any(d["entity_id"] in appliances.AUTO_OFF_IDS
-                                      for d in devices.values()) else {}
+    due = appliances.pending_for_display({d["entity_id"] for d in devices.values()})
     return JsonResponse({"revision": rev, "ha_ok": True,
                          "states": {did: _device_state(d, reading, due)
                                     for did, d in devices.items()}})
@@ -729,19 +731,25 @@ def guest_action(request):
         name = service if eid not in appliances.AUTO_OFF_IDS else ("turn_on" if turn_on else "turn_off")
         return call_service(domain, name, eid, extra_data=extra, deadline=deadline)
 
+    def undo():
+        # Its own budget: the ON, the wait for the lock and the deadline
+        # writes may have used up the action's.
+        return call_service(domain, "turn_off", eid, deadline=time.monotonic() + UNDO_DEADLINE)
+
     try:
         # The same rule as voice and the Deck tab: on by anyone but an admin
         # starts the auto-off countdown; off (or an admin's on) clears it.
-        ok, error, at = appliances.switch_timed(eid, action == "on", is_admin(request), send)
+        ok, error, at = appliances.switch_timed(eid, action == "on", is_admin(request), send, undo)
     except HA_ERRORS as exc:
         ok, error, at = False, str(exc), None
     if not ok:
         logger.warning("Plan action %s on %s failed: %s", action, eid, error)
-        if error in (appliances.NO_TIMER, appliances.NO_TIMER_STILL_ON):
-            return JsonResponse({"ok": False, "error": error}, status=500)
+        if error in appliances.TIMER_ERRORS:
+            return JsonResponse({"ok": False, "error": error, "on": error in appliances.STILL_ON},
+                                status=500)
         return JsonResponse({"ok": False, "error": "Not responding right now"}, status=502)
     if at is not None:
-        return JsonResponse({"ok": True, "off_at": appliances.clock(at)})
+        return JsonResponse({"ok": True, "off_at": appliances.clock(at), "until": appliances.until(at)})
     return JsonResponse({"ok": True})
 
 

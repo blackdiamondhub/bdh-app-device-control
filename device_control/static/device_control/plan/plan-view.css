@@ -203,6 +203,7 @@
 .dcp-sum-dot.on { background: var(--dcp-amber); box-shadow: 0 0 14px rgba(255, 182, 85, .6); }
 .dcp-sum-sub { color: var(--dcp-muted); font-size: 1.05rem; }
 .dcp-sum-warn { color: var(--dcp-amber); font-size: 1rem; }
+.dcp-sum-until { color: var(--dcp-amber); font-size: 1.1rem; font-variant-numeric: tabular-nums; }
 .dcp-floor-off { width: 100%; min-height: 60px; font-size: 1.15rem; }
 .dcp-floor-off:disabled { opacity: .45; cursor: default; }
 .dcp-more {

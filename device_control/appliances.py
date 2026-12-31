@@ -98,13 +98,22 @@ def _now(now=None):
 #: Orders every auto-off device's switching and its deadline as one step:
 #: the screen routes, voice and the worker hold it across the Home Assistant
 #: command and the state write, so a due OFF can't erase a fresh countdown or
-#: cut a new ON short. One server process runs the routes and the worker
+#: cut a new ON short. Every write to the deadlines happens under it; reads
+#: for display don't write. One server process runs the routes and the worker
 #: (worker.should_start), so a process lock covers them all.
 _LOCK = threading.RLock()
 
-#: switch_timed errors: the heater went on but no deadline could be saved.
+#: switch_timed errors. A guest's ON whose deadline couldn't be saved: off again.
 NO_TIMER = "Couldn't start the auto-off timer, so they're off again. Try again in a minute."
-NO_TIMER_STILL_ON = "Couldn't start the auto-off timer. Please turn them off when you're done."
+#: ... and turning it off again failed too: it is on with no timer.
+NO_TIMER_STILL_ON = ("Couldn't start the auto-off timer, so they'll stay on. "
+                     "Please turn them off when you're done.")
+#: An admin's ON whose old (guest) deadline couldn't be cleared.
+OLD_TIMER_KEPT = ("They're on, but an earlier auto-off timer couldn't be cleared, "
+                  "so they may still turn off on it. Try again in a minute.")
+#: Errors after which the device is on.
+STILL_ON = frozenset({NO_TIMER_STILL_ON, OLD_TIMER_KEPT})
+TIMER_ERRORS = STILL_ON | {NO_TIMER}
 
 
 def _stored():
@@ -114,15 +123,25 @@ def _stored():
 
 def pending():
     """entity_id -> aware datetime it goes off. With the setting at 0 nothing
-    is pending: deadlines saved before it was turned off are dropped."""
-    due = _stored()
-    if due and not auto_off_minutes():
-        try:
-            app_state(APP).delete(AUTO_OFF_KEY)
-        except Exception:  # noqa: BLE001 - they're ignored either way
-            logger.warning("Couldn't clear the auto-off deadlines", exc_info=True)
+    is pending. Never writes: deadlines left from before the setting went to 0
+    are cleared by the worker, under the lock (:func:`enforce_auto_off`)."""
+    if not auto_off_minutes():
         return {}
-    return due
+    return _stored()
+
+
+def pending_for_display(entity_ids=None):
+    """:func:`pending` for the status polls and voice's status: {} when
+    ``entity_ids`` has no auto-off device, and {} (no countdown shown) when the
+    deadlines can't be read, so a store problem doesn't take the controls
+    down. The worker and the switch paths use :func:`pending` and see it."""
+    if entity_ids is not None and not any(e in AUTO_OFF_IDS for e in entity_ids):
+        return {}
+    try:
+        return pending()
+    except Exception:  # noqa: BLE001
+        logger.warning("Couldn't read the auto-off deadlines; showing none", exc_info=True)
+        return {}
 
 
 def _save(due):
@@ -134,21 +153,24 @@ def _save(due):
 
 def schedule_off(entity_id, now=None):
     """Turn ``entity_id`` off after the setting's minutes; returns when, or None (no auto-off)."""
-    minutes = auto_off_minutes()
-    if not minutes:
-        cancel_off(entity_id)
-        return None
-    at = _now(now) + dt.timedelta(minutes=minutes)
-    due = pending()
-    due[entity_id] = at
-    _save(due)
-    return at
+    with _LOCK:
+        minutes = auto_off_minutes()
+        if not minutes:
+            cancel_off(entity_id)
+            return None
+        at = _now(now) + dt.timedelta(minutes=minutes)
+        due = _stored()
+        due[entity_id] = at
+        _save(due)
+        return at
 
 
 def cancel_off(entity_id):
-    due = pending()
-    if due.pop(entity_id, None) is not None:
-        _save(due)
+    """Clear ``entity_id``'s deadline, whatever the setting says (raises if the store fails)."""
+    with _LOCK:
+        due = _stored()
+        if due.pop(entity_id, None) is not None:
+            _save(due)
 
 
 def after_switch(entity_id, on, admin):
@@ -166,15 +188,22 @@ def after_switch(entity_id, on, admin):
     return None
 
 
-def switch_timed(entity_id, on, admin, send):
+def switch_timed(entity_id, on, admin, send, undo=None):
     """Switch ``entity_id`` and apply :func:`after_switch` as one step.
 
     ``send(turn_on)`` sends the Home Assistant command and returns
-    ``(ok, error)`` (it may raise ``HA_ERRORS``). Returns ``(ok, error, at)``,
-    ``at`` the off time or None. For an auto-off device this holds the lock
-    the worker holds, so the two can't interleave. A guest's ON is only
-    reported done once its deadline is saved: if that fails it is turned off
-    again and the answer is :data:`NO_TIMER` (or :data:`NO_TIMER_STILL_ON`)."""
+    ``(ok, error)`` (it may raise ``HA_ERRORS``); ``undo()`` turns it off
+    again after a failed ON (default ``send(False)``; give it its own time
+    budget). Returns ``(ok, error, at)``, ``at`` the off time or None. For an
+    auto-off device this holds the lock the worker holds, so the two can't
+    interleave. The deadline write is tried twice. If it still fails:
+
+    - a guest's ON is turned off again: :data:`NO_TIMER`, or
+      :data:`NO_TIMER_STILL_ON` if that fails too;
+    - an admin's ON is on but may still go off on an old deadline:
+      :data:`OLD_TIMER_KEPT`;
+    - an OFF is done (a deadline left behind only turns off what's off).
+    """
     if entity_id not in AUTO_OFF_IDS:
         ok, err = send(on)
         return ok, err, None
@@ -186,16 +215,16 @@ def switch_timed(entity_id, on, admin, send):
             try:
                 return True, None, after_switch(entity_id, on, admin=admin)
             except Exception:  # noqa: BLE001 - the state store, whatever failed
-                if not (on and not admin):
-                    # Off (or an admin's on): nothing to time. A stale deadline
-                    # left behind only ever turns it off.
-                    logger.warning("Couldn't clear the auto-off of %s", entity_id, exc_info=True)
-                    return True, None, None
-                logger.warning("Couldn't save the auto-off of %s (try %d)", entity_id, attempt,
+                logger.warning("Couldn't update the auto-off of %s (try %d)", entity_id, attempt,
                                exc_info=True)
+        if not on:
+            return True, None, None
+        if admin:
+            logger.error("%s is on, but its old auto-off couldn't be cleared", entity_id)
+            return False, OLD_TIMER_KEPT, None
         logger.error("No auto-off saved for %s; turning it off again", entity_id)
         try:
-            back, back_err = send(False)
+            back, back_err = (undo or (lambda: send(False)))()
         except HA_ERRORS as exc:
             back, back_err = False, exc
         if not back:
@@ -218,9 +247,15 @@ def enforce_auto_off(now=None):
 
     Holds :data:`_LOCK` across the OFF and the state write, and clears only
     the deadline it acted on (compare-and-clear), so a countdown restarted
-    meanwhile survives."""
+    meanwhile survives. With the setting at 0 nothing is turned off and any
+    deadlines left are cleared here (raising, to be retried, if that fails)."""
     with _LOCK:
-        due = pending()
+        if not auto_off_minutes():
+            if _stored():
+                app_state(APP).delete(AUTO_OFF_KEY)
+                logger.info("Auto-off is off: cleared the pending deadlines")
+            return []
+        due = _stored()
         if not due:
             return []
         now = _now(now)
@@ -246,6 +281,13 @@ def enforce_auto_off(now=None):
             if cleared:
                 _save(fresh)
         return [eid for eid, _at in done]
+
+
+def until(value):
+    """"On until 8:25 PM": the one wording for a pending auto-off, on every
+    screen (tile, plan, phone panel, titles, toasts). ``value`` is a datetime
+    or a :func:`clock` string."""
+    return f"On until {value if isinstance(value, str) else clock(value)}"
 
 
 def clock(value):

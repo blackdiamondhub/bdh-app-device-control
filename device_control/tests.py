@@ -360,9 +360,10 @@ class DeviceControlShadesSliderTest(StaticLiveServerTestCase):
 
 @tag('selenium')
 class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
-    """#76: the Deck Heaters tile shows "Off at 8:25 PM" while a guest's
+    """#76: the Deck Heaters tile shows "On until 8:25 PM" while a guest's
     auto-off is pending, inside its card, at the wall screen's and a phone's
-    width; the time goes away when the heaters are off."""
+    width; the time goes away when the heaters are off, and the wall tile
+    keeps its size either way."""
 
     HEATERS = "switch.patio_deck_heaters"
 
@@ -404,30 +405,134 @@ class DeckHeaterOffTimeBrowserTest(StaticLiveServerTestCase):
         return WebDriverWait(self.browser, 10).until(
             lambda b: b.find_element(By.ID, "offat-switchpatio_deck_heaters"))
 
+    def shot(self, name, width, height):
+        shots = os.environ.get("DC_SHOTS")
+        if shots:
+            self.browser.save_screenshot(os.path.join(shots, "%s_%dx%d.png" % (name, width, height)))
+
+    def settled(self):
+        """No transition or finite animation still running (layout is final)."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 5).until(lambda x: not x.execute_script(
+            "return document.getAnimations().filter(a => a.playState === 'running'"
+            " && a.effect && a.effect.getComputedTiming().iterations !== Infinity).length"))
+
+    def open_deck_ready(self, width, height):
+        """open_deck, the heaters shown off, and a page that can post. In a
+        fresh test browser (and now and then later) the live test server's
+        page can come up without its session cookie, so every post gets the
+        hub's 403 "csrf": load it again until a harmless post doesn't."""
+        probe = """const done = arguments[0];
+            fetch(ACTION_URL, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF},
+                               body: JSON.stringify({entity_id: 'switch.not_a_device', action: 'on', type: 'switch'})})
+              .then(r => r.text()).then(t => done(t.indexOf('"csrf"') < 0)).catch(() => done(false));"""
+        for _ in range(5):
+            line = self.open_deck(width, height)
+            self.wait_off()
+            if self.browser.execute_async_script(probe):
+                return line
+        self.fail("every post got the hub's csrf 403")
+
+    def wait_off(self):
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(self.browser, 10).until(lambda x: x.execute_script(
+            "return entityStates['%s'] && entityStates['%s'].state === 'off'" % (self.HEATERS, self.HEATERS)))
+
     def test_off_time_on_the_tile(self):
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
-        for width, height in ((1920, 1080), (390, 844)):
+        b = self.browser
+        for width, height in ((1920, 1080), (1280, 800), (390, 844)):
             with self.subTest(width=width):
-                self.ha[self.HEATERS]["state"] = "on"
+                self.ha[self.HEATERS]["state"] = "off"
                 line = self.open_deck(width, height)
-                WebDriverWait(self.browser, 20).until(lambda b: b.find_element(
-                    By.ID, "offat-switchpatio_deck_heaters").is_displayed())
-                line = self.browser.find_element(By.ID, "offat-switchpatio_deck_heaters")
-                self.assertEqual(line.text, "Off at 8:25 PM")
-                card = self.browser.find_element(By.ID, "card-switchpatio_deck_heaters")
+                self.wait_off()
+                card = b.find_element(By.ID, "card-switchpatio_deck_heaters")
+                toggle = card.find_element(By.CSS_SELECTOR, ".dc-toggle")
+                self.settled()
+                off_card, off_toggle = card.rect, toggle.rect
+                self.assertFalse(line.is_displayed())
+                self.shot("5_tile_off", width, height)
+                self.ha[self.HEATERS]["state"] = "on"
+                b.execute_script("fetchStates()")
+                WebDriverWait(b, 10).until(lambda x: line.is_displayed())
+                self.assertEqual(line.text, "On until 8:25 PM")
+                # All of it: not cut off with an ellipsis (the phone row).
+                self.assertLessEqual(b.execute_script("return arguments[0].scrollWidth - arguments[0].clientWidth", line), 0)
+                # At least the name's size.
+                size = "return parseFloat(getComputedStyle(arguments[0]).fontSize)"
+                name = card.find_element(By.CSS_SELECTOR, ".dc-card-name")
+                self.assertGreaterEqual(b.execute_script(size, line), b.execute_script(size, name))
                 c, r = card.rect, line.rect
                 self.assertGreaterEqual(r["x"], c["x"])
                 self.assertLessEqual(r["x"] + r["width"], c["x"] + c["width"] + 1)
                 self.assertLessEqual(r["y"] + r["height"], c["y"] + c["height"] + 1)
-                # The toggle still fits beside/below it.
-                toggle = card.find_element(By.CSS_SELECTOR, ".dc-toggle")
                 t = toggle.rect
                 self.assertLessEqual(t["x"] + t["width"], c["x"] + c["width"] + 1)
-                # Off: the time goes.
+                if width > 600:
+                    # The wall tile doesn't move under the finger: the same
+                    # size, the toggle in the same place, off and on (once
+                    # the on state's transitions have finished).
+                    self.settled()
+                    c, t = card.rect, toggle.rect
+                    self.assertEqual(c["height"], off_card["height"])
+                    self.assertEqual(t["y"], off_toggle["y"])
+                self.shot("5_tile_guest_on", width, height)
+                # Off: the time goes (and the tile keeps its size).
                 self.ha[self.HEATERS]["state"] = "off"
-                self.browser.execute_script("fetchStates()")
-                WebDriverWait(self.browser, 10).until(lambda b: not line.is_displayed())
+                b.execute_script("fetchStates()")
+                WebDriverWait(b, 10).until(lambda x: not line.is_displayed())
+                if width > 600:
+                    self.assertEqual(card.rect["height"], off_card["height"])
+
+    def test_a_timer_error_shows_the_plans_message_on_the_tile(self):
+        """#76 review: a guest's on whose deadline couldn't be saved. The tile
+        shows the plan's message with the name in front, plus the badge, and
+        the state it's in now: off again, or (when that failed too) on, with
+        no time."""
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        from device_control import appliances
+        undo_ok = {"v": True}
+
+        def call(domain, service, eid, extra_data=None):
+            if service == "turn_on":
+                self.ha[self.HEATERS]["state"] = "on"
+                return True, None
+            if undo_ok["v"]:
+                self.ha[self.HEATERS]["state"] = "off"
+                return True, None
+            return False, "boom"
+        for p in (patch("device_control.views.call_service", side_effect=call),
+                  patch("device_control.appliances._save", side_effect=RuntimeError("state store down")),
+                  patch("device_control.views.appliances.pending", return_value={})):
+            p.start()
+            self.addCleanup(p.stop)
+        b = self.browser
+        for undone, error in ((True, appliances.NO_TIMER), (False, appliances.NO_TIMER_STILL_ON)):
+            for width, height in ((1920, 1080), (390, 844)):
+                with self.subTest(undone=undone, width=width):
+                    undo_ok["v"] = undone
+                    self.ha[self.HEATERS]["state"] = "off"
+                    line = self.open_deck_ready(width, height)
+                    b.execute_script("document.getElementById('btn-switchpatio_deck_heaters').click()")
+                    # The hub's toast (bdh.toast; opened on its own, the page's).
+                    toast = WebDriverWait(b, 10).until(lambda x: next(
+                        (e for e in x.find_elements(By.CSS_SELECTOR, ".bdh-toast, #dc-toast.show")
+                         if e.is_displayed() and "auto-off" in e.text), None))
+                    self.assertEqual(toast.text, "Deck Heaters: " + error[0].lower() + error[1:])
+                    card = b.find_element(By.ID, "card-switchpatio_deck_heaters")
+                    self.assertTrue(card.find_elements(By.CSS_SELECTOR, ".dc-fail-badge"))
+                    self.assertEqual(b.find_element(By.ID, "btn-switchpatio_deck_heaters").is_selected(),
+                                     not undone)
+                    self.assertFalse(line.is_displayed())   # no time: there's no timer
+                    t = toast.rect
+                    self.assertGreaterEqual(t["x"], 0)
+                    self.assertLessEqual(t["x"] + t["width"], width)
+                    if not undone:
+                        self.shot("5_tile_error_toast", width, height)
+                    WebDriverWait(b, 15).until(lambda x: not x.execute_script("return toggleCooldowns.size"))
 
 
 class ScenesTests(TestCase):
@@ -1390,6 +1495,8 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(self.pending(), {self.HEATERS: (self.now + dt.timedelta(hours=2)).isoformat()})
         self.states[self.HEATERS] = {"state": "on", "attributes": {}}
         self.assertEqual(self.tile_states()[self.HEATERS]["off_at"], "9:40 PM")
+        # One wording for every screen, from the server (appliances.until).
+        self.assertEqual(self.tile_states()[self.HEATERS]["until"], "On until 9:40 PM")
         self.broker.calls.clear()
         self.now += dt.timedelta(minutes=119)
         self.assertEqual(worker.tick(), [])
@@ -1473,7 +1580,7 @@ class AssistantHeaterFanToolTests(TestCase):
                 patch("device_control.views.call_service", return_value=(True, None)) as call:
             r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
             self.assertEqual(r.status_code, 500)
-            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER})
+            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER, "on": False})
             self.assertEqual([c.args[:3] for c in call.call_args_list],
                              [("switch", "turn_on", self.HEATERS), ("switch", "turn_off", self.HEATERS)])
             self.assertEqual(save.call_count, 2)
@@ -1481,39 +1588,140 @@ class AssistantHeaterFanToolTests(TestCase):
             call.side_effect = [(True, None), (False, "boom")]
             r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
             self.assertEqual(r.status_code, 500)
-            self.assertEqual(r.json()["error"], appliances.NO_TIMER_STILL_ON)
+            self.assertEqual(r.json(), {"ok": False, "error": appliances.NO_TIMER_STILL_ON, "on": True})
         # Voice says so too, and doesn't claim a time.
         with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
             answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"})
-        self.assertFalse(answer["ok"])
-        self.assertIn("Couldn't start the auto-off timer", answer["error"])
+        self.assertEqual(answer, {"ok": False, "error": "I couldn't start the auto-off timer for the Deck Heaters, "
+                                                        "so I turned them off again. Try again in a minute."})
         self.assertEqual(self.switched()[-2:], [("switch", "turn_on", self.HEATERS),
                                                 ("switch", "turn_off", self.HEATERS)])
 
-    def test_auto_off_set_to_0_drops_pending_deadlines(self):
-        """#76 review: deadlines saved before the setting went to 0 aren't
-        shown or enforced, and are cleared."""
+    def test_voice_says_when_heaters_are_left_on_with_no_timer(self):
+        """#76 review: the off after a failed save failed too. Voice tells the
+        guest to turn them off, alone and alongside a fan that worked."""
+        self.broker.on("ha.call_service",
+                       lambda p: [False, "boom"] if p["service"] == "turn_off" else [True, None])
+        warning = ("The Deck Heaters are on, but I couldn't start their auto-off timer. "
+                   "Please turn them off when you're done.")
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}),
+                             {"ok": False, "error": warning})
+            answer = self.call("set_heaters_fans", {"action": "on",
+                                                    "devices": "deck heaters and powder room exhaust fan"})
+        self.assertEqual(answer, {"ok": True, "result": "The Powder Room Exhaust Fan is on. " + warning})
+
+    def test_admin_on_that_cant_clear_a_guest_timer_says_so(self):
+        """#76 review: an admin's on is only reported untimed once the guest's
+        deadline is gone. If it can't be cleared, the tile and voice say the
+        old timer may still turn them off, and the deadline is still there."""
+        from django.contrib.auth import get_user_model
+
+        from device_control import appliances
+        self.tile("on")
+        before = self.pending()
+        self.assertEqual(list(before), [self.HEATERS])
+        self.client.force_login(get_user_model().objects.create_user("tile_admin", password="x", is_staff=True))
+        body = json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"})
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")) as save, \
+                patch("device_control.views.call_service", return_value=(True, None)) as call:
+            r = self.client.post(reverse("device_control_action"), data=body, content_type="application/json")
+            self.assertEqual(save.call_count, 2)  # retried
+        self.client.logout()
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.json(), {"ok": False, "error": appliances.OLD_TIMER_KEPT, "on": True})
+        self.assertEqual([c.args[:3] for c in call.call_args_list], [("switch", "turn_on", self.HEATERS)])
+        self.assertEqual(self.pending(), before)
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            answer = self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin")
+        self.assertEqual(answer, {"ok": False, "error": "The Deck Heaters are on, but an earlier auto-off timer "
+                                                        "couldn't be cleared, so they may still turn off on it."})
+        # The store back: cleared, and said plainly.
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin"),
+                         {"ok": True, "result": "The Deck Heaters are on."})
+        self.assertEqual(self.pending(), {})
+
+    def _set_minutes(self, minutes):
+        from bdh_sdk import settings as sdk_settings
+        self.broker.settings[("device_control", "heater_auto_off_minutes")] = minutes
+        sdk_settings._store.clear()  # the SDK caches settings for 5 s
+
+    def _stored_raw(self):
+        from bdh_sdk.storage import app_state
+        from device_control import appliances
+        return app_state("device_control").get(appliances.AUTO_OFF_KEY)
+
+    def test_polls_at_setting_0_show_no_time_and_write_nothing(self):
+        """#76 review: with the setting at 0 the polls (Deck tab, voice's
+        status) show no countdown and never write: only locked paths clear
+        deadlines, so a poll can't wipe one a guest's on saves meanwhile."""
+        self.tile("on")
+        self.states[self.HEATERS] = {"state": "on", "attributes": {}}
+        saved = self._stored_raw()
+        self.assertTrue(saved)
+        self._set_minutes(0)
+        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
+        self.assertEqual(self.call("list_heaters_fans", {"devices": "deck heaters"})["result"],
+                         "Deck Heaters: on.")
+        self.assertEqual(self._stored_raw(), saved)
+
+    def test_worker_at_setting_0_turns_nothing_off_and_clears_the_deadlines(self):
+        """#76 review: the worker alone (no poll first): a due deadline from
+        before the setting went to 0 doesn't fire, and is cleared under the
+        lock. A failed clear isn't counted: it's retried next tick."""
         import datetime as dt
 
-        from bdh_sdk.storage import app_state
+        from bdh_sdk.storage import app_state as real_state
+        from device_control import worker
+        self.tile("on")
+        self.now += dt.timedelta(hours=3)  # long due
+        self._set_minutes(0)
+        self.broker.calls.clear()
+
+        class Flaky:
+            def __init__(self, app):
+                self.real = real_state(app)
+
+            def get(self, key):
+                return self.real.get(key)
+
+            def delete(self, key):
+                raise RuntimeError("state store down")
+
+        with patch("device_control.appliances.app_state", Flaky), self.assertLogs("device_control", "ERROR"):
+            self.assertEqual(worker.tick(), [])
+        self.assertTrue(self._stored_raw())  # still there: hidden isn't cleared
+        self.assertEqual(worker.tick(), [])
+        self.assertIsNone(self._stored_raw())
+        self.assertEqual(self.switched(), [])
+        # Back on: nothing old comes back; a new on is timed again.
+        self._set_minutes(45)
+        self.assertEqual(self.pending(), {})
+        self.assertEqual(self.tile("on").get("off_at"), "11:25 PM")  # 10:40 PM + 45 min
+
+    def test_a_failed_deadline_read_shows_no_time_but_keeps_the_controls(self):
+        """#76 review: the Deck tab and voice's status poll answer with what
+        HA said and no countdown when the deadlines can't be read; fans never
+        depend on them. The worker and the switch paths still see the failure."""
         from device_control import appliances, worker
         self.tile("on")
         self.states[self.HEATERS] = {"state": "on", "attributes": {}}
-        self.assertEqual(self.tile_states()[self.HEATERS]["off_at"], "9:40 PM")
-        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 0
-        from bdh_sdk import settings as sdk_settings
-        sdk_settings._store.clear()  # the SDK caches settings for 5 s
-        self.assertNotIn("off_at", self.tile_states()[self.HEATERS])
-        self.assertIsNone(app_state("device_control").get(appliances.AUTO_OFF_KEY))
-        self.broker.calls.clear()
-        self.now += dt.timedelta(hours=3)
-        self.assertEqual(worker.tick(), [])
-        self.assertEqual(self.switched(), [])
-        # Back on: nothing old comes back; a new on is timed again.
-        self.broker.settings[("device_control", "heater_auto_off_minutes")] = 45
-        sdk_settings._store.clear()
-        self.assertEqual(self.pending(), {})
-        self.assertEqual(self.tile("on").get("off_at"), "11:25 PM")
+        self.states["switch.powder_room_exhaust_fan"] = {"state": "on", "attributes": {}}
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")):
+            states = self.tile_states()
+            self.assertEqual(states[self.HEATERS]["state"], "on")
+            self.assertNotIn("off_at", states[self.HEATERS])
+            self.assertEqual(states["switch.powder_room_exhaust_fan"]["state"], "on")
+            self.assertEqual(self.call("list_heaters_fans", {"devices": "deck heaters"})["result"],
+                             "Deck Heaters: on.")
+            self.assertEqual(self.call("list_heaters_fans", {"devices": "powder room fan"})["result"],
+                             "Powder Room Exhaust Fan: on.")
+            with self.assertLogs("device_control", "ERROR"):
+                self.assertEqual(worker.tick(), [])
+            r = self.client.post(reverse("device_control_action"),
+                                 data=json.dumps({"entity_id": self.HEATERS, "action": "on", "type": "switch"}),
+                                 content_type="application/json")
+            self.assertEqual(r.json()["error"], appliances.NO_TIMER)
 
     def _hold_the_worker_off(self):
         """Make the worker's due OFF block inside Home Assistant until
@@ -1581,19 +1789,23 @@ class AssistantHeaterFanToolTests(TestCase):
         fresh = {}
 
         def ha(p):
-            fresh["at"] = appliances.schedule_off(self.HEATERS)
+            # Another writer (not through the lock, which would wait for the
+            # worker) replaces the deadline while the OFF is in flight.
+            fresh["at"] = self.now + dt.timedelta(hours=2)
+            appliances._save({self.HEATERS: fresh["at"]})
             return [True, None]
         self.broker.on("ha.call_service", ha)
         self.assertEqual(worker.tick(), [self.HEATERS])
         self.assertEqual(appliances.pending(), {self.HEATERS: fresh["at"]})
 
     def test_deck_tile_has_the_off_time_line(self):
-        """The heaters' tile carries the (hidden until pending) "Off at" line;
-        other on/off tiles don't."""
+        """The heaters' tile carries the (empty until pending) "On until" line;
+        other on/off tiles don't. Its text is the server's (one wording)."""
         html = self.client.get(reverse("device_control")).content.decode()
-        self.assertIn('id="offat-switchpatio_deck_heaters" hidden', html)
+        self.assertIn('class="dc-card-offat is-empty" id="offat-switchpatio_deck_heaters"', html)
         self.assertNotIn('id="offat-switchpowder_room_exhaust_fan"', html)
-        self.assertIn("'Off at ' + info.off_at", html)
+        self.assertIn("info.until", html)
+        self.assertNotIn("Off at", html)
 
     def test_fans(self):
         self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "powder room fan"}),

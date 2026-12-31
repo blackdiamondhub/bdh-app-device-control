@@ -96,10 +96,17 @@
     .dc-card-name { font-size: .92rem; font-weight: 500; line-height: 1.25; color: #e8eef5; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     .dc-card-meta { flex-shrink: 0; padding-top: .1rem; font-size: .74rem; font-weight: 600; letter-spacing: .06em; color: rgba(232,238,245,.45); font-variant-numeric: tabular-nums; }
     .dc-card.is-on .dc-card-meta { color: var(--warm); }
-    /* Deck heaters: "Off at 8:25 PM" under the name while a guest's auto-off is pending */
+    /* Deck heaters: "On until 8:25 PM" under the name while a guest's auto-off is
+       pending. At least the name's size; its line is kept when empty, so the tile
+       (and its toggle) doesn't move when the time comes or goes. */
     .dc-card-title { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
-    .dc-card-offat { font-size: .78rem; font-weight: 600; letter-spacing: .02em; color: var(--warm); font-variant-numeric: tabular-nums; }
-    .dc-card-offat[hidden] { display: none; }
+    .dc-card-offat { font-size: .95rem; font-weight: 600; line-height: 1.25; min-height: 1.25em; color: var(--warm);
+                     font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dc-card-offat.is-empty { visibility: hidden; }
+    .dc-toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(20px); max-width: min(92vw, 640px);
+                background: #1c2940; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 1100; font-size: 1rem;
+                opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; }
+    .dc-toast.show { opacity: 1; transform: translateX(-50%); }
     .dc-card[data-type="cover"].is-on .dc-card-meta { color: var(--accent); }
 
     .dc-actions { display: flex; align-items: center; gap: .5rem; }
@@ -217,6 +224,10 @@
         .dc-card-body:has(> .dc-card-name, > .dc-card-title):not(:has(.dc-powercycle-btn)) { flex-direction: row; align-items: center; gap: .6rem; }
         .dc-card-body:not(:has(.dc-powercycle-btn)) > .dc-card-name,
         .dc-card-body > .dc-card-title { flex: 1; }
+        /* The phone row has room beside the toggle: no reserved line when there's no time. */
+        .dc-card-offat.is-empty { display: none; }
+        /* "On until 8:25 PM" already says on: the row's On label makes room for it. */
+        .dc-card-body:has(.dc-card-offat:not(.is-empty)) .dc-toggle-label { display: none; }
         .dc-toggle::before { content: ''; position: absolute; inset: -6px -4px; }
         .dc-off-btn { width: 44px; height: 44px; }
         .dc-powercycle-btn { min-height: 44px; min-width: 44px; }
@@ -360,7 +371,7 @@
                             {% if dev.auto_off %}
                             <div class="dc-card-title">
                                 <span class="dc-card-name">{{ dev.name }}</span>
-                                <span class="dc-card-offat" id="offat-{{ dev.entity_id|cut:'.' }}" hidden></span>
+                                <span class="dc-card-offat is-empty" id="offat-{{ dev.entity_id|cut:'.' }}"></span>
                             </div>
                             {% else %}
                             <span class="dc-card-name">{{ dev.name }}</span>
@@ -681,12 +692,12 @@
             }
             meta.textContent = txt;
         }
-        // A heater a guest turned on: when its auto-off turns it off again.
+        // A heater a guest turned on: "On until 8:25 PM" (the server's wording).
         const offAt = document.getElementById('offat-' + safeId);
         if (offAt) {
-            const when = (!unavailable && info.state === 'on' && info.off_at) ? 'Off at ' + info.off_at : '';
-            offAt.textContent = when;
-            offAt.hidden = !when;
+            const until = (!unavailable && info.state === 'on' && info.until) || '';
+            offAt.textContent = until;
+            offAt.classList.toggle('is-empty', !until);
         }
         card.querySelectorAll('.dc-brightness-slider, .dc-cover-slider').forEach(paintSlider);
     }
@@ -753,6 +764,7 @@
         const prev = JSON.parse(JSON.stringify(entityStates[entityId]));
         // The server says when (and if) it goes off again; until then, no time.
         delete entityStates[entityId].off_at;
+        delete entityStates[entityId].until;
         if (action === 'on')    entityStates[entityId].state = 'on';
         else if (action === 'off')  entityStates[entityId].state = 'off';
         else if (action === 'open') entityStates[entityId].state = 'open';
@@ -763,6 +775,28 @@
     }
 
     // ── Show failure badge on card, auto-clear after a few seconds ──
+    // "Deck Heaters: couldn't start ...": the same message the plan shows.
+    // The hub draws it (bdh.toast); the SDK's returns false when the page isn't
+    // in the hub, and then the page draws it.
+    function tileToast(entityId, msg) {
+        const card = document.getElementById('card-' + entityId.replace('.', ''));
+        const nameEl = card && card.querySelector('.dc-card-name');
+        const text = (nameEl ? nameEl.textContent.trim() + ': ' + msg.charAt(0).toLowerCase() + msg.slice(1) : msg);
+        if (window.bdh && typeof window.bdh.toast === 'function' && window.bdh.toast(text, 'warning') !== false) return;
+        let t = document.getElementById('dc-toast');
+        if (!t) {
+            t = document.createElement('div');
+            t.id = 'dc-toast';
+            t.className = 'dc-toast';
+            t.setAttribute('role', 'status');
+            document.body.appendChild(t);
+        }
+        t.textContent = text;
+        t.classList.add('show');
+        clearTimeout(t._h);
+        t._h = setTimeout(() => t.classList.remove('show'), 6000);
+    }
+
     function showFailure(entityId) {
         const safeId = entityId.replace('.', '');
         const card = document.getElementById('card-' + safeId);
@@ -898,6 +932,23 @@
         })
         .then(r => r.json())
         .then(data => {
+            if (!data.ok && data.on && data.error) {
+                // On after all, but with no auto-off (or an old one): keep it
+                // shown on; the badge and the message (as the plan says it).
+                if (entityStates[entityId]) {
+                    entityStates[entityId].state = 'on';
+                    delete entityStates[entityId].off_at;
+                    delete entityStates[entityId].until;
+                }
+                updateUI();
+                showFailure(entityId);
+                tileToast(entityId, data.error);
+                setTimeout(() => {
+                    toggleCooldowns.delete(entityId);
+                    fetchStates();
+                }, 3000);
+                return;
+            }
             if (!data.ok) {
                 // Revert to previous state
                 if (prevState) {
@@ -905,11 +956,15 @@
                     updateUI();
                 }
                 showFailure(entityId);
+                // An auto-off error ("on" says which state it's in): the
+                // message too, as the plan says it.
+                if ('on' in data && data.error) tileToast(entityId, data.error);
                 toggleCooldowns.delete(entityId);
                 return;
             }
-            if (data.off_at && entityStates[entityId]) {
+            if (data.until && entityStates[entityId]) {
                 entityStates[entityId].off_at = data.off_at;
+                entityStates[entityId].until = data.until;
                 updateUI();
             }
             // Release cooldown and confirm with a real state fetch after HA processes
