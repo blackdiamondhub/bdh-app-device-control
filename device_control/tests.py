@@ -1846,11 +1846,13 @@ class AssistantHeaterFanToolTests(TestCase):
         that HA takes leaves a cancellation, so the store's old deadline is
         deleted once it answers and never turns off heaters switched on
         later. An admin's ON then isn't reported as exempt while that
-        cancellation can't be written."""
+        cancellation can't be written, and the guest's deadline it couldn't
+        clear stays: once the store answers it's kept and enforced."""
         import datetime as dt
 
         from bdh_sdk.storage import app_state
         from device_control import appliances, worker
+        start = self.now
         old = self.now + dt.timedelta(minutes=30)
         app_state("device_control").set(appliances.AUTO_OFF_KEY, {self.HEATERS: old.isoformat()})
         appliances._reset()  # a fresh process
@@ -1867,13 +1869,22 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(worker.tick(), [])
         self.assertEqual(self.switched(), [])
         # An admin's ON, same start.
+        self.now = start
         app_state("device_control").set(appliances.AUTO_OFF_KEY, {self.HEATERS: old.isoformat()})
         appliances._reset()
         with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")), \
                 self.assertLogs("device_control", "WARNING"):
             ok_, err, _at = appliances.switch_timed(self.HEATERS, True, True, ok)
-        self.assertFalse(ok_)
-        self.assertEqual(appliances.timer_code(err), appliances.OLD_TIMER_KEPT)
+            self.assertFalse(ok_)
+            self.assertEqual(appliances.timer_code(err), appliances.OLD_TIMER_KEPT)
+            worker.tick()  # the saver can't read the store yet
+        self.assertEqual(worker.tick(), [])  # the store answers; not due
+        self.assertEqual(self._stored_raw(), {self.HEATERS: old.isoformat()})
+        self.assertEqual(appliances.pending(), {self.HEATERS: old})
+        self.now = old
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
 
     def test_a_stuck_save_never_holds_up_the_next_due_off(self):
         """#76 review: a deadline in memory only, its save stuck in the store

@@ -322,8 +322,10 @@ class _Change:
     """A change to the deadlines in memory: its generation, the deadlines it
     replaced, and the store's generation if the store held those."""
 
-    def __init__(self, gen, base, base_stored, partial=None):
+    def __init__(self, gen, base, base_stored, partial=None, known=None):
         self.gen, self.base, self.base_stored, self.partial = gen, base, base_stored, partial
+        #: What memory held before (None: nothing known, a fresh process).
+        self.known = known
 
 
 def _change(base, due, cleared=()):
@@ -335,7 +337,7 @@ def _change(base, due, cleared=()):
     written and never comes back."""
     global _gen, _known, _partial
     with _GEN_LOCK:
-        before = _partial
+        before, held = _partial, _known[1]
         if isinstance(base, _Partial):
             changed = {eid for eid in set(base) | set(due) if base.get(eid) != due.get(eid)}
             changed |= {eid for eid in cleared if eid not in due and eid not in (_partial or ())}
@@ -350,7 +352,7 @@ def _change(base, due, cleared=()):
             base_stored = _stored_gen if _stored_gen == _gen else None
         _gen += 1
         _known = (_gen, dict(due))
-        return _Change(_gen, dict(base), base_stored, before)
+        return _Change(_gen, base, base_stored, before, held)
 
 
 def _revert(change):
@@ -361,6 +363,18 @@ def _revert(change):
     with _GEN_LOCK:
         if change is None or _gen != change.gen:
             return False
+        if isinstance(change.base, _Partial):
+            if _writing:
+                return False  # its write is in flight: memory stays with it
+            # Made without a read of the store: back to exactly what memory
+            # knew, unknown included, so the store's deadlines stand (a
+            # failed admin clear never turns an unread timer into none).
+            _gen += 1
+            _known = (_gen, None if change.known is None else dict(change.known))
+            _partial = change.partial
+            if _known[1] is None or _stored_gen == change.gen - 1:
+                _stored_gen = _gen  # nothing of this process's to write
+            return True
         _gen += 1
         _known = (_gen, dict(change.base))
         _partial = change.partial
@@ -390,6 +404,11 @@ def _flush(gen, tries=2):
                     return True
                 latest, due = _known
                 partial = _partial
+                if due is None and partial is None:
+                    # Memory knows nothing (a fresh process, or a change
+                    # undone back to that): the store stays as it is.
+                    _stored_gen = max(_stored_gen, latest)
+                    return True
                 _writing = True
             try:
                 if partial is not None:
@@ -582,7 +601,8 @@ def _merged(changes):
     """``changes`` (one after another, nothing between) as one change, or None."""
     if not changes or changes[-1].gen - changes[0].gen != len(changes) - 1:
         return None
-    return _Change(changes[-1].gen, changes[0].base, changes[0].base_stored)
+    first = changes[0]
+    return _Change(changes[-1].gen, first.base, first.base_stored, first.partial, first.known)
 
 
 def _drop(entity_id, at):

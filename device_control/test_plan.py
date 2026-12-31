@@ -1538,7 +1538,8 @@ class GuestApiTests(PlanTestBase):
             start = time.monotonic()
             r = self.act("heater", "off")
             worker.join(5)
-            appliances._save_in_background().join(5)
+            if appliances._saver is not None:  # the worker's own saver
+                appliances._saver.join(5)
         self.assertEqual(r.json(), {"ok": True})
         self.assertEqual([s for s, _ in reached], ["turn_off"])
         self.assertLess(reached[0][1] - start, 2, "the plan's off waited behind the worker's clear")
@@ -1618,7 +1619,8 @@ class GuestApiTests(PlanTestBase):
             r = self.act("heater", "off")
             worker.join(5)
             switch.join(5)
-            appliances._save_in_background().join(5)
+            if appliances._saver is not None:  # the worker's own saver
+                appliances._saver.join(5)
         self.assertEqual(r.json(), {"ok": True})
         self.assertEqual([s for s, _ in reached], ["turn_off"])
         self.assertLess(reached[0][1] - start, 2, "the plan's off waited behind the first switch's write")
