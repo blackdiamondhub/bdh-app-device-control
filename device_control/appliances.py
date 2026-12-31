@@ -11,6 +11,14 @@ on, by voice, from the Deck tab or from the floor plan, go off again after the
 restarts the countdown; turning them off, or an admin turning them on, clears it.
 The deadline is kept in the app's state, so a restart doesn't lose it, and
 :mod:`device_control.worker` turns the device off when it is due.
+
+The worker's safety net (:func:`_safety_net`) backs that up: every tick, an
+auto-off device Home Assistant reports on, with the setting freshly read and
+not 0, that has no deadline in memory and no admin exemption from this
+process, gets one of now + the setting. So heaters that are on are turned off
+within the setting plus one tick of this process seeing them, even after a
+restart or with the state store down (a deadline lost or never saved). An
+admin's untimed ON is exempt for the life of the process only.
 """
 import datetime as dt
 import logging
@@ -182,6 +190,10 @@ _suspect = None
 SUSPECT_SECONDS = 120
 #: The saver thread (:func:`_save_in_background`), one at a time.
 _saver = None
+#: Devices an admin turned on (untimed) in this process: the safety net
+#: (:func:`_safety_net`) leaves them alone until they're seen off, switched
+#: off, or turned on by a guest. Memory only: a restart ends the exemption.
+_exempt = set()
 #: How long a worker tick waits for its saver before returning (a stuck
 #: write never holds up the next check of the deadlines).
 SAVE_WAIT_SECONDS = 1.0
@@ -500,6 +512,7 @@ def _reset():
     with _GEN_LOCK:
         _gen, _known, _stored_gen, _writing, _partial, _seq = 0, (0, None), 0, False, None, 0
         _suspect, _saver = None, None
+        _exempt.clear()
     _last_minutes = None
 
 
@@ -731,6 +744,11 @@ def switch_timed(entity_id, on, admin, send, undo=None):
                 if timed:
                     _hold(entity_id, minutes, snap)
                 return False, err, None
+            with _GEN_LOCK:  # the safety net's exemption: an admin's ON, until switched again
+                if on and admin:
+                    _exempt.add(entity_id)
+                else:
+                    _exempt.discard(entity_id)
             if on and admin:
                 at, known = None, True  # cleared after the lock (_admin_clear)
             else:
@@ -838,23 +856,22 @@ def enforce_auto_off(now=None):
 def _enforce(now):
     try:
         snap = _snapshot(STATE_READ_SECONDS)
+        due = snap[1]
     except Exception:  # noqa: BLE001 - the state store, whatever failed
-        gen, known = _known
-        if known is None:
-            raise
+        # Enforce what memory knows (nothing, in a fresh process); the
+        # safety net still times heaters that are on.
         logger.warning("Couldn't read the auto-off deadlines; enforcing the last known ones", exc_info=True)
-        snap = (gen, dict(known))
-    due = snap[1]
-    if not due:
-        return []
-    if read_minutes(SETTING_READ_SECONDS) == 0:
-        with _LOCK:  # in memory only: no command, no I/O
-            current = _current(snap)
-            cleared = [eid for eid, at in due.items() if current.get(eid) == at]
-            change = _change(current, {eid: at for eid, at in current.items() if eid not in cleared})
-        if change is not None:
-            # Cleared in memory for good; the saver writes it (and retries).
-            logger.info("Auto-off is off: cleared the pending deadlines (%s)", ", ".join(cleared))
+        snap, due = None, dict(_known[1] or {})
+    minutes = read_minutes(SETTING_READ_SECONDS)
+    if minutes == 0:
+        if due:
+            with _LOCK:  # in memory only: no command, no I/O
+                current = _current(snap)
+                cleared = [eid for eid, at in due.items() if current.get(eid) == at]
+                change = _change(current, {eid: at for eid, at in current.items() if eid not in cleared})
+            if change is not None:
+                # Cleared in memory for good; the saver writes it (and retries).
+                logger.info("Auto-off is off: cleared the pending deadlines (%s)", ", ".join(cleared))
         return []
     now = _now(now)
     done = []
@@ -878,9 +895,47 @@ def _enforce(now):
             current = _current(snap)
             if current.get(eid) == at:
                 _change(current, {e: a for e, a in current.items() if e != eid})
+            with _GEN_LOCK:
+                _exempt.discard(eid)
     # Written after (enforce_auto_off's _flush_unwritten); kept in memory
     # (they're off) until then, and retried every tick.
+    if minutes:
+        _safety_net(minutes, snap, now)
     return done
+
+
+def _safety_net(minutes, snap, now):
+    """After the due OFFs (so it never holds one up): every auto-off device
+    Home Assistant reports on that has no deadline in memory and no admin
+    exemption from this process gets one, now + ``minutes`` (a fresh,
+    non-zero read of the setting). Held in memory and written by the saver
+    (best effort). A device seen off loses its exemption. Skipped for this
+    tick if any command went out while Home Assistant was being read: the
+    next tick looks again."""
+    with _GEN_LOCK:
+        seq = _seq
+    ids = sorted(AUTO_OFF_IDS)
+    try:
+        seen = get_entity_states(ids) or {}
+    except Exception:  # noqa: BLE001 - HA or the hub, whatever failed
+        logger.warning("Couldn't read the auto-off devices' states; no safety net this tick", exc_info=True)
+        return []
+    on = [eid for eid in ids if is_on(seen.get(eid))]
+    off = [eid for eid in ids if eid in seen and not is_on(seen[eid])]
+    with _LOCK:
+        with _GEN_LOCK:
+            if _seq != seq:
+                return []  # switched meanwhile: what was read may be out of date
+            _exempt.difference_update(off)
+            exempt = set(_exempt)
+        current = _current(snap)
+        timed = [eid for eid in on if current.get(eid) is None and eid not in exempt]
+        if not timed:
+            return []
+        at = now + dt.timedelta(minutes=minutes)
+        _change(current, {**current, **{eid: at for eid in timed}})
+    logger.warning("Safety net: %s on with no auto-off; turning off at %s", ", ".join(timed), clock(at))
+    return timed
 
 
 def until(value):
