@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import threading
+from time import monotonic
 
 from . import appliances
 
@@ -50,12 +51,20 @@ def tick(now=None):
         return []
 
 
+def next_wait(started, ended):
+    """Seconds until the next tick: ticks start every :data:`TICK` seconds,
+    however long one took (a slow read never pushes the next due OFF back by
+    its own length); straight away if one took longer."""
+    return max(0.0, TICK - (ended - started))
+
+
 def _loop():
     _wake.wait(FIRST_DELAY)
     while True:
         _wake.clear()
+        started = monotonic()
         tick()
-        _wake.wait(TICK)
+        _wake.wait(next_wait(started, monotonic()))
 
 
 def start():

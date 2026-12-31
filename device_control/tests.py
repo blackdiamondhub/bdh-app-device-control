@@ -1505,7 +1505,10 @@ class AssistantHeaterFanToolTests(TestCase):
             from django.contrib.auth import get_user_model
             user = get_user_model().objects.create_user("tile_admin", password="x", is_staff=True)
             self.client.force_login(user)
-        with patch("device_control.views.call_service", return_value=(True, None)) as call:
+        def taken(domain, service, entity_id, *a, **kw):  # HA's state follows (the worker reads it)
+            self.states[entity_id] = {"state": service[5:], "attributes": {}}
+            return True, None
+        with patch("device_control.views.call_service", side_effect=taken) as call:
             response = self.client.post(reverse("device_control_action"),
                                         data=json.dumps({"entity_id": self.HEATERS, "action": action,
                                                          "type": "switch"}),
@@ -1821,17 +1824,21 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(appliances.pending(), {self.HEATERS: at})
         saving, release = threading.Event(), threading.Event()
 
+        writing = threading.Event()
+
         def stuck(due):
+            writing.set()
             saving.set()
-            release.wait(5)
+            release.wait(60)  # stuck until the test releases it
+            writing.clear()
             raise RuntimeError("state store down")
         self.addCleanup(release.set)
         off_sent, during = threading.Event(), []
 
         def ha(p):
             # Event-based, no wall-clock limit: the OFF must reach HA while
-            # the write is still stuck (it stays stuck until released below).
-            during.append(saving.is_set() and not release.is_set())
+            # the write is still in progress (stuck until released below).
+            during.append(writing.is_set())
             off_sent.set()
             return [True, None]
         self.broker.on("ha.call_service", ha)
@@ -2066,6 +2073,186 @@ class AssistantHeaterFanToolTests(TestCase):
         with self.assertLogs("device_control", "WARNING"):
             self.assertEqual(worker.tick(), [])
         self.assertEqual(appliances._known[1], {self.HEATERS: self.now + dt.timedelta(minutes=45)})
+
+    def _off_missed(self):
+        """HA answers OFF with success but the heaters stay on (a relay missed it)."""
+        def ha(p):
+            if p["service"] == "turn_on":
+                self.states[p["entity_id"]] = {"state": "on", "attributes": {}}
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
+
+    def test_a_due_off_that_ha_acks_but_misses_is_resent_never_retimed(self):
+        """#76 review: HA takes the due OFF (success) but the heaters still
+        read on. The original deadline stays, in memory and the store, and
+        the OFF goes again the next tick; the safety net never gives them a
+        fresh countdown. A read that's missing after the OFF does the same.
+        Once HA reads off, the deadline is cleared."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self._off_missed()
+        self.now = at
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self.states[self.HEATERS]["state"], "on")
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})  # not now + 2 h
+        self.assertEqual(self._stored_raw(), {self.HEATERS: at.isoformat()})
+        # The next read is missing (HA reports nothing): still owed, resent.
+        self.broker.on("ha.get_entity_states", lambda p: {})
+        self.now += dt.timedelta(seconds=30)
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        # HA takes it and reads off: done.
+        self.broker.on("ha.get_entity_states",
+                       lambda p: {eid: dict(self.states[eid], entity_id=eid)
+                                  for eid in p["entity_ids"] if eid in self.states})
+        self.states[self.HEATERS] = {"state": "off", "attributes": {}}
+        self.now += dt.timedelta(seconds=30)
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(appliances.pending(), {})
+        self.assertFalse(self._stored_raw())
+        self.broker.calls.clear()
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self.switched(), [])
+
+    def test_a_shorter_setting_brings_a_running_timer_in(self):
+        """#76 review: a guest's 120-minute timer is running and the setting
+        drops to 15. The next tick brings it in to now + 15, once (it doesn't
+        creep), and the heaters go off then."""
+        import datetime as dt
+
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self.assertEqual(at, self.now + dt.timedelta(hours=2))
+        self._set_minutes(15)
+        limit = self.now + dt.timedelta(minutes=15)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: limit})
+        self.assertEqual(self._stored_raw(), {self.HEATERS: limit.isoformat()})
+        self.now += dt.timedelta(minutes=5)
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: limit})  # not moved on
+        self.now = limit
+        self.assertEqual(worker.tick(), [self.HEATERS])
+
+    def test_a_shorter_setting_bounds_a_stored_timer_after_a_restart(self):
+        """#76 review: a 120-minute timer is saved, the setting is changed to
+        15 and the app restarts with the heaters on, the settings store down
+        at first (the net's default, 120, bounds nothing). The first tick
+        that reads 15 brings the stored timer in to now + 15."""
+        import datetime as dt
+
+        from bdh_sdk import settings as sdk_settings
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        self._set_minutes(15)
+        appliances._reset()  # a restart
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self.broker.on("settings.get", down)
+        sdk_settings._store.clear()
+        self.now += dt.timedelta(minutes=1)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+        self.broker.handlers.pop("settings.get")
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        limit = self.now + dt.timedelta(minutes=15)
+        self.assertEqual(appliances.pending(), {self.HEATERS: limit})
+        self.now = limit
+        self.assertEqual(worker.tick(), [self.HEATERS])
+
+    def test_a_stuck_ha_read_never_holds_up_the_worker(self):
+        """#76 review: the worker's read of HA's states (after the due OFFs) is
+        stuck. The due OFF has gone out, the tick returns without it, and the
+        next tick sends the OFF again (unconfirmed) without starting another
+        read. Event-based: the read stays stuck until the test ends."""
+        import threading
+
+        from device_control import appliances, worker
+        ok = lambda on: (True, None)  # noqa: E731
+        self._heaters_on()
+        _ok, _err, at = appliances.switch_timed(self.HEATERS, True, False, ok)
+        release, reads = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def stuck(p):
+            reads.append(1)
+            release.wait(30)
+            return {}
+        self.broker.on("ha.get_entity_states", stuck)
+        self._off_missed()
+        self.now = at
+        out = []
+        with patch("device_control.appliances.HA_READ_SECONDS", 0.2, create=True), self.assertLogs("device_control", "WARNING"):
+            for _ in range(2):
+                self.broker.calls.clear()
+                t = threading.Thread(target=lambda: out.append(worker.tick()), daemon=True)
+                t.start()
+                t.join(5)
+                self.assertFalse(t.is_alive(), "the tick waited on HA's read")
+                self.assertFalse(release.is_set())
+                self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(out, [[self.HEATERS], [self.HEATERS]])
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(appliances.pending(), {self.HEATERS: at})
+
+    def test_worker_ticks_start_every_tick_however_long_one_takes(self):
+        """#76 review: a slow tick (here 25 s of reads) doesn't push the next
+        one back: the loop waits the rest of TICK, never TICK after it."""
+        from device_control import worker
+        clock, waits = [1000.0], []
+
+        class Stop(Exception):
+            pass
+
+        class Wake:
+            def clear(self):
+                pass
+
+            def wait(self, seconds):
+                waits.append(seconds)
+                clock[0] += seconds
+                if len(waits) == 4:
+                    raise Stop
+
+        def slow_tick():
+            clock[0] += [25, 40, 0][len(waits) - 1]
+        with patch("device_control.worker._wake", Wake()), \
+                patch("device_control.worker.monotonic", side_effect=lambda: clock[0], create=True), \
+                patch("device_control.worker.tick", side_effect=slow_tick), \
+                self.assertRaises(Stop):
+            worker._loop()
+        self.assertEqual(waits, [worker.FIRST_DELAY, 5, 0, worker.TICK])
+
+    def test_an_admins_exemption_survives_an_unavailable_reading(self):
+        """#76 review: an admin's ON, then HA reads the heaters unavailable or
+        unknown (neither went off) and on again: still exempt, no timer.
+        Only a reading of off ends the exemption."""
+        from device_control import appliances, worker
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "deck heaters"}, mode="admin"),
+                         {"ok": True, "result": "The Deck Heaters are on."})
+        for blip in ("unavailable", "unknown"):
+            self.states[self.HEATERS] = {"state": blip, "attributes": {}}
+            self.assertEqual(worker.tick(), [])
+            self._heaters_on()
+            self.assertEqual(worker.tick(), [])
+            self.assertEqual(appliances.pending(), {})
 
     def test_an_admins_exemption_lasts_until_a_restart(self):
         """#76 lead ruling (safety net): an admin's untimed ON is exempt for the

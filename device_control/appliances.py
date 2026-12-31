@@ -12,14 +12,17 @@ restarts the countdown; turning them off, or an admin turning them on, clears it
 The deadline is kept in the app's state, so a restart doesn't lose it, and
 :mod:`device_control.worker` turns the device off when it is due.
 
-The worker's safety net (:func:`_safety_net`) backs that up: every tick, an
+The worker's safety net (:func:`_observe`) backs that up: every tick, an
 auto-off device Home Assistant reports on, with the setting not 0 (the last
 value known while the settings store is down, else the default), that has
 no deadline in memory and no admin exemption from this process, gets one of
 now + the setting. So heaters that are on are turned off within the setting
 plus one tick of this process seeing them, even after a restart or with the
-state store down (a deadline lost or never saved). An
-admin's untimed ON is exempt for the life of the process only.
+state store down (a deadline lost or never saved). A deadline stays until
+Home Assistant reads its device off (its OFF is sent again every tick until
+then), and a shorter setting brings the running ones in to now + the setting.
+An admin's untimed ON is exempt for the life of the process only (a reading
+of off ends it; unavailable or unknown doesn't).
 """
 import datetime as dt
 import logging
@@ -192,7 +195,8 @@ SUSPECT_SECONDS = 120
 #: The saver thread (:func:`_save_in_background`), one at a time.
 _saver = None
 #: Devices an admin turned on (untimed) in this process: the safety net
-#: (:func:`_safety_net`) leaves them alone until they're seen off, switched
+#: (:func:`_observe`) leaves them alone until they read off (not
+#: unavailable or unknown), are switched
 #: off, or turned on by a guest. Memory only: a restart ends the exemption.
 _exempt = set()
 #: How long a worker tick waits for its saver before returning (a stuck
@@ -842,8 +846,11 @@ def enforce_auto_off(now=None):
     Every read happens before :data:`_LOCK` is taken and every write after
     it's released, so a guest's or admin's switch never waits behind one.
     Under the lock, per device, the deadline is compared in memory with the
-    one read (:func:`_current`) before the OFF and cleared after it only if
-    it's still that one, so a countdown restarted or cancelled meanwhile wins.
+    one read (:func:`_current`) before the OFF, so a countdown restarted or
+    cancelled meanwhile wins. A deadline is cleared only once Home Assistant
+    reads the device off (:func:`_observe`, after every due OFF and within
+    :data:`HA_READ_SECONDS`); until then its OFF is sent again every tick.
+    Ticks start every ``worker.TICK`` seconds however long one takes.
     A due OFF never waits on a write: unsaved changes are written by the
     saver thread (:func:`_save_in_background`), which a tick waits on for
     :data:`SAVE_WAIT_SECONDS` at most, so the next tick comes on time even
@@ -876,6 +883,10 @@ def _enforce(now):
         return []
     now = _now(now)
     done = []
+    # The due OFFs first: nothing below (the cap, Home Assistant's states)
+    # ever holds one up. A deadline stays (in memory and the store) after its
+    # OFF until Home Assistant reports the device off (_observe), so a device
+    # still on is sent OFF again every tick, never given a fresh countdown.
     for eid, at in due.items():
         if at > now:
             continue
@@ -893,16 +904,12 @@ def _enforce(now):
                 continue
             logger.info("Auto-off: turned %s off", eid)
             done.append(eid)
-            current = _current(snap)
-            if current.get(eid) == at:
-                _change(current, {e: a for e, a in current.items() if e != eid})
             with _GEN_LOCK:
                 _exempt.discard(eid)
-    # Written after (enforce_auto_off's _flush_unwritten); kept in memory
-    # (they're off) until then, and retried every tick.
     net = _net_minutes(minutes)
     if net:
-        _safety_net(net, snap, now)
+        _cap(net, snap, now)
+    _observe(net, snap, now)
     return done
 
 
@@ -916,24 +923,86 @@ def _net_minutes(fresh):
     return DEFAULT_AUTO_OFF_MINUTES if _last_minutes is None else _last_minutes
 
 
-def _safety_net(minutes, snap, now):
-    """After the due OFFs (so it never holds one up): every auto-off device
-    Home Assistant reports on that has no deadline in memory and no admin
-    exemption from this process gets one, now + ``minutes`` (non-zero; see
-    :func:`_net_minutes`). Held in memory and written by the saver
-    (best effort). A device seen off loses its exemption. Skipped for this
-    tick if any command went out while Home Assistant was being read: the
-    next tick looks again."""
+def _cap(minutes, snap, now):
+    """No auto-off device's deadline is later than now + ``minutes`` (the setting the net uses,
+    :func:`_net_minutes`): a shorter setting bounds the countdowns already
+    running, on the first tick it's known (after a restart too). Only ever
+    brings a deadline in, so it doesn't creep: a capped one is then within
+    the limit. In memory only (the saver writes it)."""
+    limit = now + dt.timedelta(minutes=minutes)
+    with _LOCK:
+        current = _current(snap)
+        capped = [eid for eid, at in current.items() if eid in AUTO_OFF_IDS and at > limit]
+        if not capped:
+            return []
+        _change(current, {**current, **{eid: limit for eid in capped}})
+    logger.warning("Auto-off is now %s min: %s brought in to %s", minutes, ", ".join(capped), clock(limit))
+    return capped
+
+
+#: The total time limit, in seconds, for the worker's read of the auto-off
+#: devices' states (after the due OFFs). Past it the read counts as failed.
+HA_READ_SECONDS = 3.0
+_reader = None
+
+
+def _read_states(ids, seconds=HA_READ_SECONDS):
+    """Home Assistant's states for ``ids`` within ``seconds`` in all, else
+    None. The SDK's batch read has no deadline, so it runs in a thread the
+    worker waits on for ``seconds`` at most; while one is still stuck, no
+    other is started (None)."""
+    global _reader
+    if _reader is not None and _reader.is_alive():
+        logger.warning("The last read of the auto-off devices' states is still waiting; skipped")
+        return None
+    box = {}
+
+    def read():
+        try:
+            box["seen"] = get_entity_states(ids) or {}
+        except Exception as exc:  # noqa: BLE001 - HA or the hub, whatever failed
+            box["error"] = exc
+    _reader = threading.Thread(target=read, name="device-control-ha-read", daemon=True)
+    _reader.start()
+    _reader.join(seconds)
+    if _reader.is_alive():
+        logger.warning("Couldn't read the auto-off devices' states within %.1f s", seconds)
+        return None
+    if "error" in box:
+        logger.warning("Couldn't read the auto-off devices' states (%s)", box["error"])
+        return None
+    return box["seen"]
+
+
+def _is_off(state):
+    """Home Assistant says it's off: "off", not unavailable, unknown or missing."""
+    return bool(state) and state.get("state") == "off"
+
+
+def _observe(minutes, snap, now):
+    """After the due OFFs (so it never holds one up), Home Assistant's states,
+    read within :data:`HA_READ_SECONDS`:
+
+    - a due deadline whose device reads off is done: cleared (the OFF took);
+      one that still reads on (or can't be read) stays, and is sent OFF again
+      next tick;
+    - the safety net, when ``minutes`` isn't 0: every auto-off device that
+      reads on with no deadline in memory and no admin exemption from this
+      process gets one, now + ``minutes`` (:func:`_net_minutes`);
+    - only a device that reads off loses its exemption (not unavailable or
+      unknown: an admin's ON may still be on).
+
+    In memory, written by the saver (best effort). Skipped for this tick if
+    any command went out while Home Assistant was being read: the next tick
+    looks again."""
     with _GEN_LOCK:
         seq = _seq
     ids = sorted(AUTO_OFF_IDS)
-    try:
-        seen = get_entity_states(ids) or {}
-    except Exception:  # noqa: BLE001 - HA or the hub, whatever failed
-        logger.warning("Couldn't read the auto-off devices' states; no safety net this tick", exc_info=True)
+    seen = _read_states(ids)
+    if seen is None:
         return []
     on = [eid for eid in ids if is_on(seen.get(eid))]
-    off = [eid for eid in ids if eid in seen and not is_on(seen[eid])]
+    off = [eid for eid in ids if _is_off(seen.get(eid))]
     with _LOCK:
         with _GEN_LOCK:
             if _seq != seq:
@@ -941,12 +1010,16 @@ def _safety_net(minutes, snap, now):
             _exempt.difference_update(off)
             exempt = set(_exempt)
         current = _current(snap)
-        timed = [eid for eid in on if current.get(eid) is None and eid not in exempt]
-        if not timed:
+        done = [eid for eid in off if eid in current and current[eid] <= now]
+        timed = [] if not minutes else [eid for eid in on if current.get(eid) is None and eid not in exempt]
+        if not done and not timed:
             return []
-        at = now + dt.timedelta(minutes=minutes)
-        _change(current, {**current, **{eid: at for eid in timed}})
-    logger.warning("Safety net: %s on with no auto-off; turning off at %s", ", ".join(timed), clock(at))
+        at = now + dt.timedelta(minutes=minutes or 0)
+        _change(current, {**{e: a for e, a in current.items() if e not in done}, **{eid: at for eid in timed}})
+    if done:
+        logger.info("Auto-off: %s seen off; deadline cleared", ", ".join(done))
+    if timed:
+        logger.warning("Safety net: %s on with no auto-off; turning off at %s", ", ".join(timed), clock(at))
     return timed
 
 
