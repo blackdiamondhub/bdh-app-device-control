@@ -1699,6 +1699,51 @@ class AssistantHeaterFanToolTests(TestCase):
         self.assertEqual(self.pending(), {})
         self.assertEqual(self.tile("on").get("off_at"), "11:25 PM")  # 10:40 PM + 45 min
 
+    def test_a_stale_zero_in_the_settings_cache_doesnt_clear_a_new_timer(self):
+        """#76 review: the timer was off (0) and is back on; a guest's on saved
+        a new deadline. A poll that read 0 before then answers last and puts
+        0 in the SDK's settings cache. The worker asks the store itself before
+        clearing: the new deadline stays, and still turns the heaters off when
+        it's due. If the store can't answer, nothing is cleared."""
+        import datetime as dt
+        import time
+
+        from bdh_sdk import settings as sdk_settings
+        from bdh_sdk.testing import FakeBroker
+        from device_control import worker
+        key = ("device_control", "heater_auto_off_minutes")
+
+        def stale_zero():
+            sdk_settings._store._cache[key] = (time.monotonic(), (True, 0))
+
+        self._set_minutes(0)
+        self._set_minutes(45)
+        self.assertEqual(self.tile("on").get("off_at"), "8:25 PM")
+        saved = self._stored_raw()
+        stale_zero()
+        self.assertEqual(worker.tick(), [])
+        self.assertEqual(self._stored_raw(), saved)
+        # The store can't answer: kept, asked again next tick.
+        stale_zero()
+        real = self.broker.handlers.pop("settings.get", None)
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self.broker.on("settings.get", down)
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(self._stored_raw(), saved)
+        self.broker.handlers.pop("settings.get")
+        if real is not None:
+            self.broker.on("settings.get", real)
+        # Due, with the stale 0 still cached: turned off on time.
+        self.now += dt.timedelta(minutes=46)
+        self.broker.calls.clear()
+        stale_zero()
+        self.assertEqual(worker.tick(), [self.HEATERS])
+        self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+        self.assertIsNone(self._stored_raw())
+
     def test_a_failed_deadline_read_shows_no_time_but_keeps_the_controls(self):
         """#76 review: the Deck tab and voice's status poll answer with what
         HA said and no countdown when the deadlines can't be read; fans never

@@ -93,7 +93,7 @@ which one. The tool descriptions name the devices so the model maps "deck heater
 **Deck heaters auto-off.** When anyone but an admin turns the deck heaters on, by voice, from
 the Deck tab tile or from the floor plan, they are switched off again after **Deck heaters
 auto-off** (`heater_auto_off_minutes`, admin only, default 120, 0 = never). The reply, the tile
-("Off at 8:25 PM", hub time) and the plan's heater state give the time. Turning them on again
+("On until 8:25 PM", hub time), the plan's heater state and the wall plan's summary give the time. Turning them on again
 restarts the countdown. The deadline is kept in the
 app's state (so it survives restarts) and a background worker (`device_control/worker.py`,
 every 30 s; `BDH_DEVICE_CONTROL_WORKER=0` disables it) turns them off when due, retrying while

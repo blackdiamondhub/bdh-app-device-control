@@ -15,8 +15,9 @@ The deadline is kept in the app's state, so a restart doesn't lose it, and
 import datetime as dt
 import logging
 import threading
+import time
 
-from bdh_sdk.settings import app_setting
+from bdh_sdk.settings import SettingsUnavailable, app_setting, strict
 from bdh_sdk.storage import app_state
 
 from .device_config import DECK_DEVICES, FAN_DEVICES
@@ -248,16 +249,22 @@ def enforce_auto_off(now=None):
     Holds :data:`_LOCK` across the OFF and the state write, and clears only
     the deadline it acted on (compare-and-clear), so a countdown restarted
     meanwhile survives. With the setting at 0 nothing is turned off and any
-    deadlines left are cleared here (raising, to be retried, if that fails)."""
+    deadlines left are cleared here (raising, to be retried, if that fails),
+    but only once the store itself says 0 (:func:`_confirmed_minutes`): the
+    settings cache can briefly hold a 0 read before the timer was turned
+    back on, and then the deadlines are enforced as usual."""
     with _LOCK:
-        if not auto_off_minutes():
-            if _stored():
-                app_state(APP).delete(AUTO_OFF_KEY)
-                logger.info("Auto-off is off: cleared the pending deadlines")
-            return []
         due = _stored()
         if not due:
             return []
+        if not auto_off_minutes():
+            minutes = _confirmed_minutes()
+            if minutes is None:
+                return []
+            if not minutes:
+                app_state(APP).delete(AUTO_OFF_KEY)
+                logger.info("Auto-off is off: cleared the pending deadlines")
+                return []
         now = _now(now)
         done = []
         for eid, at in list(due.items()):
@@ -281,6 +288,27 @@ def enforce_auto_off(now=None):
             if cleared:
                 _save(fresh)
         return [eid for eid, _at in done]
+
+
+#: How long the worker waits for the settings store to confirm a 0.
+CONFIRM_SECONDS = 5.0
+
+
+def _confirmed_minutes():
+    """The auto-off minutes as the settings store says now (not the SDK's
+    cache), or None if it can't be read (keep the deadlines, ask again next
+    tick). A poll that read 0 can land in the cache after the timer was
+    turned back on and a guest's ON saved a new deadline; clearing on that
+    would leave the heaters on with no timer."""
+    try:
+        with strict(deadline=time.monotonic() + CONFIRM_SECONDS):
+            minutes = auto_off_minutes()
+    except SettingsUnavailable:
+        logger.warning("Couldn't confirm the auto-off is off; keeping the deadlines", exc_info=True)
+        return None
+    if minutes:
+        logger.info("The auto-off is %d min, not 0 (an old cached value): keeping the deadlines", minutes)
+    return minutes
 
 
 def until(value):
