@@ -1456,6 +1456,7 @@ class GuestApiTests(PlanTestBase):
                 patch("device_control.appliances.call_service",
                       side_effect=lambda *a, **k: worker_sent.append(a[:3]) or (True, None)):
             for n in range(1, 6):
+                appliances._reset()  # a fresh process: the worker reads the store
                 stored[appliances.AUTO_OFF_KEY] = {heater: due.isoformat()}
                 sent.clear()
                 result = []
@@ -1496,6 +1497,7 @@ class GuestApiTests(PlanTestBase):
         stored = {}
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
+        main = threading.current_thread()
 
         class Memory:  # the app's state, usable from the worker's thread
             def __init__(self, app):
@@ -1508,7 +1510,7 @@ class GuestApiTests(PlanTestBase):
                 stored[key] = dict(value)
 
             def delete(self, key):
-                if threading.current_thread() is worker:
+                if threading.current_thread() is not main:  # the worker's saver
                     entered.set()
                     release.wait(10)   # the delete's reply stalls
                 stored.pop(key, None)
@@ -1536,6 +1538,7 @@ class GuestApiTests(PlanTestBase):
             start = time.monotonic()
             r = self.act("heater", "off")
             worker.join(5)
+            appliances._save_in_background().join(5)
         self.assertEqual(r.json(), {"ok": True})
         self.assertEqual([s for s, _ in reached], ["turn_off"])
         self.assertLess(reached[0][1] - start, 2, "the plan's off waited behind the worker's clear")
@@ -1558,6 +1561,7 @@ class GuestApiTests(PlanTestBase):
         stored = {}
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
+        main = threading.current_thread()
 
         class Memory:  # the app's state, usable from the other threads
             def __init__(self, app):
@@ -1570,7 +1574,7 @@ class GuestApiTests(PlanTestBase):
                 stored[key] = dict(value)
 
             def delete(self, key):
-                if threading.current_thread() is worker and not entered.is_set():
+                if threading.current_thread() is not main and not entered.is_set():  # the worker's saver
                     entered.set()
                     release.wait(10)   # the delete's reply stalls
                 stored.pop(key, None)
@@ -1614,6 +1618,7 @@ class GuestApiTests(PlanTestBase):
             r = self.act("heater", "off")
             worker.join(5)
             switch.join(5)
+            appliances._save_in_background().join(5)
         self.assertEqual(r.json(), {"ok": True})
         self.assertEqual([s for s, _ in reached], ["turn_off"])
         self.assertLess(reached[0][1] - start, 2, "the plan's off waited behind the first switch's write")
