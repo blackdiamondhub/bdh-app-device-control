@@ -514,8 +514,8 @@ def _set_heaters_fans(args, mode):
             raise ToolError(str(exc)) from None
         items = lit
     failed, timer = [], {}
-    timed, at = [], None
-    for d in items:
+    timed, at, down = [], None, False
+    for i, d in enumerate(items):
         # The same rule as the Deck tab and the floor plan, applied with the
         # switch as one step (appliances.switch_timed).
         try:
@@ -523,7 +523,11 @@ def _set_heaters_fans(args, mode):
                 d["entity_id"], on, mode == ADMIN, lambda turn_on, d=d: appliances.switch(d, turn_on))
         except HA_ERRORS as exc:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], exc)
-            raise ToolError(HEATERS_FANS_DOWN) from None
+            # Home Assistant or the hub went away part way: what already
+            # happened (a heater left on with no timer) must still be said.
+            failed.extend(items[i:])
+            down = True
+            break
         if not ok:
             logger.warning("%s %s failed: %s", d["entity_id"], args["action"], err)
             if err in appliances.TIMER_ERRORS:
@@ -534,6 +538,8 @@ def _set_heaters_fans(args, mode):
             at = when
             timed.append(d)
     done = [d for d in items if d not in failed and not any(d in ds for ds in timer.values())]
+    if down and not (done or timer):
+        raise ToolError(HEATERS_FANS_DOWN)
     notes = []
     if failed and (done or timer):
         named, plural = _light_names(failed)

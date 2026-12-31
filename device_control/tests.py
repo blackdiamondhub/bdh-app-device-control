@@ -1641,6 +1641,31 @@ class AssistantHeaterFanToolTests(TestCase):
                          {"ok": True, "result": "The Deck Heaters are on."})
         self.assertEqual(self.pending(), {})
 
+    def test_a_fan_that_fails_after_the_heaters_keeps_the_turn_them_off_warning(self):
+        """#76 review: heaters on with no timer (the save and the off again
+        failed), then the fan's call raises (the hub or HA went away). The
+        guest is still told to turn the heaters off. Nothing known (the first
+        call raises) still gets the generic answer."""
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, assistant
+        fan = appliances.resolve("powder room exhaust fan")[0]["entity_id"]
+
+        def call_service(p):
+            if p["entity_id"] == fan:
+                raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+            return [False, "boom"] if p["service"] == "turn_off" else [True, None]
+        self.broker.on("ha.call_service", call_service)
+        with patch("device_control.appliances._save", side_effect=RuntimeError("state store down")):
+            answer = self.call("set_heaters_fans", {"action": "on",
+                                                    "devices": "deck heaters and powder room exhaust fan"})
+        self.assertEqual(answer, {"ok": False, "error": (
+            "The Powder Room Exhaust Fan didn't respond. The Deck Heaters are on, but I couldn't start "
+            "their auto-off timer. Please turn them off when you're done.")})
+        self.assertEqual(self.switched()[:2], [("switch", "turn_on", self.HEATERS),
+                                               ("switch", "turn_off", self.HEATERS)])
+        self.assertEqual(self.call("set_heaters_fans", {"action": "on", "devices": "powder room exhaust fan"}),
+                         {"ok": False, "error": assistant.HEATERS_FANS_DOWN})
+
     def _set_minutes(self, minutes):
         from bdh_sdk import settings as sdk_settings
         self.broker.settings[("device_control", "heater_auto_off_minutes")] = minutes
