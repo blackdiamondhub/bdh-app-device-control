@@ -2040,14 +2040,16 @@ class AssistantHeaterFanToolTests(TestCase):
         fresh = {}
 
         def ha(p):
-            # Another writer (not through the lock, which would wait for the
-            # worker) replaces the deadline while the OFF is in flight.
+            # The deadline is replaced in memory while the OFF is in flight
+            # (a switch would wait for the worker's lock; this doesn't).
             fresh["at"] = self.now + dt.timedelta(hours=2)
-            appliances._save({self.HEATERS: fresh["at"]})
+            appliances._change(appliances._known[1], {self.HEATERS: fresh["at"]})
             return [True, None]
         self.broker.on("ha.call_service", ha)
         self.assertEqual(worker.tick(), [self.HEATERS])
         self.assertEqual(appliances.pending(), {self.HEATERS: fresh["at"]})
+        self.assertTrue(appliances._flush(appliances._gen))  # what a switch does after the lock
+        self.assertEqual(self._stored_raw(), {self.HEATERS: fresh["at"].isoformat()})
 
     def test_deck_tile_has_the_off_time_line(self):
         """The heaters' tile carries the (empty until pending) "On until" line;

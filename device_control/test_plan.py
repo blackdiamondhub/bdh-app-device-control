@@ -1534,6 +1534,85 @@ class GuestApiTests(PlanTestBase):
         self.assertEqual(worker_sent, [])
         self.assertEqual(stored, {})
 
+    def test_a_plan_off_reaches_ha_while_another_switch_waits_on_its_write(self):
+        """#76 review: the state store's writes stall (here behind the worker's
+        clear at setting 0, up to the client's 10 s). A first switch (voice or
+        the Deck tab turning the heaters on) has sent its command and waits
+        for its deadline write; a guest's off from the floor plan right after
+        it still reaches HA within its 8 s, and no timer is left behind."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances
+        heater = "switch.patio_deck_heaters"
+        self.ha.states[heater] = on()
+        stored = {}
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        class Memory:  # the app's state, usable from the other threads
+            def __init__(self, app):
+                pass
+
+            def get(self, key, default=None, deadline=None):
+                return dict(stored[key]) if key in stored else default
+
+            def set(self, key, value):
+                stored[key] = dict(value)
+
+            def delete(self, key):
+                if threading.current_thread() is worker and not entered.is_set():
+                    entered.set()
+                    release.wait(10)   # the delete's reply stalls
+                stored.pop(key, None)
+
+        def minutes():
+            # The worker's fresh read says 0; the setting is back at 120 for
+            # the first switch's.
+            return 0 if threading.current_thread() is worker else 120
+
+        reached = []
+
+        def call(domain, service, eid, extra_data=None, deadline=None):  # the plan's
+            if deadline is not None and time.monotonic() >= deadline:
+                return False, "deadline passed"
+            reached.append((service, time.monotonic()))
+            return True, None
+        self.call.side_effect = call
+        first_sent = threading.Event()
+
+        def first_send(turn_on):
+            first_sent.set()
+            return True, None
+        due = dt.datetime(2026, 11, 27, 21, 40, tzinfo=dt.timezone.utc)
+        stored[appliances.AUTO_OFF_KEY] = {heater: due.isoformat()}
+        worker_sent, result, first = [], [], []
+        with patch("device_control.appliances.app_state", Memory), \
+                patch("device_control.appliances.auto_off_minutes", side_effect=minutes), \
+                patch("device_control.appliances.call_service",
+                      side_effect=lambda *a, **k: worker_sent.append(a[:3]) or (True, None)):
+            worker = threading.Thread(target=lambda: result.append(
+                appliances.enforce_auto_off(due - dt.timedelta(minutes=30))), daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(5))   # the worker is in its slow delete
+            switch = threading.Thread(target=lambda: first.append(
+                appliances.switch_timed(heater, True, False, first_send)), daemon=True)
+            switch.start()
+            self.assertTrue(first_sent.wait(5))
+            time.sleep(0.3)                    # the first switch is on to its write
+            threading.Timer(3, release.set).start()
+            start = time.monotonic()
+            r = self.act("heater", "off")
+            worker.join(5)
+            switch.join(5)
+        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual([s for s, _ in reached], ["turn_off"])
+        self.assertLess(reached[0][1] - start, 2, "the plan's off waited behind the first switch's write")
+        self.assertEqual(first[0][:2], (True, None))
+        self.assertEqual(result, [[]])
+        self.assertEqual(worker_sent, [])
+        self.assertEqual(stored, {})
+
     def test_admin_on_that_cant_clear_a_guest_timer_says_so(self):
         """#76 review: with a guest's deadline stored and the store failing
         its write, an admin's on isn't reported as exempt: the heaters are on

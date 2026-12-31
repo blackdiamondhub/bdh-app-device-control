@@ -135,33 +135,42 @@ def _now(now=None):
 
 #: Orders every auto-off device's switching and its deadline as one step: the
 #: screen routes, voice and the worker hold it across the Home Assistant
-#: command and the deadline's compare-and-set, so a due OFF can't erase a
-#: fresh countdown or cut a new ON short. Nothing else happens under it: the
-#: setting and the deadlines are read (each within a time limit) before it's
-#: taken, and the comparison under it is in memory (:func:`_current`), so a
-#: manual switch never waits behind a read. One server process runs the
-#: routes and the worker (worker.should_start), so a process lock covers them
-#: all, and this process is the deadlines' only writer.
+#: command and the change to the deadlines in memory (:func:`_change`), so a
+#: due OFF can't erase a fresh countdown or cut a new ON short, and commands
+#: reach Home Assistant in the order the deadlines change. Nothing else
+#: happens under it: the setting and the deadlines are read (each within a
+#: time limit) before it's taken, and the deadlines are written to the store
+#: after it's released (:func:`_flush`), so a switch never waits behind a
+#: read or a write. One server process runs the routes and the worker
+#: (worker.should_start), so a process lock covers them all, and this
+#: process is the deadlines' only writer.
 _LOCK = threading.RLock()
 
-#: Makes each deadline compare-and-set (the in-memory comparison and the
-#: store write) one step. Taken inside :data:`_LOCK` by the switch paths
-#: after their Home Assistant command, and alone by the worker's clear when
-#: the setting is 0, which sends no command and so needn't order against
-#: one: a slow write there never holds a manual switch's command back.
-_WRITE_LOCK = threading.RLock()
+#: Orders the store writes (:func:`_flush`). Never taken with :data:`_LOCK`
+#: held, and :data:`_LOCK` is never taken under it.
+_WRITE_LOCK = threading.Lock()
 
-#: Guards the write generation below (taken briefly, never across I/O).
+#: Guards the state below (taken briefly, never across I/O).
 _GEN_LOCK = threading.Lock()
-#: Bumped by every successful deadline write (:func:`_save`).
+#: Bumped by every change to the deadlines (under :data:`_LOCK`).
 _gen = 0
-#: ``(generation, deadlines)``: what the store holds as of that generation,
-#: from the last successful write or a read no write overlapped.
+#: ``(generation, deadlines)``: the deadlines as of that generation, from the
+#: last change or from a read of the store that no change overlapped.
 _known = (0, None)
+#: The generation the store holds. Behind :data:`_gen` while a change is on
+#: its way to the store, or after its write failed: this process knows
+#: better than the store then, and :func:`_snapshot` answers from memory.
+_stored_gen = 0
+#: A store write is in flight (:func:`_flush`).
+_writing = False
 
 
 class DeadlinesUnknown(RuntimeError):
     """Under :data:`_LOCK`, the deadlines couldn't be told without a read."""
+
+
+class DeadlinesNotSaved(RuntimeError):
+    """A change to the deadlines couldn't be written to the store."""
 
 
 #: switch_timed errors. A guest's ON whose deadline couldn't be saved: off again.
@@ -184,21 +193,26 @@ def _stored(seconds=STATE_READ_SECONDS):
 
 
 def _snapshot(seconds=STATE_READ_SECONDS):
-    """``(generation, deadlines)`` read now, outside :data:`_LOCK`; raises if the read fails."""
+    """``(generation, deadlines)`` now, outside :data:`_LOCK`: from memory while
+    a change of this process's isn't in the store, else read from the store
+    within ``seconds`` (raises if that read fails)."""
     global _known
-    gen = _gen
+    with _GEN_LOCK:
+        gen, known, unwritten = _gen, _known[1], _stored_gen != _gen
+    if unwritten and known is not None:
+        return gen, dict(known)
     due = _stored(seconds)
     with _GEN_LOCK:
-        if _gen == gen:
+        if _gen == gen and _stored_gen == gen:
             _known = (gen, dict(due))
     return gen, due
 
 
 def _current(snap):
-    """Under :data:`_WRITE_LOCK`, without I/O: the deadlines now, given ``snap``
-    (:func:`_snapshot`, read before the lock). If something was written since,
-    the last write says what's stored. Raises :class:`DeadlinesUnknown` when
-    the snapshot failed (None) or no write since it is known."""
+    """Under :data:`_LOCK`, without I/O: the deadlines now, given ``snap``
+    (:func:`_snapshot`, read before the lock). If they changed since, memory
+    says what they are. Raises :class:`DeadlinesUnknown` when the snapshot
+    failed (None) or nothing since it is known."""
     if snap is not None:
         gen, due = snap
         if gen == _gen:
@@ -215,6 +229,88 @@ def _try_snapshot(seconds):
     except Exception:  # noqa: BLE001 - the state store, whatever failed
         logger.warning("Couldn't read the auto-off deadlines within %.1f s", seconds, exc_info=True)
         return None
+
+
+class _Change:
+    """A change to the deadlines in memory: its generation, the deadlines it
+    replaced, and the store's generation if the store held those."""
+
+    def __init__(self, gen, base, base_stored):
+        self.gen, self.base, self.base_stored = gen, base, base_stored
+
+
+def _change(base, due):
+    """Under :data:`_LOCK`, without I/O: the deadlines go from ``base``
+    (:func:`_current`) to ``due``. Returns the change for :func:`_flush`, or
+    None if nothing changed."""
+    global _gen, _known
+    if due == base:
+        return None
+    with _GEN_LOCK:
+        base_stored = _stored_gen if _stored_gen == _gen else None
+        _gen += 1
+        _known = (_gen, dict(due))
+        return _Change(_gen, dict(base), base_stored)
+
+
+def _revert(change):
+    """Under :data:`_LOCK`, without I/O: undo ``change``, whose write failed,
+    if nothing has changed since (True). Back to what the store holds, the
+    store counts as up to date again; otherwise the next write takes it there."""
+    global _gen, _known, _stored_gen
+    with _GEN_LOCK:
+        if change is None or _gen != change.gen:
+            return False
+        _gen += 1
+        _known = (_gen, dict(change.base))
+        if change.base_stored is not None and _stored_gen == change.base_stored and not _writing:
+            _stored_gen = _gen
+        return True
+
+
+def _save(due):
+    """Write ``due`` to the store (:func:`_flush` only; never under :data:`_LOCK`)."""
+    if due:
+        app_state(APP).set(AUTO_OFF_KEY, {eid: at.isoformat() for eid, at in due.items()})
+    else:
+        app_state(APP).delete(AUTO_OFF_KEY)
+
+
+def _flush(gen, tries=2):
+    """Outside :data:`_LOCK`: bring the store to generation ``gen`` or later;
+    True once it's there. Writes are ordered (:data:`_WRITE_LOCK`) and each
+    writes the newest deadlines, so a late write never puts older deadlines
+    over newer ones, and a write a later change already made isn't redone."""
+    global _stored_gen, _writing
+    for attempt in range(1, tries + 1):
+        with _WRITE_LOCK:
+            with _GEN_LOCK:
+                if _stored_gen >= gen:
+                    return True
+                latest, due = _known
+                _writing = True
+            try:
+                _save(due)
+                ok = True
+            except Exception:  # noqa: BLE001 - the state store, whatever failed
+                logger.warning("Couldn't save the auto-off deadlines (try %d)", attempt, exc_info=True)
+                ok = False
+            with _GEN_LOCK:
+                _writing = False
+                if ok:
+                    _stored_gen = max(_stored_gen, latest)
+        if ok:
+            return True
+    return False
+
+
+def _flush_unwritten():
+    """The worker's catch-up: write a change whose write failed (or whose
+    revert couldn't be marked written) once the store answers again."""
+    with _GEN_LOCK:
+        gen = _gen if _stored_gen != _gen else None
+    if gen is not None and not _flush(gen, tries=1):
+        logger.warning("The auto-off deadlines still aren't saved; retrying next time")
 
 
 def pending():
@@ -243,48 +339,56 @@ def pending_for_display(entity_ids=None):
         return {}
 
 
-def _save(due):
-    global _gen, _known
-    if due:
-        app_state(APP).set(AUTO_OFF_KEY, {eid: at.isoformat() for eid, at in due.items()})
-    else:
-        app_state(APP).delete(AUTO_OFF_KEY)
-    with _GEN_LOCK:
-        _gen += 1
-        _known = (_gen, dict(due))
-
-
 _READ = object()
+#: Per thread: inside :func:`switch_timed`, the changes it writes once it has
+#: released the lock (None elsewhere: written straight away).
+_local = threading.local()
+
+
+def _commit(change):
+    """Write ``change`` after the lock, or leave it to :func:`switch_timed`.
+    Raises :class:`DeadlinesNotSaved` if the write fails (undone in memory
+    when nothing has changed since)."""
+    if change is None:
+        return
+    later = getattr(_local, "changes", None)
+    if later is not None:
+        later.append(change)
+        return
+    if not _flush(change.gen):
+        with _LOCK:
+            _revert(change)
+        raise DeadlinesNotSaved("the auto-off deadlines couldn't be saved")
 
 
 def schedule_off(entity_id, now=None, minutes=None, snap=_READ):
     """Turn ``entity_id`` off after ``minutes`` (default: the setting); returns
     when, or None (no auto-off: only when the store said 0). The setting and
-    the deadlines (``snap``) are read before the lock unless given."""
+    the deadlines (``snap``) are read before the lock unless given; the
+    deadlines are written after it."""
     if minutes is None:
         minutes = current_minutes()[0]
     if snap is _READ:
         snap = _try_snapshot(SWITCH_READ_SECONDS)
+    if not minutes:
+        cancel_off(entity_id, snap=snap)
+        return None
     with _LOCK:
-        if not minutes:
-            cancel_off(entity_id, snap=snap)
-            return None
         at = _now(now) + dt.timedelta(minutes=minutes)
-        with _WRITE_LOCK:
-            due = _current(snap)
-            due[entity_id] = at
-            _save(due)
-        return at
+        due = _current(snap)
+        change = _change(due, {**due, entity_id: at})
+    _commit(change)
+    return at
 
 
 def cancel_off(entity_id, snap=_READ):
     """Clear ``entity_id``'s deadline, whatever the setting says (raises if the store fails)."""
     if snap is _READ:
         snap = _try_snapshot(SWITCH_READ_SECONDS)
-    with _LOCK, _WRITE_LOCK:
+    with _LOCK:
         due = _current(snap)
-        if due.pop(entity_id, None) is not None:
-            _save(due)
+        change = _change(due, {eid: at for eid, at in due.items() if eid != entity_id})
+    _commit(change)
 
 
 def after_switch(entity_id, on, admin, minutes=None, snap=_READ):
@@ -303,6 +407,22 @@ def after_switch(entity_id, on, admin, minutes=None, snap=_READ):
     return None
 
 
+def _merged(changes):
+    """``changes`` (one after another, nothing between) as one change, or None."""
+    if not changes or changes[-1].gen - changes[0].gen != len(changes) - 1:
+        return None
+    return _Change(changes[-1].gen, changes[0].base, changes[0].base_stored)
+
+
+def _drop(entity_id, at):
+    """Under :data:`_LOCK`, without I/O: remove ``entity_id``'s deadline if it
+    is still ``at``. Returns the change to write, if any."""
+    known = _known[1] or {}
+    if known.get(entity_id) != at:
+        return None
+    return _change(known, {eid: when for eid, when in known.items() if eid != entity_id})
+
+
 def switch_timed(entity_id, on, admin, send, undo=None):
     """Switch ``entity_id`` and apply :func:`after_switch` as one step.
 
@@ -310,8 +430,10 @@ def switch_timed(entity_id, on, admin, send, undo=None):
     ``(ok, error)`` (it may raise ``HA_ERRORS``); ``undo()`` turns it off
     again after a failed ON (default ``send(False)``; give it its own time
     budget). Returns ``(ok, error, at)``, ``at`` the off time or None. For an
-    auto-off device this holds the lock the worker holds, so the two can't
-    interleave. The deadline write is tried twice. If it still fails:
+    auto-off device the command and the change to the deadlines in memory
+    happen under the lock the worker holds, so the two can't interleave; the
+    deadlines are written to the store after it (tried twice), so the next
+    switch never waits for this one's write. If that write fails:
 
     - a guest's ON is turned off again: :data:`NO_TIMER`, or
       :data:`NO_TIMER_STILL_ON` if that fails too;
@@ -322,21 +444,32 @@ def switch_timed(entity_id, on, admin, send, undo=None):
     if entity_id not in AUTO_OFF_IDS:
         ok, err = send(on)
         return ok, err, None
-    # Read before the lock, each within its limit: only the switch and the
-    # deadline's compare-and-set happen under it. A guest's ON without an
+    # Read before the lock, each within its limit. A guest's ON without an
     # answer from the settings store is timed anyway (current_minutes).
     minutes = current_minutes()[0] if on and not admin else None
     snap = _try_snapshot(SWITCH_READ_SECONDS)
-    with _LOCK:
-        ok, err = send(on)
-        if not ok:
-            return False, err, None
-        for attempt in (1, 2):
+    _local.changes = changes = []
+    try:
+        with _LOCK:
+            ok, err = send(on)
+            if not ok:
+                return False, err, None
             try:
-                return True, None, after_switch(entity_id, on, admin=admin, minutes=minutes, snap=snap)
-            except Exception:  # noqa: BLE001 - the state store, whatever failed
-                logger.warning("Couldn't update the auto-off of %s (try %d)", entity_id, attempt,
-                               exc_info=True)
+                at, known = after_switch(entity_id, on, admin=admin, minutes=minutes, snap=snap), True
+            except Exception:  # noqa: BLE001 - the deadlines, whatever failed
+                logger.warning("Couldn't update the auto-off of %s", entity_id, exc_info=True)
+                at, known = None, False
+    finally:
+        _local.changes = None
+    # The lock is released: written now, a slow store holds up only this reply.
+    if known and (not changes or _flush(changes[-1].gen)):
+        return True, None, at
+    change = _merged(changes)
+    with _LOCK:
+        if on and not admin and at is not None and change is not None and _gen != change.gen \
+                and (_known[1] or {}).get(entity_id) != at:
+            return True, None, at  # switched again since: that switch's outcome stands
+        _revert(change)
         if not on:
             return True, None, None
         if admin:
@@ -347,10 +480,13 @@ def switch_timed(entity_id, on, admin, send, undo=None):
             back, back_err = (undo or (lambda: send(False)))()
         except HA_ERRORS as exc:
             back, back_err = False, exc
-        if not back:
-            logger.error("Couldn't turn %s off again (%s): it is on with no auto-off", entity_id, back_err)
-            return False, NO_TIMER_STILL_ON, None
-        return False, NO_TIMER, None
+        dropped = _drop(entity_id, at) if at is not None else None
+    if dropped is not None:
+        _flush(dropped.gen, tries=1)
+    if not back:
+        logger.error("Couldn't turn %s off again (%s): it is on with no auto-off", entity_id, back_err)
+        return False, NO_TIMER_STILL_ON, None
+    return False, NO_TIMER, None
 
 
 def off_at(entity_id, state, due=None):
@@ -371,11 +507,12 @@ def enforce_auto_off(now=None):
     slow or cold settings read still turns the heaters off on time, and so
     does a failed deadline read, from the last deadlines this process knew.
 
-    Every read happens before :data:`_LOCK` is taken, so a guest's or admin's
-    switch never waits behind one. Under the lock, per device, the deadline
-    is compared in memory with the one read (:func:`_current`) before the OFF
-    and cleared after it only if it's still that one, so a countdown
-    restarted or cancelled meanwhile wins."""
+    Every read happens before :data:`_LOCK` is taken and every write after
+    it's released, so a guest's or admin's switch never waits behind one.
+    Under the lock, per device, the deadline is compared in memory with the
+    one read (:func:`_current`) before the OFF and cleared after it only if
+    it's still that one, so a countdown restarted or cancelled meanwhile wins."""
+    _flush_unwritten()
     try:
         snap = _snapshot(STATE_READ_SECONDS)
     except Exception:  # noqa: BLE001 - the state store, whatever failed
@@ -388,23 +525,19 @@ def enforce_auto_off(now=None):
     if not due:
         return []
     if read_minutes(SETTING_READ_SECONDS) == 0:
-        cleared = []
-        # Not under _LOCK: no command is sent, and a slow write here mustn't
-        # hold back a guest's switch (it waits, if at all, only for its own
-        # deadline write, after its command has gone to Home Assistant).
-        with _WRITE_LOCK:
+        with _LOCK:  # in memory only: no command, no I/O
             current = _current(snap)
-            for eid, at in due.items():
-                if current.get(eid) == at:
-                    current.pop(eid)
-                    cleared.append(eid)
-            if cleared:
-                _save(current)
-        if cleared:
+            cleared = [eid for eid, at in due.items() if current.get(eid) == at]
+            change = _change(current, {eid: at for eid, at in current.items() if eid not in cleared})
+        if change is not None:
+            if not _flush(change.gen):
+                with _LOCK:
+                    _revert(change)
+                raise DeadlinesNotSaved("couldn't clear the auto-off deadlines")
             logger.info("Auto-off is off: cleared the pending deadlines (%s)", ", ".join(cleared))
         return []
     now = _now(now)
-    done = []
+    done, changes = [], []
     for eid, at in due.items():
         if at > now:
             continue
@@ -421,11 +554,14 @@ def enforce_auto_off(now=None):
                 continue
             logger.info("Auto-off: turned %s off", eid)
             done.append(eid)
-            with _WRITE_LOCK:
-                current = _current(snap)
-                if current.get(eid) == at:
-                    current.pop(eid)
-                    _save(current)
+            current = _current(snap)
+            if current.get(eid) == at:
+                change = _change(current, {e: a for e, a in current.items() if e != eid})
+                if change is not None:
+                    changes.append(change)
+    if changes and not _flush(changes[-1].gen):
+        # Kept in memory (they're off); the next tick writes it (_flush_unwritten).
+        logger.warning("Couldn't clear the auto-off of %s in the store; will retry", ", ".join(done))
     return done
 
 
