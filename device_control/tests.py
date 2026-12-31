@@ -1825,8 +1825,16 @@ class AssistantHeaterFanToolTests(TestCase):
             saving.set()
             release.wait(5)
             raise RuntimeError("state store down")
-        offs = []
-        self.broker.on("ha.call_service", lambda p: (offs.append(time.monotonic()), [True, None])[1])
+        self.addCleanup(release.set)
+        off_sent, during = threading.Event(), []
+
+        def ha(p):
+            # Event-based, no wall-clock limit: the OFF must reach HA while
+            # the write is still stuck (it stays stuck until released below).
+            during.append(saving.is_set() and not release.is_set())
+            off_sent.set()
+            return [True, None]
+        self.broker.on("ha.call_service", ha)
         self.now = at
         ticked = []
         with patch("device_control.appliances._save", side_effect=stuck), \
@@ -1834,17 +1842,14 @@ class AssistantHeaterFanToolTests(TestCase):
             writer = threading.Thread(target=appliances._flush_unwritten)
             writer.start()
             self.assertTrue(saving.wait(5))
-            start = time.monotonic()
             tick = threading.Thread(target=lambda: ticked.append(worker.tick()))
             tick.start()
-            deadline = time.monotonic() + 2
-            while not offs and time.monotonic() < deadline:
-                time.sleep(0.01)
+            reached = off_sent.wait(5)  # released only after: a tick that waited on the write never gets here
             release.set()
             writer.join(5)
             tick.join(5)
-        self.assertTrue(offs, "the due OFF waited on the write")
-        self.assertLess(offs[0] - start, 0.5)
+        self.assertTrue(reached, "the due OFF waited on the write")
+        self.assertEqual(during, [True])
         self.assertEqual(ticked, [[self.HEATERS]])
 
     def test_an_off_with_its_deadline_unread_cancels_the_stored_one(self):
@@ -2013,6 +2018,54 @@ class AssistantHeaterFanToolTests(TestCase):
             self.assertEqual(worker.tick(), [self.HEATERS])
             self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
             self.assertEqual(worker.tick(), [])
+
+    def test_safety_net_with_every_store_down_from_cold_uses_the_default(self):
+        """#76 lead ruling: the guarantee holds with the stores down. A fresh
+        process that has never read the setting (the settings store down)
+        and can't read or write the deadlines times heaters that are on with
+        the default 120 minutes, and turns them off then."""
+        import datetime as dt
+
+        from bdh_sdk import settings as sdk_settings
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self._set_minutes(45)  # what the store would say, if it answered
+        self._heaters_on()
+        appliances._reset()  # a fresh process
+        self.broker.on("settings.get", down)
+        sdk_settings._store.clear()
+        with patch("device_control.appliances._stored", side_effect=RuntimeError("state store down")), \
+                patch("device_control.appliances._save", side_effect=RuntimeError("state store down")), \
+                self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+            self.now += dt.timedelta(minutes=119)
+            self.assertEqual(worker.tick(), [])
+            self.now += dt.timedelta(minutes=1)
+            self.broker.calls.clear()
+            self.assertEqual(worker.tick(), [self.HEATERS])
+            self.assertEqual(self.switched(), [("switch", "turn_off", self.HEATERS)])
+
+    def test_safety_net_uses_the_last_setting_read_while_the_store_is_down(self):
+        """#76 lead ruling: the settings store goes down after answering 45; the
+        net times heaters that are on with 45, not the default."""
+        import datetime as dt
+
+        from bdh_sdk.testing import FakeBroker
+        from device_control import appliances, worker
+        self._set_minutes(45)
+        appliances._reset()
+        self.assertEqual(worker.tick(), [])  # reads 45; nothing on yet
+
+        def down(p):
+            raise FakeBroker.Error("unavailable", "hub restarting", status=503)
+        self.broker.on("settings.get", down)
+        self._heaters_on()
+        with self.assertLogs("device_control", "WARNING"):
+            self.assertEqual(worker.tick(), [])
+        self.assertEqual(appliances._known[1], {self.HEATERS: self.now + dt.timedelta(minutes=45)})
 
     def test_an_admins_exemption_lasts_until_a_restart(self):
         """#76 lead ruling (safety net): an admin's untimed ON is exempt for the

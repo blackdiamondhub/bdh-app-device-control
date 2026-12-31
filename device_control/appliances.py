@@ -13,11 +13,12 @@ The deadline is kept in the app's state, so a restart doesn't lose it, and
 :mod:`device_control.worker` turns the device off when it is due.
 
 The worker's safety net (:func:`_safety_net`) backs that up: every tick, an
-auto-off device Home Assistant reports on, with the setting freshly read and
-not 0, that has no deadline in memory and no admin exemption from this
-process, gets one of now + the setting. So heaters that are on are turned off
-within the setting plus one tick of this process seeing them, even after a
-restart or with the state store down (a deadline lost or never saved). An
+auto-off device Home Assistant reports on, with the setting not 0 (the last
+value known while the settings store is down, else the default), that has
+no deadline in memory and no admin exemption from this process, gets one of
+now + the setting. So heaters that are on are turned off within the setting
+plus one tick of this process seeing them, even after a restart or with the
+state store down (a deadline lost or never saved). An
 admin's untimed ON is exempt for the life of the process only.
 """
 import datetime as dt
@@ -899,16 +900,27 @@ def _enforce(now):
                 _exempt.discard(eid)
     # Written after (enforce_auto_off's _flush_unwritten); kept in memory
     # (they're off) until then, and retried every tick.
-    if minutes:
-        _safety_net(minutes, snap, now)
+    net = _net_minutes(minutes)
+    if net:
+        _safety_net(net, snap, now)
     return done
+
+
+def _net_minutes(fresh):
+    """The setting the safety net uses: ``fresh`` (this tick's read) if it
+    answered; else the last value the settings store gave this process (0:
+    auto-off disabled, no net); else, never read since startup, the default.
+    So the net still runs while the settings store is down."""
+    if fresh is not None:
+        return fresh
+    return DEFAULT_AUTO_OFF_MINUTES if _last_minutes is None else _last_minutes
 
 
 def _safety_net(minutes, snap, now):
     """After the due OFFs (so it never holds one up): every auto-off device
     Home Assistant reports on that has no deadline in memory and no admin
-    exemption from this process gets one, now + ``minutes`` (a fresh,
-    non-zero read of the setting). Held in memory and written by the saver
+    exemption from this process gets one, now + ``minutes`` (non-zero; see
+    :func:`_net_minutes`). Held in memory and written by the saver
     (best effort). A device seen off loses its exemption. Skipped for this
     tick if any command went out while Home Assistant was being read: the
     next tick looks again."""
