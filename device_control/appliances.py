@@ -144,6 +144,13 @@ def _now(now=None):
 #: all, and this process is the deadlines' only writer.
 _LOCK = threading.RLock()
 
+#: Makes each deadline compare-and-set (the in-memory comparison and the
+#: store write) one step. Taken inside :data:`_LOCK` by the switch paths
+#: after their Home Assistant command, and alone by the worker's clear when
+#: the setting is 0, which sends no command and so needn't order against
+#: one: a slow write there never holds a manual switch's command back.
+_WRITE_LOCK = threading.RLock()
+
 #: Guards the write generation below (taken briefly, never across I/O).
 _GEN_LOCK = threading.Lock()
 #: Bumped by every successful deadline write (:func:`_save`).
@@ -188,7 +195,7 @@ def _snapshot(seconds=STATE_READ_SECONDS):
 
 
 def _current(snap):
-    """Under :data:`_LOCK`, without I/O: the deadlines now, given ``snap``
+    """Under :data:`_WRITE_LOCK`, without I/O: the deadlines now, given ``snap``
     (:func:`_snapshot`, read before the lock). If something was written since,
     the last write says what's stored. Raises :class:`DeadlinesUnknown` when
     the snapshot failed (None) or no write since it is known."""
@@ -263,9 +270,10 @@ def schedule_off(entity_id, now=None, minutes=None, snap=_READ):
             cancel_off(entity_id, snap=snap)
             return None
         at = _now(now) + dt.timedelta(minutes=minutes)
-        due = _current(snap)
-        due[entity_id] = at
-        _save(due)
+        with _WRITE_LOCK:
+            due = _current(snap)
+            due[entity_id] = at
+            _save(due)
         return at
 
 
@@ -273,7 +281,7 @@ def cancel_off(entity_id, snap=_READ):
     """Clear ``entity_id``'s deadline, whatever the setting says (raises if the store fails)."""
     if snap is _READ:
         snap = _try_snapshot(SWITCH_READ_SECONDS)
-    with _LOCK:
+    with _LOCK, _WRITE_LOCK:
         due = _current(snap)
         if due.pop(entity_id, None) is not None:
             _save(due)
@@ -381,7 +389,10 @@ def enforce_auto_off(now=None):
         return []
     if read_minutes(SETTING_READ_SECONDS) == 0:
         cleared = []
-        with _LOCK:
+        # Not under _LOCK: no command is sent, and a slow write here mustn't
+        # hold back a guest's switch (it waits, if at all, only for its own
+        # deadline write, after its command has gone to Home Assistant).
+        with _WRITE_LOCK:
             current = _current(snap)
             for eid, at in due.items():
                 if current.get(eid) == at:
@@ -410,10 +421,11 @@ def enforce_auto_off(now=None):
                 continue
             logger.info("Auto-off: turned %s off", eid)
             done.append(eid)
-            current = _current(snap)
-            if current.get(eid) == at:
-                current.pop(eid)
-                _save(current)
+            with _WRITE_LOCK:
+                current = _current(snap)
+                if current.get(eid) == at:
+                    current.pop(eid)
+                    _save(current)
     return done
 
 

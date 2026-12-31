@@ -1473,6 +1473,67 @@ class GuestApiTests(PlanTestBase):
                     self.assertEqual(stored, {})
         self.assertGreaterEqual(overlapped, 2)  # the deadlines' read and the setting's
 
+    def test_a_plan_off_reaches_ha_during_a_slow_clear_at_setting_0(self):
+        """#76 review: the setting went to 0 with a guest's timer pending, and
+        the worker's clear of it hangs in the state store (up to the client's
+        10 s). A guest's off from the floor plan still reaches HA at once,
+        within its 8 s; the worker sends nothing."""
+        import datetime as dt
+        import threading
+
+        from device_control import appliances
+        heater = "switch.patio_deck_heaters"
+        self.ha.states[heater] = on()
+        stored = {}
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        class Memory:  # the app's state, usable from the worker's thread
+            def __init__(self, app):
+                pass
+
+            def get(self, key, default=None, deadline=None):
+                return dict(stored[key]) if key in stored else default
+
+            def set(self, key, value):
+                stored[key] = dict(value)
+
+            def delete(self, key):
+                if threading.current_thread() is worker:
+                    entered.set()
+                    release.wait(10)   # the delete's reply stalls
+                stored.pop(key, None)
+
+        reached = []
+
+        def call(domain, service, eid, extra_data=None, deadline=None):
+            if deadline is not None and time.monotonic() >= deadline:
+                return False, "deadline passed"
+            reached.append((service, time.monotonic()))
+            return True, None
+        self.call.side_effect = call
+        due = dt.datetime(2026, 11, 27, 21, 40, tzinfo=dt.timezone.utc)
+        stored[appliances.AUTO_OFF_KEY] = {heater: due.isoformat()}
+        worker_sent, result = [], []
+        with patch("device_control.appliances.app_state", Memory), \
+                patch("device_control.appliances.auto_off_minutes", return_value=0), \
+                patch("device_control.appliances.call_service",
+                      side_effect=lambda *a, **k: worker_sent.append(a[:3]) or (True, None)):
+            worker = threading.Thread(target=lambda: result.append(
+                appliances.enforce_auto_off(due - dt.timedelta(minutes=30))), daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(5))   # the worker is in its slow delete
+            threading.Timer(3, release.set).start()
+            start = time.monotonic()
+            r = self.act("heater", "off")
+            worker.join(5)
+        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual([s for s, _ in reached], ["turn_off"])
+        self.assertLess(reached[0][1] - start, 2, "the plan's off waited behind the worker's clear")
+        self.assertEqual(result, [[]])
+        self.assertEqual(worker_sent, [])
+        self.assertEqual(stored, {})
+
     def test_admin_on_that_cant_clear_a_guest_timer_says_so(self):
         """#76 review: with a guest's deadline stored and the store failing
         its write, an admin's on isn't reported as exempt: the heaters are on
