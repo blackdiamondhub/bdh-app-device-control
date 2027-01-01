@@ -402,7 +402,7 @@ TABS = [
     {"key": "garage", "label": "Garage", "icon": "fa-warehouse", "devices": GARAGE_DEVICES},
     {"key": "deck", "label": "Deck", "icon": "fa-grip-lines", "devices": DECK_DEVICES},
     {"key": "tvs", "label": "TVs", "icon": "fa-tv", "devices": TV_DEVICES},
-    {"key": "sonos", "label": "Sonos", "icon": "fa-plug", "devices": SONOS_DEVICES},
+    {"key": "sonos", "label": "Sonos", "icon": "fa-music", "devices": SONOS_DEVICES},
 ]
 
 
