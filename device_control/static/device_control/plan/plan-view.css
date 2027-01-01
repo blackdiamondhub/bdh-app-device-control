@@ -192,6 +192,9 @@
     background: #172238; color: var(--dcp-text); border: 1px solid rgba(200, 215, 240, .3);
     transition: transform .08s;
 }
+/* The press repaints the face: its insides never take the pointer, so the
+   press and the release both land on the button and the click fires. */
+.dcp-cmd-face, .dcp-cmd-face * { pointer-events: none; }
 .dcp-cmd-face svg { flex: none; }
 .dcp-cmd[data-phase] .dcp-cmd-face { color: #fff; }
 .dcp-cmd[data-phase="pressed"] .dcp-cmd-face { background: #1d6fc0; border-color: #1d6fc0; transform: scale(.97); }
