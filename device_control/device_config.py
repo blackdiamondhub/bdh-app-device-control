@@ -88,19 +88,19 @@ SONOS_DEVICES = {
             "entity_id": "switch.pdu_audio_rack_dining_room_sonos",
             "name": "Dining Room Sonos Amp",
             "type": "switch",
-            "icon": "fa-volume-high",
+            "icon": "fa-plug",
         },
         {
             "entity_id": "switch.pdu_audio_rack_basement_master_en_suite",
             "name": "Basement Master En-suite Sonos Amp",
             "type": "switch",
-            "icon": "fa-volume-high",
+            "icon": "fa-plug",
         },
         {
             "entity_id": "switch.pdu_audio_rack_master_en_suite",
             "name": "Master En-suite Sonos Amp",
             "type": "switch",
-            "icon": "fa-volume-high",
+            "icon": "fa-plug",
         },
     ],
     "Exterior": [
@@ -108,19 +108,19 @@ SONOS_DEVICES = {
             "entity_id": "switch.pdu_audio_rack_deck_sonos",
             "name": "Deck Sonos Amp",
             "type": "switch",
-            "icon": "fa-volume-high",
+            "icon": "fa-plug",
         },
         {
             "entity_id": "switch.pdu_audio_rack_outlet_10",
             "name": "Lower Deck Sonos Amp",
             "type": "switch",
-            "icon": "fa-volume-high",
+            "icon": "fa-plug",
         },
         {
             "entity_id": "switch.pdu_audio_rack_outlet_9",
             "name": "Hot Tub Sonos Amp",
             "type": "switch",
-            "icon": "fa-volume-high",
+            "icon": "fa-plug",
         },
     ],
 }
@@ -402,7 +402,7 @@ TABS = [
     {"key": "garage", "label": "Garage", "icon": "fa-warehouse", "devices": GARAGE_DEVICES},
     {"key": "deck", "label": "Deck", "icon": "fa-grip-lines", "devices": DECK_DEVICES},
     {"key": "tvs", "label": "TVs", "icon": "fa-tv", "devices": TV_DEVICES},
-    {"key": "sonos", "label": "Sonos", "icon": "fa-music", "devices": SONOS_DEVICES},
+    {"key": "sonos", "label": "Sonos", "icon": "fa-plug", "devices": SONOS_DEVICES},
 ]
 
 
