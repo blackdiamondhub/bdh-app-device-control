@@ -397,6 +397,8 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         """Refused before anything went to HA (the screen isn't responding):
         red "Not sent" and the toast, no call."""
         self._open()
+        # The app on its own port (no hub around it): the page's own toast.
+        self.browser.execute_script("if (window.bdh) bdh.toast = function () { return false; };")
         self.ha.states[LEFT] = {"state": "unavailable", "attributes": {"supported_features": 11}}
         self._tap(2)
         self.wait_colour(2, "red")
