@@ -165,16 +165,28 @@ function mount(root) {
         if (parent) parent.appendChild(e);
         return e;
     }
+    // The page's own toast (no hub around it) is a polite status region,
+    // mounted empty with the shell so a screen reader is already watching
+    // it when the first message lands.
+    function toastRegion() {
+        var t = document.getElementById('dcp-toast');
+        if (t && root.contains(t)) return t;
+        t = root.appendChild(el('div', 'dcp-toast'));
+        t.id = 'dcp-toast';
+        t.setAttribute('role', 'status');
+        t.setAttribute('aria-live', 'polite');
+        t.setAttribute('aria-atomic', 'true');
+        return t;
+    }
     function toast(msg) {
         if (dead) return;   // the view is gone (Back to editing): no toast in the editor
         // The SDK's bdh.toast returns false when the page isn't in the hub: draw it here then.
         if (!(window.bdh && typeof window.bdh.toast === 'function' && window.bdh.toast(msg) !== false)) {
-            var t = document.getElementById('dcp-toast') || root.appendChild(el('div', 'dcp-toast'));
-            t.id = 'dcp-toast';
-            t.setAttribute('role', 'status');   // read out, like the hub's toasts
-            t.setAttribute('aria-live', 'polite');
-            t.setAttribute('aria-atomic', 'true');
-            t.textContent = msg;
+            var t = toastRegion();
+            // Emptied, then filled a beat later: the same words again are read again.
+            t.textContent = '';
+            clearTimeout(t._f);
+            t._f = setTimeout(function () { t.textContent = msg; }, 60);
             t.classList.add('show');
             clearTimeout(t._h);
             t._h = setTimeout(function () { t.classList.remove('show'); }, 3500);
@@ -338,6 +350,9 @@ function mount(root) {
         ui.side.appendChild(ui.legend);
         root.appendChild(ui.cell);
         root.appendChild(ui.side);
+        // Both status regions exist, empty, before any command is sent.
+        toastRegion();
+        liveRegion();
 
         ui.stage.addEventListener('click', function (e) {
             if (e.target.closest && e.target.closest('.dcp-btn, .dcp-panel, .dcp-back')) return;
@@ -1535,17 +1550,21 @@ function mount(root) {
 
     // A screen reader's "Sent": one polite status line, kept on the page and
     // off the screen. Cleared first, so the same words are read again.
-    var live = null;
-    function announce(msg) {
-        if (!live || !live.isConnected) {
+    var live;   // (no "= null": buildShell may have made it already)
+    function liveRegion() {
+        if (!live || !root.contains(live)) {
             live = el('div', 'dcp-sr');
             live.setAttribute('role', 'status');
             live.setAttribute('aria-live', 'polite');
             live.setAttribute('aria-atomic', 'true');
             root.appendChild(live);
         }
-        live.textContent = '';
-        setTimeout(function () { if (live) live.textContent = msg; }, 60);
+        return live;
+    }
+    function announce(msg) {
+        var l = liveRegion();
+        l.textContent = '';
+        setTimeout(function () { l.textContent = msg; }, 60);
     }
 
     function settle(d, c, phase) {

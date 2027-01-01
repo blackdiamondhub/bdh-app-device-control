@@ -55,7 +55,7 @@ TOASTS_JS = """
       bdh.toast.__rec = true;
     }
     new MutationObserver(() => { const t = document.getElementById('dcp-toast');
-        if (t && t.classList.contains('show') && __toasts[__toasts.length - 1] !== t.textContent)
+        if (t && t.textContent && t.classList.contains('show') && __toasts[__toasts.length - 1] !== t.textContent)
           __toasts.push(t.textContent); })
       .observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});"""
 
@@ -412,6 +412,36 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(t, ["status", "polite"])
         time.sleep(0.3)
         self.assertEqual(self._said(), [])
+
+    def test_errors_are_read_from_one_status_region_mounted_before_any_command(self):
+        """The app on its own port: its toast is a polite status region
+        that is on the page, empty, before any press (a region created and
+        filled at once can go unread). The first "Not sent" and the same
+        one again each reach it once, and nothing else reads them out."""
+        b = self._open()
+        b.execute_script("if (window.bdh) bdh.toast = function () { return false; };")
+        region = b.execute_script("""
+            const t = document.getElementById('dcp-toast');
+            if (!t) return null;
+            window.__region = t; window.__heard = [];
+            new MutationObserver(() => { if (t.textContent) __heard.push(t.textContent); })
+              .observe(t, {childList: true, characterData: true, subtree: true});
+            return [t.getAttribute('role'), t.getAttribute('aria-live'), t.textContent,
+                    document.querySelectorAll('#dcp-toast').length];""")
+        self.assertEqual(region, ["status", "polite", "", 1])
+        self.ha.states[LEFT] = {"state": "unavailable", "attributes": {"supported_features": 11}}
+        msg = "Not sent: %s. Try again." % NAME
+        from selenium.webdriver.support.ui import WebDriverWait
+        for n in (1, 2):
+            self._tap(2)
+            self.wait_colour(2, "red")
+            WebDriverWait(b, 3).until(lambda x: len(x.execute_script("return __heard")) >= n)
+            time.sleep(0.3)
+            self.assertEqual(b.execute_script("return __heard"), [msg] * n)
+            self.assertTrue(b.execute_script(
+                "return document.getElementById('dcp-toast') === __region && document.querySelectorAll('#dcp-toast').length === 1"))
+            self.assertEqual(self._said(), [])
+        self.assertEqual(self.calls, [])
 
     def test_an_error_after_sending_is_amber_and_not_retried(self):
         """HA got the call and then failed (the hub's 502): it may have
