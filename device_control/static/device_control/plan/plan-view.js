@@ -123,6 +123,25 @@ function mount(root) {
     var group = 'indoor';     // 'indoor' | 'outside'
     var floorId = null;
     var busy = {};            // device_id -> until (ms), skip poll overwrite
+    var busyOwner = {};       // device_id -> the cover press token that set busy (else absent)
+    // Cover Up / Stop / Down (#80). A committed press per device, kept apart
+    // from the HA readings so a redraw draws the button the same way:
+    // {token, action, phase: 'pressed' | 'sent' | 'notsent' | 'unconfirmed'}.
+    var presses = {};
+    var pressSeq = 0;
+    // A press still under the finger or key (not yet a click): the panel
+    // isn't rebuilt until it ends, so the button that gets the click is the
+    // one that got the press. {id, action, btn, pointerId}
+    var gesture = null;
+    var panelStale = false;   // a repaint was held back by the gesture
+    var PRESS_MS = (function () {
+        var o = { sent: 1500, result: 3000, no_reply: 8000 };
+        try {
+            var c = JSON.parse(root.dataset.pressMs || '{}');
+            for (var k in c) if (typeof c[k] === 'number') o[k] = c[k];
+        } catch (e) { /* defaults */ }
+        return o;
+    })();
     var pollTimer = null;
     var openPanel = null;     // {device, el}
     var view = null;          // {minX, minY, w, h} in plan units: what the stage shows
@@ -160,12 +179,13 @@ function mount(root) {
         // renders the token (like legacy Controls and the editor).
         return root.dataset.csrf || '';
     }
-    function post(url, body) {
+    function post(url, body, signal) {
         if (PREVIEW) body.preview = true;
         return fetch(url, {
             method: 'POST', credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify(body)
+            body: JSON.stringify(body),
+            signal: signal
         }).then(function (r) {
             return r.json().catch(function () { return {}; }).then(function (j) {
                 j._status = r.status;
@@ -1068,7 +1088,13 @@ function mount(root) {
         // drop the track holding the pointer, and the drag would end with no
         // command. The panel is rebuilt when the finger lifts (act repaints).
         // A rebuilt panel is placed (and its slider fitted) again.
-        if (openPanel && !(held && openPanel.el.contains(held))) { fillPanel(); placePanel(); }
+        // Nor while a cover button is under a finger or key: the click must
+        // land on the button that was pressed. Only its value line follows.
+        if (openPanel && gesture) {
+            panelStale = true;
+            var v = openPanel.el.querySelector('.dcp-panel-value');
+            if (v && openPanel.device.kind === 'shade') v.textContent = stateText(openPanel.device);
+        } else if (openPanel && !(held && openPanel.el.contains(held))) { fillPanel(); placePanel(); }
     }
     var held = null;          // the panel slider being dragged, if any
 
@@ -1115,7 +1141,10 @@ function mount(root) {
 
     function fillPanel() {
         var d = openPanel.device, p = openPanel.el, s = states[d.id] || {};
+        // A rebuilt panel keeps the keyboard where it was (the same action's button).
+        var f = document.activeElement, focusAction = f && p.contains(f) && f.dataset ? f.dataset.action : null;
         p.textContent = '';
+        p.classList.toggle('dcp-panel-cover', d.kind === 'shade');
         p.appendChild(el('span', 'dcp-panel-arrow'));
         p.appendChild(el('div', 'dcp-panel-name', d.label));
         if (d.kind === 'shade') {
@@ -1128,10 +1157,9 @@ function mount(root) {
                     top: 'Fully open', bottom: 'Closed' });
             }
             [['Up', 'open'], ['Stop', 'stop'], ['Down', 'close']].forEach(function (x) {
-                var b = el('button', 'dcp-panel-btn', x[0]);
-                b.type = 'button';
-                b.addEventListener('click', function () { act(d, x[1], null); });
+                var b = coverButton(d, x[0], x[1]);
                 p.appendChild(b);
+                if (focusAction === x[1]) b.focus();
             });
             return;
         }
@@ -1204,6 +1232,7 @@ function mount(root) {
             held = track;
             track.setPointerCapture(ev.pointerId);
             busy[d.id] = Date.now() + 60000;
+            delete busyOwner[d.id];   // the drag's hold: no cover button callback clears it
             last = valueAt(ev);
             show(last);
         });
@@ -1310,10 +1339,195 @@ function mount(root) {
 
     function closePanel() {
         held = null;
+        gesture = null;
+        panelStale = false;
         if (!openPanel) return;
         openPanel.anchor.classList.remove('selected');
         openPanel.el.remove();
         openPanel = null;
+    }
+
+    // ── cover Up / Stop / Down: every press answers (#80) ──────────────
+    //
+    // The pressed button fills blue at once and stays blue until the hub
+    // answers, then shows green "Sent" (HA took the command; these screens
+    // can't say whether they moved), red "Not sent" (refused before
+    // anything was sent) or amber "Not confirmed" (no answer in time, or an
+    // answer that doesn't say: HA may have got it). The look lives in
+    // `presses`, not on the element, so a redraw draws it again. Stop and
+    // the other button stay live, and the latest press owns the feedback.
+
+    var PRESS_LOOK = {
+        sent: { text: 'Sent', d: 'M5 12.5l4.5 4.5L19 7.5' },
+        notsent: { text: 'Not sent', d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' },
+        unconfirmed: { text: 'Not confirmed', d: 'M12 5v9M12 18.6v.4' }
+    };
+
+    function inFlight(id, action) {
+        var c = presses[id];
+        return !!c && c.phase === 'pressed' && c.action === action;
+    }
+
+    function coverButton(d, label, action) {
+        var b = el('button', 'dcp-panel-btn dcp-cmd');
+        b.type = 'button';
+        b.dataset.action = action;
+        // The name stays "Up" / "Stop" / "Down" whatever the face says.
+        b.setAttribute('aria-label', label);
+        b._label = label;
+        b.appendChild(el('span', 'dcp-cmd-face'));
+        paintCover(b, d.id);
+        wireCover(b, d, action);
+        return b;
+    }
+
+    function paintCover(b, id) {
+        var action = b.dataset.action, c = presses[id];
+        var phase = c && c.action === action ? c.phase : '';
+        if (gesture && gesture.btn === b) phase = 'pressed';
+        var face = b.firstChild, look = PRESS_LOOK[phase];
+        face.textContent = '';
+        if (look) {
+            var ic = svg('svg', { viewBox: '0 0 24 24', width: 18, height: 18, 'aria-hidden': 'true',
+                fill: 'none', stroke: '#fff', 'stroke-width': 3, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, face);
+            svg('path', { d: look.d }, ic);
+            face.appendChild(el('span', '', look.text));
+        } else face.appendChild(el('span', '', b._label));
+        if (phase) b.dataset.phase = phase; else delete b.dataset.phase;
+        b.setAttribute('aria-busy', phase === 'pressed' ? 'true' : 'false');
+    }
+
+    // A press that never became a click (cancelled, released off the
+    // button, Space abandoned by Tab or Escape): nothing is sent, the
+    // button draws its committed look again and the held redraw runs.
+    function endGesture() {
+        var g = gesture;
+        gesture = null;
+        if (!g) return;
+        if (panelStale && openPanel) { panelStale = false; fillPanel(); placePanel(); }
+        else if (g.btn.isConnected) paintCover(g.btn, g.id);
+    }
+
+    function wireCover(b, d, action) {
+        function start(pointerId) {
+            if (inFlight(d.id, action)) return;   // already blue: a repeat does nothing
+            if (gesture && gesture.btn !== b) endGesture();
+            gesture = { id: d.id, action: action, btn: b, pointerId: pointerId };
+            paintCover(b, d.id);
+        }
+        b.addEventListener('pointerdown', function (ev) {
+            if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+            b._reject = null;
+            start(ev.pointerId);
+        });
+        b.addEventListener('keydown', function (ev) {
+            if ((ev.key === 'Enter' || ev.key === ' ') && !ev.repeat) start(null);
+        });
+        b.addEventListener('blur', function () {
+            // Space held, then Tab away: the browser sends no click.
+            if (gesture && gesture.btn === b && gesture.pointerId == null) endGesture();
+        });
+        b.addEventListener('click', function (ev) {
+            if (b._reject != null && ev.pointerId === b._reject) { b._reject = null; return; }
+            var mine = gesture && gesture.btn === b;
+            if (gesture && !mine) endGesture();
+            gesture = null;
+            if (inFlight(d.id, action)) {
+                if (panelStale && openPanel) { panelStale = false; fillPanel(); placePanel(); }
+                return;
+            }
+            pressCover(d, action);
+        });
+    }
+
+    // A press's pointer lifting anywhere (a mouse lifts wherever it is; a
+    // touch is captured by the button). Off the button it is no press: the
+    // redraw lock goes, and a click that pointer still makes is refused.
+    function onPointerEnd(ev) {
+        var g = gesture;
+        if (!g || g.pointerId == null || g.pointerId !== ev.pointerId) return;
+        var b = g.btn, r = b.getBoundingClientRect();
+        var off = ev.type === 'pointercancel' || ev.clientX < r.left || ev.clientX > r.right ||
+            ev.clientY < r.top || ev.clientY > r.bottom;
+        if (!off) return;   // the click follows and commits it
+        b._reject = ev.pointerId;
+        setTimeout(function () { if (b._reject === ev.pointerId) b._reject = null; }, 0);
+        endGesture();
+    }
+
+    function pressCover(d, action) {
+        var asked = plan;
+        var c = { token: ++pressSeq, action: action, phase: 'pressed' };
+        presses[d.id] = c;
+        busy[d.id] = Date.now() + 4000;
+        busyOwner[d.id] = c.token;
+        panelStale = false;
+        repaint();
+        function release() {
+            // Only this press's hold: a newer press's, or a slider drag's, stays.
+            if (busyOwner[d.id] === c.token) { busy[d.id] = 0; delete busyOwner[d.id]; }
+        }
+        // Each request keeps its own deadline, even once a newer press owns
+        // the button; a reply after it is ignored (it said "Not confirmed").
+        var ctl = window.AbortController ? new AbortController() : null;
+        var late = false;
+        var deadline = setTimeout(function () {
+            late = true;
+            if (ctl) ctl.abort();
+            if (dead || plan !== asked) return;
+            release();
+            settle(d, c, 'unconfirmed');
+            fetchStates();
+        }, PRESS_MS.no_reply);
+        post(URLS.action, { device_id: d.id, plan_revision: d._rev, action: action, value: null }, ctl && ctl.signal)
+            .then(function (j) {
+                clearTimeout(deadline);
+                if (late || dead || plan !== asked) return;
+                if (j._status === 409 && j.stale) {
+                    // The plan changed: it reloads (closing the panel), one toast.
+                    if (presses[d.id] === c) delete presses[d.id];
+                    toast('Plan updated, try again');
+                    return loadPlan();
+                }
+                if (j.ok) {
+                    settle(d, c, 'sent');
+                    setTimeout(function () {
+                        if (dead || plan !== asked) return;
+                        release();
+                        fetchStates();
+                    }, 2500);
+                    return;
+                }
+                // Refused before anything was sent (the plan route's checks,
+                // a reason, CSRF): red. A server error may come after HA got
+                // the command: amber, and read it back. Never retried.
+                var refused = !!j.reason || (j._status >= 400 && j._status < 500);
+                release();
+                settle(d, c, refused ? 'notsent' : 'unconfirmed');
+                if (!refused) fetchStates();
+            })
+            .catch(function () {
+                // The reply was lost (the network dropped, even if the phone is
+                // offline now): the hub may have sent it.
+                clearTimeout(deadline);
+                if (late || dead || plan !== asked) return;
+                release();
+                settle(d, c, 'unconfirmed');
+                fetchStates();
+            });
+    }
+
+    function settle(d, c, phase) {
+        if (dead || presses[d.id] !== c) return;   // a newer press owns the button
+        c.phase = phase;
+        repaint();
+        if (phase === 'notsent') toast('Not sent: ' + d.label + '. Try again.');
+        else if (phase === 'unconfirmed') toast('No reply about ' + d.label + '. Look outside to check.');
+        setTimeout(function () {
+            if (dead || presses[d.id] !== c) return;
+            delete presses[d.id];
+            repaint();
+        }, phase === 'sent' ? PRESS_MS.sent : PRESS_MS.result);
     }
 
     function act(d, action, value) {
@@ -1325,6 +1539,7 @@ function mount(root) {
         else if (action === 'off') s.state = 'off';
         else if (action === 'set_position') s.position = value;
         busy[d.id] = Date.now() + 4000;
+        delete busyOwner[d.id];
         repaint();
         // Always the revision this device was drawn from, never the current
         // one: a sheet left open across a plan change gets a 409, not a
@@ -1653,6 +1868,9 @@ function mount(root) {
                 // optimistic updates) belong to the plan they were read for.
                 states = {};
                 busy = {};
+                busyOwner = {};
+                presses = {};
+                gesture = null;
                 root.dataset.states = 'loading';
                 delete root.dataset.statesRev;
                 if (!ui.stage || !root.contains(ui.stage)) buildShell();
@@ -1723,6 +1941,8 @@ function mount(root) {
     function onKey(e) { if (e.key === 'Escape') closePanel(); }
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerup', onPointerEnd, true);
+    document.addEventListener('pointercancel', onPointerEnd, true);
     loadPlan().then(poll);
 
     // Stop everything this mount started (the editor's Back to editing).
@@ -1732,6 +1952,8 @@ function mount(root) {
         clearTimeout(pollTimer);
         document.removeEventListener('visibilitychange', onVisibility);
         document.removeEventListener('keydown', onKey);
+        document.removeEventListener('pointerup', onPointerEnd, true);
+        document.removeEventListener('pointercancel', onPointerEnd, true);
         if (resizeObs) resizeObs.disconnect();
         if (PHONE.removeEventListener && phoneHooked) PHONE.removeEventListener('change', onPhoneChange);
         closePanel();

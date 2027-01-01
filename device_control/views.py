@@ -93,7 +93,22 @@ def device_control_view(request):
         "plan_preview": preview,
         "show_plan": show_plan,
         "tabs_sig": "" if preview else _tabs_sig(pub),
+        "press_ms": json.dumps(press_feedback_ms()),
     })
+
+
+#: How long a cover panel button shows each result of a press (#80): green
+#: "Sent", then red "Not sent" or amber "Not confirmed", and how long it
+#: waits for a reply before saying "Not confirmed". Tests shorten or
+#: lengthen them with the DC_PRESS_FEEDBACK setting.
+PRESS_FEEDBACK_MS = {"sent": 1500, "result": 3000, "no_reply": 8000}
+
+
+def press_feedback_ms():
+    from django.conf import settings
+    out = dict(PRESS_FEEDBACK_MS)
+    out.update(getattr(settings, "DC_PRESS_FEEDBACK", None) or {})
+    return out
 
 
 def _tabs_sig(pub):
