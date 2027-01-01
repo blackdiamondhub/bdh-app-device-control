@@ -100,8 +100,9 @@ def device_control_view(request):
 #: How long a cover panel button shows each result of a press (#80): green
 #: "Sent", then red "Not sent" or amber "Not confirmed", and how long it
 #: waits for a reply before saying "Not confirmed". Tests shorten or
-#: lengthen them with the DC_PRESS_FEEDBACK setting.
-PRESS_FEEDBACK_MS = {"sent": 1500, "result": 3000, "no_reply": 8000}
+#: lengthen them with the DC_PRESS_FEEDBACK setting ("poll", the page's
+#: regular states read, lets a test tell it apart from a press's own read).
+PRESS_FEEDBACK_MS = {"sent": 1500, "result": 3000, "no_reply": 8000, "poll": 5000}
 
 
 def press_feedback_ms():

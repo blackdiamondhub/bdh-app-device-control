@@ -196,6 +196,10 @@
    press and the release both land on the button and the click fires. */
 .dcp-cmd-face, .dcp-cmd-face * { pointer-events: none; }
 .dcp-cmd-face svg { flex: none; }
+.dcp-sr {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
 .dcp-cmd[data-phase] .dcp-cmd-face { color: #fff; }
 .dcp-cmd[data-phase="pressed"] .dcp-cmd-face { background: #1d6fc0; border-color: #1d6fc0; transform: scale(.97); }
 .dcp-cmd[data-phase="sent"] .dcp-cmd-face { background: #15803d; border-color: #15803d; }

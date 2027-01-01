@@ -35,7 +35,7 @@ COLOURS = {
     "red": (0xB9, 0x1C, 0x1C),
     "amber": (0xB4, 0x53, 0x09),
 }
-LONG = {"sent": 60000, "result": 60000, "no_reply": 60000}
+LONG = {"sent": 60000, "result": 60000, "no_reply": 60000, "poll": 60000}
 SIZES = ((1920, 1080), (1440, 900), (390, 844))
 
 # The panel's buttons in order, as a guest sees them: visible and enabled.
@@ -202,13 +202,34 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self._mouse("mouseMoved", 1, 1)
         self.browser.execute_script("document.activeElement && document.activeElement.blur()")
 
-    def _key(self, kind, key):
+    def _key(self, kind, key, repeat=False):
         codes = {"Enter": ("Enter", 13, "\r"), " ": ("Space", 32, " "), "Tab": ("Tab", 9, "")}
         code, vk, text = codes[key]
         ev = {"type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
         if kind == "keyDown" and text:
             ev["text"] = text
+        if repeat:
+            ev["autoRepeat"] = True
         self.browser.execute_cdp_cmd("Input.dispatchKeyEvent", ev)
+
+    def _touch(self, kind, x=None, y=None):
+        pts = [] if x is None else [{"x": x, "y": y, "id": 1, "radiusX": 4, "radiusY": 4, "force": 1}]
+        self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts})
+
+    def _touch_on(self):
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.setTouchEmulationEnabled", {"enabled": False})
+
+    def _value(self):
+        return self.browser.execute_script(
+            "const v = document.querySelector('.dcp-panel .dcp-panel-value'); return v && v.textContent.trim();")
+
+    def _said(self):
+        """What the page's persistent status line (not the toast) says now."""
+        return self.browser.execute_script("""
+            return [...document.querySelectorAll('#dc-plan [role="status"]')]
+              .filter(e => e.id !== 'dcp-toast').map(e => e.textContent.trim()).filter(Boolean);""")
 
     def _pixel(self, x, y):
         from PIL import Image
@@ -279,43 +300,58 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
     # ── the tests ──────────────────────────────────────────────────────
 
     def test_a_press_stays_blue_through_a_redraw_then_turns_green(self):
-        """The class of #80: a press with no visible answer. Up is clicked
-        and HA holds its answer; after a poll has rebuilt the panel, Up is
-        still blue (Stop and Down are not), its hit target hasn't moved or
-        shrunk, and when HA accepts it turns green."""
+        """The class of #80: a press with no visible answer. Each of Up,
+        Stop and Down in turn is clicked and HA holds its answer; after a
+        poll has rebuilt the panel, that button is still blue (the other
+        two are not), no hit target has moved or shrunk, and when HA
+        accepts it turns green and a screen reader hears "sent". Up goes
+        first: without the fix, its blue after the redraw is the first
+        thing that fails."""
+        actions = ["open_cover", "stop_cover", "close_cover"]
+        words = ["Up", "Stop", "Down"]
         for w, h in SIZES:
             with self.subTest(width=w):
                 self.calls.clear()
                 self.gates.clear()
-                gate = self.hold(1)
                 self._open(w, h)
                 self._shot("cover-idle-%d.png" % w)
                 before = [self.browser.execute_script(RECT_JS, i) for i in range(3)]
-                self._tap(0)
-                self._wait_calls(1)
-                self.assertEqual(self.calls, ["open_cover"])
-                self._shot("cover-pressed-%d.png" % w)
-                self._redraw()
-                self._steady(0, "blue", 0.6)
-                self.assertEqual(self.colour(1), "idle")
-                self.assertEqual(self.colour(2), "idle")
-                # The hit target is the button as it was, to its edges.
-                for i in range(3):
-                    r = self.browser.execute_script(RECT_JS, i)
-                    for k in ("left", "top", "width", "height"):
-                        self.assertAlmostEqual(r[k], before[i][k], delta=0.5, msg=(i, k))
-                    hit = self.browser.execute_script("""
-                        const bs = (function () {""" + BUTTONS_JS + """})(), b = bs[arguments[0]],
-                              r = b.getBoundingClientRect(), y = r.top + r.height / 2;
-                        const at = (x, y) => { const e = document.elementFromPoint(x, y); return !!e && (e === b || b.contains(e)); };
-                        return at(r.left + 2, y) && at(r.right - 2, y) && at(r.left + r.width / 2, r.top + 2)
-                               && at(r.left + r.width / 2, r.bottom - 2);""", i)
-                    self.assertTrue(hit, "button %d's edges don't take the press" % i)
-                gate.set()
-                self.wait_colour(0, "green")
-                self._shot("cover-sent-%d.png" % w)
-                self.assertEqual(self.calls, ["open_cover"])
+                for n, i in enumerate((0, 1, 2), start=1):
+                    gate = self.hold(n)
+                    self._tap(i)
+                    self._wait_calls(n)
+                    self.assertEqual(self.calls, actions[:n])
+                    if i == 0:
+                        self._shot("cover-pressed-%d.png" % w)
+                    self._redraw()
+                    self._steady(i, "blue", 0.6)
+                    self.assertEqual([self.colour(j) for j in range(3) if j != i], ["idle", "idle"])
+                    self._same_targets(before)
+                    gate.set()
+                    self.wait_colour(i, "green")
+                    if i == 0:
+                        self._shot("cover-sent-%d.png" % w)
+                    self.assertEqual([self.colour(j) for j in range(3) if j != i], ["idle", "idle"])
+                    self._same_targets(before)
+                    from selenium.webdriver.support.ui import WebDriverWait
+                    WebDriverWait(self.browser, 3).until(
+                        lambda x: self._said() == ["%s: %s sent" % (NAME, words[i])])
+                    self.assertEqual(self.calls, actions[:n])
                 self.assertEqual(self.toasts(), [])
+
+    def _same_targets(self, before):
+        """Every button's hit target is the button as it was, to its edges."""
+        for i in range(3):
+            r = self.browser.execute_script(RECT_JS, i)
+            for k in ("left", "top", "width", "height"):
+                self.assertAlmostEqual(r[k], before[i][k], delta=0.5, msg=(i, k))
+            hit = self.browser.execute_script("""
+                const bs = (function () {""" + BUTTONS_JS + """})(), b = bs[arguments[0]],
+                      r = b.getBoundingClientRect(), y = r.top + r.height / 2;
+                const at = (x, y) => { const e = document.elementFromPoint(x, y); return !!e && (e === b || b.contains(e)); };
+                return at(r.left + 2, y) && at(r.right - 2, y) && at(r.left + r.width / 2, r.top + 2)
+                       && at(r.left + r.width / 2, r.bottom - 2);""", i)
+            self.assertTrue(hit, "button %d's edges don't take the press" % i)
 
     def test_a_press_held_across_a_redraw_sends_once_from_the_pressed_button(self):
         """A poll lands while the finger (or mouse) is still down: the
@@ -368,6 +404,12 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(self.calls, [])
         self.assertIn("Not sent: %s. Try again." % NAME, self.toasts())
         self.assertEqual(self.browser.execute_script(BUTTONS_JS)[2].text.strip(), "Not sent")
+        # Read out once, by the toast (a polite status), not by the status line too.
+        t = self.browser.execute_script(
+            "const t = document.getElementById('dcp-toast'); return [t.getAttribute('role'), t.getAttribute('aria-live')];")
+        self.assertEqual(t, ["status", "polite"])
+        time.sleep(0.3)
+        self.assertEqual(self._said(), [])
 
     def test_an_error_after_sending_is_amber_and_not_retried(self):
         """HA got the call and then failed (the hub's 502): it may have
@@ -473,6 +515,114 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(self.calls, ["open_cover", "stop_cover"])
         gate.set()
 
+    def test_touches_that_never_click_send_nothing_and_let_the_panel_redraw(self):
+        """A finger on the phone: a tap sends; a touch slid off the button
+        (the button keeps the touch), a cancelled touch, and a touch whose
+        click never comes (a spoiled tap) send nothing, draw the button
+        plain again, and polls rebuild the panel again."""
+        self._open(390, 844)
+        self._touch_on()
+        b = self.browser
+        # A tap: sent once.
+        x, y = self._centre(0)
+        self._touch("touchStart", x, y)
+        self.assertEqual(self.colour(0), "blue")
+        self._touch("touchEnd")
+        self._wait_calls(1)
+        self.wait_colour(0, "green")
+        self.calls.clear()
+        for how in ("slid off", "cancelled", "no click"):
+            with self.subTest(how=how):
+                if how == "no click":
+                    b.execute_script("""window.__eat = e => { if (e.target.closest && e.target.closest('.dcp-panel'))
+                        e.stopImmediatePropagation(); };
+                        window.addEventListener('click', __eat, true);""")
+                x, y = self._centre(2)
+                self._touch("touchStart", x, y)
+                self.assertEqual(self.colour(2), "blue")
+                if how == "slid off":
+                    self._touch("touchMove", 5, 5)
+                    self._touch("touchEnd")
+                elif how == "cancelled":
+                    self._touch("touchCancel")
+                else:
+                    self._touch("touchEnd")
+                time.sleep(0.8)
+                if how == "no click":
+                    b.execute_script("window.removeEventListener('click', __eat, true)")
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.colour(2), "idle")
+                self._redraw()
+                self.assertEqual(self.calls, [])
+
+    def test_space_held_through_a_redraw_then_tab_sends_nothing(self):
+        """Space held on Down while a poll arrives (the press holds the
+        redraw), then Tab away: no click, nothing sent, and the panel
+        rebuilds on the next poll."""
+        b = self._open()
+        b.execute_script("arguments[0].focus()", b.execute_script(BUTTONS_JS)[2])
+        self._key("keyDown", " ")
+        self.assertEqual(self.colour(2), "blue")
+        self._states_fetched()
+        self.assertEqual(self.colour(2), "blue")
+        self._key("keyDown", "Tab")
+        self._key("keyUp", "Tab")
+        self._key("keyUp", " ")
+        self._away()
+        time.sleep(0.5)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.colour(2), "idle")
+        self._redraw()
+        self.assertEqual(self.calls, [])
+
+    def test_a_held_enter_sends_once_even_after_a_fast_reply(self):
+        """Enter held down: HA accepts at once, the panel is rebuilt with
+        the keyboard back on Up, and the key's repeats send nothing more."""
+        b = self._open()
+        b.execute_script("arguments[0].focus()", b.execute_script(BUTTONS_JS)[0])
+        self._key("keyDown", "Enter")
+        self._wait_calls(1)
+        self.wait_colour(0, "green")
+        self._redraw()
+        self.assertEqual(b.execute_script(
+            "return document.activeElement === (function () {" + BUTTONS_JS + "})()[0]"), True)
+        for _ in range(4):
+            self._key("keyDown", "Enter", repeat=True)
+            time.sleep(0.1)
+        self._key("keyUp", "Enter")
+        time.sleep(0.5)
+        self.assertEqual(self.calls, ["open_cover"])
+
+    def test_an_older_slider_answer_leaves_a_newer_cover_press_alone(self):
+        """A screen that can be positioned keeps its slider above the three
+        buttons. The slider's command is still out when Stop is pressed;
+        the slider's failure then neither rolls the reading back nor ends
+        Stop's hold (a poll's reading waits)."""
+        self.ha.states[LEFT] = {"state": "open", "attributes": {
+            "supported_features": 15, "current_position": 40, "friendly_name": NAME}}
+        self.results[1] = (False, "boom")
+        slider, stop = self.hold(1), self.hold(2)
+        b = self._open()
+        self.assertEqual(len(b.execute_script(
+            "return document.querySelectorAll('.dcp-panel[role=\"dialog\"] [role=\"slider\"]')")), 1)
+        self.assertEqual(self._value(), "40% open")
+        b.execute_script("""const s = document.querySelector('.dcp-panel [role="slider"]'); s.focus();
+            s.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', bubbles: true}));""")
+        self._wait_calls(1)
+        self.assertEqual(self._value(), "50% open")
+        self._tap(1)
+        self._wait_calls(2)
+        self.assertEqual(self.calls[1], "stop_cover")
+        self.ha.states[LEFT]["attributes"]["current_position"] = 70
+        slider.set()
+        time.sleep(0.6)
+        self.assertEqual(self._value(), "50% open")
+        self._states_fetched()
+        self.assertEqual(self._value(), "50% open")
+        self.assertEqual(self.colour(1), "blue")
+        stop.set()
+        self.wait_colour(1, "green")
+
     def test_a_blue_button_pressed_again_does_nothing_and_a_green_one_sends_again(self):
         gate = self.hold(1)
         self._open()
@@ -502,16 +652,21 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
 
     def test_green_ends_and_the_screen_state_shows_again(self):
         """After "Sent" the button is plain again, and HA's reading (these
-        screens report what they were last told) reaches the panel."""
+        screens report what they were last told) reaches the panel through
+        the read the press schedules 2.5 s after HA accepts. The regular
+        poll is slowed to a minute here, so only that read can bring it."""
         self._settings(dict(LONG, sent=800))
         b = self._open()
+        self.assertEqual(self._value(), "Down")
         self._tap(0)
         self._wait_calls(1)
         self.ha.states[LEFT] = {"state": "open", "attributes": {"supported_features": 11, "assumed_state": True}}
         self.wait_colour(0, "green")
+        accepted = time.monotonic()
         self.wait_colour(0, "idle", timeout=4)
         self.assertEqual(b.execute_script(BUTTONS_JS)[0].text.strip(), "Up")
+        if time.monotonic() - accepted < 1.8:
+            self.assertEqual(self._value(), "Down")   # held until the scheduled read
         from selenium.webdriver.support.ui import WebDriverWait
-        WebDriverWait(b, 10).until(lambda x: x.execute_script(
-            "const v = document.querySelector('.dcp-panel .dcp-panel-value'); return v && v.textContent.trim();")
-            == "Up")
+        WebDriverWait(b, 4.5).until(lambda x: self._value() == "Up")
+        self.assertLess(time.monotonic() - accepted, 4.5)

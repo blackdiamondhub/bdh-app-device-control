@@ -142,6 +142,9 @@ function mount(root) {
         } catch (e) { /* defaults */ }
         return o;
     })();
+    // Tests slow the regular poll (DC_PRESS_FEEDBACK "poll") to tell it
+    // apart from the read a press schedules.
+    if (PRESS_MS.poll > 0) POLL_MS = PRESS_MS.poll;
     var pollTimer = null;
     var openPanel = null;     // {device, el}
     var view = null;          // {minX, minY, w, h} in plan units: what the stage shows
@@ -168,6 +171,9 @@ function mount(root) {
         if (!(window.bdh && typeof window.bdh.toast === 'function' && window.bdh.toast(msg) !== false)) {
             var t = document.getElementById('dcp-toast') || root.appendChild(el('div', 'dcp-toast'));
             t.id = 'dcp-toast';
+            t.setAttribute('role', 'status');   // read out, like the hub's toasts
+            t.setAttribute('aria-live', 'polite');
+            t.setAttribute('aria-atomic', 'true');
             t.textContent = msg;
             t.classList.add('show');
             clearTimeout(t._h);
@@ -1232,7 +1238,7 @@ function mount(root) {
             held = track;
             track.setPointerCapture(ev.pointerId);
             busy[d.id] = Date.now() + 60000;
-            delete busyOwner[d.id];   // the drag's hold: no cover button callback clears it
+            busyOwner[d.id] = ++pressSeq;   // the drag's hold: no older request's answer clears it
             last = valueAt(ev);
             show(last);
         });
@@ -1417,11 +1423,15 @@ function mount(root) {
         }
         b.addEventListener('pointerdown', function (ev) {
             if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+            if (ev.isPrimary === false) return;   // a second finger is no press
             b._reject = null;
             start(ev.pointerId);
         });
         b.addEventListener('keydown', function (ev) {
-            if ((ev.key === 'Enter' || ev.key === ' ') && !ev.repeat) start(null);
+            if (ev.key !== 'Enter' && ev.key !== ' ') return;
+            // A held Enter repeats its native click: only the first counts.
+            if (ev.repeat) { if (ev.key === 'Enter') ev.preventDefault(); return; }
+            start(null);
         });
         b.addEventListener('blur', function () {
             // Space held, then Tab away: the browser sends no click.
@@ -1449,7 +1459,13 @@ function mount(root) {
         var b = g.btn, r = b.getBoundingClientRect();
         var off = ev.type === 'pointercancel' || ev.clientX < r.left || ev.clientX > r.right ||
             ev.clientY < r.top || ev.clientY > r.bottom;
-        if (!off) return;   // the click follows and commits it
+        if (!off) {
+            // The click normally follows at once; if none comes (a second
+            // finger spoiled the tap), the press ends anyway, so polls redraw
+            // again. A click that is only late still sends (see click).
+            setTimeout(function () { if (gesture === g) endGesture(); }, 400);
+            return;
+        }
         b._reject = ev.pointerId;
         setTimeout(function () { if (b._reject === ev.pointerId) b._reject = null; }, 0);
         endGesture();
@@ -1517,11 +1533,28 @@ function mount(root) {
             });
     }
 
+    // A screen reader's "Sent": one polite status line, kept on the page and
+    // off the screen. Cleared first, so the same words are read again.
+    var live = null;
+    function announce(msg) {
+        if (!live || !live.isConnected) {
+            live = el('div', 'dcp-sr');
+            live.setAttribute('role', 'status');
+            live.setAttribute('aria-live', 'polite');
+            live.setAttribute('aria-atomic', 'true');
+            root.appendChild(live);
+        }
+        live.textContent = '';
+        setTimeout(function () { if (live) live.textContent = msg; }, 60);
+    }
+
     function settle(d, c, phase) {
         if (dead || presses[d.id] !== c) return;   // a newer press owns the button
         c.phase = phase;
         repaint();
-        if (phase === 'notsent') toast('Not sent: ' + d.label + '. Try again.');
+        // Each result is read out once: Sent here, the other two by their toast.
+        if (phase === 'sent') announce(d.label + ': ' + ({ open: 'Up', stop: 'Stop', close: 'Down' }[c.action] || '') + ' sent');
+        else if (phase === 'notsent') toast('Not sent: ' + d.label + '. Try again.');
         else if (phase === 'unconfirmed') toast('No reply about ' + d.label + '. Look outside to check.');
         setTimeout(function () {
             if (dead || presses[d.id] !== c) return;
@@ -1539,7 +1572,12 @@ function mount(root) {
         else if (action === 'off') s.state = 'off';
         else if (action === 'set_position') s.position = value;
         busy[d.id] = Date.now() + 4000;
-        delete busyOwner[d.id];
+        // This request's hold: a newer one (a cover button, another drag)
+        // takes it over, and then this one's answer neither clears it nor
+        // rolls the reading back.
+        var mine = busyOwner[d.id] = ++pressSeq;
+        function owned() { return busyOwner[d.id] === mine; }
+        function release() { if (owned()) { busy[d.id] = 0; delete busyOwner[d.id]; } }
         repaint();
         // Always the revision this device was drawn from, never the current
         // one: a sheet left open across a plan change gets a 409, not a
@@ -1565,8 +1603,10 @@ function mount(root) {
                             delete s.off_at;
                             delete s.until;
                         }
-                    } else if (prev) states[d.id] = prev; else delete states[d.id];
-                    busy[d.id] = 0;
+                    } else if (owned()) {
+                        if (prev) states[d.id] = prev; else delete states[d.id];
+                    }
+                    release();
                     repaint();
                     toast(d.label + ': ' + (j.error || 'not responding right now').replace(/^./, function (c) { return c.toLowerCase(); }));
                     return;
@@ -1578,12 +1618,16 @@ function mount(root) {
                     repaint();
                     toast(d.label + ': ' + lcFirst(j.until));
                 }
-                setTimeout(function () { if (dead) return; busy[d.id] = 0; fetchStates(); }, 2500);
+                setTimeout(function () {
+                    if (dead || !owned()) return;   // a newer command's hold and read stand
+                    release();
+                    fetchStates();
+                }, 2500);
             })
             .catch(function () {
                 if (dead || plan !== asked) return;
-                if (prev) states[d.id] = prev;
-                busy[d.id] = 0;
+                if (prev && owned()) states[d.id] = prev;
+                release();
                 repaint();
                 toast(d.label + ': not responding right now');
             });
