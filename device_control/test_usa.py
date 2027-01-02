@@ -334,6 +334,8 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         b = self.browser
         b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 600})
+        if os.environ.get("DC_SLOW"):  # a slow CI runner, to flush out timing assumptions
+            b.execute_cdp_cmd("Emulation.setCPUThrottlingRate", {"rate": int(os.environ["DC_SLOW"])})
         b.get(self.live_server_url + reverse("device_control"))
         WebDriverWait(b, 15).until(lambda d: d.execute_script(
             "return !!window.dcUsa && !!window.dcUsa.state().last"))
@@ -351,6 +353,8 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         b.execute_script("document.querySelector('.dc-tab[data-tab=\"tvs\"]').click()")
         WebDriverWait(b, 10).until(lambda d: d.execute_script(
             "return getComputedStyle(document.getElementById('content-tvs')).display !== 'none'"))
+        # The tab fades in; until it has, Selenium sees its text as hidden ('') on a slow runner.
+        self.settle()
         return b
 
     def card(self, key):
