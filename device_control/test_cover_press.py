@@ -54,9 +54,8 @@ TOASTS_JS = """
       bdh.toast = function (m) { __toasts.push(String(m)); return o.apply(this, arguments); };
       bdh.toast.__rec = true;
     }
-    new MutationObserver(() => { const t = document.getElementById('dcp-toast');
-        if (t && t.textContent && t.classList.contains('show') && __toasts[__toasts.length - 1] !== t.textContent)
-          __toasts.push(t.textContent); })
+    new MutationObserver(() => { const t = document.getElementById('dcp-toast'), m = t && t.textContent.trim();
+        if (m && t.classList.contains('show') && __toasts[__toasts.length - 1] !== m) __toasts.push(m); })
       .observe(document.body, {subtree: true, childList: true, attributes: true, characterData: true});"""
 
 
@@ -163,6 +162,8 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
             const s = [...document.querySelectorAll('.dcp-seg-btn')].find(e => e.textContent.trim() === 'Outside');
             if (!s) return false; s.click(); return true;"""))
         b.execute_script(TOASTS_JS)
+        if os.environ.get("DC_CPU_THROTTLE"):   # a slow CI runner, on builder.mi
+            b.execute_cdp_cmd("Emulation.setCPUThrottlingRate", {"rate": float(os.environ["DC_CPU_THROTTLE"])})
         self._open_panel()
         return b
 
@@ -292,6 +293,17 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
     def toasts(self):
         return self.browser.execute_script("return window.__toasts || []")
 
+    def _wait_toast(self, msg, timeout=3):
+        """The toast says msg. It is drawn in the same task as the button's
+        colour, but a test reads pixels and the DOM in separate calls:
+        wait for it rather than sample it once."""
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+        try:
+            WebDriverWait(self.browser, timeout).until(lambda x: msg in self.toasts())
+        except TimeoutException:
+            self.fail("no toast %r; toasts: %r" % (msg, self.toasts()))
+
     def _shot(self, name):
         out = os.environ.get("DC_SHOTS")
         if out:
@@ -404,7 +416,7 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self.wait_colour(2, "red")
         self._shot("cover-not-sent-1920.png")
         self.assertEqual(self.calls, [])
-        self.assertIn("Not sent: %s. Try again." % NAME, self.toasts())
+        self._wait_toast("Not sent: %s. Try again." % NAME)
         self.assertEqual(self.browser.execute_script(BUTTONS_JS)[2].text.strip(), "Not sent")
         # Read out once, by the toast (a polite status), not by the status line too.
         t = self.browser.execute_script(
@@ -423,9 +435,12 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         region = b.execute_script("""
             const t = document.getElementById('dcp-toast');
             if (!t) return null;
-            window.__region = t; window.__heard = [];
-            new MutationObserver(() => { if (t.textContent) __heard.push(t.textContent); })
-              .observe(t, {childList: true, characterData: true, subtree: true});
+            window.__region = t; window.__heard = []; window.__blank = 0;
+            // Every change to the region: its words, and whether it was ever
+            // shown empty (a toast with no message).
+            new MutationObserver(() => { const m = t.textContent.trim(); if (m) __heard.push(m);
+                if (t.classList.contains('show') && !m) __blank++; })
+              .observe(t, {childList: true, characterData: true, subtree: true, attributes: true});
             return [t.getAttribute('role'), t.getAttribute('aria-live'), t.textContent,
                     document.querySelectorAll('#dcp-toast').length];""")
         self.assertEqual(region, ["status", "polite", "", 1])
@@ -438,6 +453,7 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
             WebDriverWait(b, 3).until(lambda x: len(x.execute_script("return __heard")) >= n)
             time.sleep(0.3)
             self.assertEqual(b.execute_script("return __heard"), [msg] * n)
+            self.assertEqual(b.execute_script("return __blank"), 0)
             self.assertTrue(b.execute_script(
                 "return document.getElementById('dcp-toast') === __region && document.querySelectorAll('#dcp-toast').length === 1"))
             self.assertEqual(self._said(), [])
@@ -450,7 +466,7 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self._open()
         self._tap(0)
         self.wait_colour(0, "amber")
-        self.assertIn("No reply about %s. Look outside to check." % NAME, self.toasts())
+        self._wait_toast("No reply about %s. Look outside to check." % NAME)
         time.sleep(1)
         self.assertEqual(self.calls, ["open_cover"])
 
@@ -477,7 +493,7 @@ class CoverPressFeedbackBrowserTests(StaticLiveServerTestCase):
         self.wait_colour(0, "amber")
         self._shot("cover-not-confirmed-390.png")
         self.assertNotIn("red", [self.colour(i) for i in range(3)])
-        self.assertIn("No reply about %s. Look outside to check." % NAME, self.toasts())
+        self._wait_toast("No reply about %s. Look outside to check." % NAME)
         self.assertEqual(self.calls, ["open_cover"])
 
     def test_no_reply_in_time_is_amber_and_a_late_reply_changes_nothing(self):

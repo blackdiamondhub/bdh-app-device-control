@@ -178,15 +178,18 @@ function mount(root) {
         t.setAttribute('aria-atomic', 'true');
         return t;
     }
+    // Puts msg in a status region at once (never a blank or a lost message).
+    // The same words again get a no-break space added or dropped, so the
+    // region still changes and a screen reader reads the repeat.
+    function speak(region, msg) {
+        region.textContent = region.textContent === msg ? msg + '\u00a0' : msg;
+    }
     function toast(msg) {
         if (dead) return;   // the view is gone (Back to editing): no toast in the editor
         // The SDK's bdh.toast returns false when the page isn't in the hub: draw it here then.
         if (!(window.bdh && typeof window.bdh.toast === 'function' && window.bdh.toast(msg) !== false)) {
             var t = toastRegion();
-            // Emptied, then filled a beat later: the same words again are read again.
-            t.textContent = '';
-            clearTimeout(t._f);
-            t._f = setTimeout(function () { t.textContent = msg; }, 60);
+            speak(t, msg);
             t.classList.add('show');
             clearTimeout(t._h);
             t._h = setTimeout(function () { t.classList.remove('show'); }, 3500);
@@ -1549,7 +1552,7 @@ function mount(root) {
     }
 
     // A screen reader's "Sent": one polite status line, kept on the page and
-    // off the screen. Cleared first, so the same words are read again.
+    // off the screen. speak() makes a repeat of the same words read again.
     var live;   // (no "= null": buildShell may have made it already)
     function liveRegion() {
         if (!live || !root.contains(live)) {
@@ -1562,9 +1565,7 @@ function mount(root) {
         return live;
     }
     function announce(msg) {
-        var l = liveRegion();
-        l.textContent = '';
-        setTimeout(function () { l.textContent = msg; }, 60);
+        speak(liveRegion(), msg);
     }
 
     function settle(d, c, phase) {
