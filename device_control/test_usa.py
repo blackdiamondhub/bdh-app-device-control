@@ -456,7 +456,15 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         b = self.open(1920, 1080)
         self.wait_state("office", "on")
         banner = b.find_element("id", "usa-banner")
-        self.assertTrue(banner.is_displayed())
+        from selenium.common.exceptions import TimeoutException
+        from selenium.webdriver.support.ui import WebDriverWait
+        try:
+            WebDriverWait(b, 10).until(lambda d: banner.is_displayed())
+        except TimeoutException:
+            self.fail("banner hidden; last status: %r, banner: %r" % (
+                b.execute_script("return dcUsa.state().last"),
+                b.execute_script("const e = document.getElementById('usa-banner');"
+                                 "return [e.hidden, e.textContent, getComputedStyle(e).display, e.getBoundingClientRect().height]")))
         self.assertIn("may fall back to the local internet", banner.text)
         self.assertEqual(self.note("office"), "On, but the tunnel is down.")
         self.shot("tunnel-down", 1920, 1080, "office")
