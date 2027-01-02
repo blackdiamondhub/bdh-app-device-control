@@ -634,6 +634,32 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         WebDriverWait(b, 10).until(lambda d: "hasn\u2019t confirmed" in d.find_element("id", "usa-banner").text)
         self.assertEqual(b.find_element("id", "usa-banner").get_attribute("data-usa-route"), "stopping")
 
+    def test_fixed_tvs_keep_the_tunnel_warning_whatever_the_tv_route_does(self):
+        """CR3-5: the TV route stopped (or changed in UniFi) and the tunnel down: the fixed TVs' notes and the
+        banner still say the tunnel is down; the route's own message doesn't replace it."""
+        self.hub.route_state = "stopped"
+        self.hub.stop_state = "disabled"
+        self.hub.tunnel = "down"
+        for width, height in self.WIDTHS:
+            with self.subTest(width=width):
+                b = self.open(width, height)
+                self.wait_state("living_room", "network")
+                for key in ("living_room", "games_room"):
+                    self.assertEqual(self.note(key), "Via USA (network), but the tunnel is down.")
+                    self.assertIn("is-warn", self.card(key).get_attribute("class").split())
+                banner = b.find_element("id", "usa-banner")
+                self.assertIn("Changes are stopped and the TV route is off", banner.text)
+                self.assertIn("The tunnel to Mercer Island is down", banner.text)
+                self.assertEqual(banner.get_attribute("data-usa-tunnel"), "down")
+                self.assert_fits(width)
+                self.shot("stopped-tunnel-down", width, height, "living_room")
+        # The VLAN route itself unknown (the hub can't vouch for it): no USA claim, tunnel or not.
+        self.hub.tvs = tvs(living_room={"state": "unknown"}, games_room={"state": "unknown"})
+        self.hub.seq += 1
+        b.execute_script("return dcUsa.refresh()")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda d: self.note("living_room") == "Unknown")
+
     def test_guests_see_no_usa_cards(self):
         """The guest view of the TVs tab: no switches, no banner, no usa.js, and the hub isn't asked."""
         from selenium.webdriver.support.ui import WebDriverWait
@@ -684,14 +710,45 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.assertFalse(self.card("office").find_element("css selector", "[data-usa-input]").is_selected())
 
     def test_an_older_status_cant_flip_it_back(self):
+        """CR3-3: a real status read, answered by the hub before a confirmed write and delivered after it,
+        is rejected by the page: by the read order, and by the hub's own seq even when it arrives as the
+        newest read. No made-up seq values: both come from the hub."""
+        from selenium.webdriver.support.ui import WebDriverWait
         b = self.open(1920, 1080)
         self.wait_state("office", "off")
-        rows = tvs(office={"state": "on"})[ROUTE]
-        old = tvs()[ROUTE]
-        self.assertTrue(b.execute_script("return dcUsa.apply({seq: 5, route_state: 'ok', tunnel: 'connected', tvs: arguments[0]}, 99)", rows))
+        # Hold the body of the next status read in the page, after the hub has answered it.
+        b.execute_script("""
+            const f = window.fetch;
+            window.__held = null;
+            window.fetch = function (url, opts) {
+                const p = f.apply(this, arguments);
+                if (!String(url).split('?')[0].endsWith('/api/usa/') || window.__held) return p;
+                window.__held = {};
+                return p.then(r => r.clone().json().then(body => {
+                    window.__held.body = body;
+                    return new Promise(res => { window.__held.release = () => res(r); });
+                }));
+            };""")
+        calls = self.hub.status_calls
+        b.execute_script("dcUsa.refresh()")
+        WebDriverWait(b, 10).until(lambda d: d.execute_script("return !!(window.__held && window.__held.body)"))
+        self.assertEqual(self.hub.status_calls, calls + 1)  # the hub answered it, before the write
+        held = b.execute_script("return window.__held.body")
+        self.assertEqual({t["key"]: t["state"] for t in held["tvs"]}["office"], "off")
+        # Now the write, confirmed, and the read after it.
+        self.card("office").find_element("css selector", ".dc-toggle").click()
         self.wait_state("office", "on")
-        self.assertFalse(b.execute_script("return dcUsa.apply({seq: 4, route_state: 'ok', tunnel: 'connected', tvs: arguments[0]}, 100)", old))
+        shown = b.execute_script("return dcUsa.state().minSeq")
+        self.assertGreater(shown, held["seq"], "the hub's seq moved on with the write")
+        # The held read lands late: dropped.
+        b.execute_script("window.__held.release()")
+        b.execute_script("return new Promise(r => setTimeout(r, 300))")
         self.wait_state("office", "on")
+        # Even as the newest read, the hub's older seq can't flip it back.
+        gen = b.execute_script("return dcUsa.state().fetchGen")
+        self.assertFalse(b.execute_script("return dcUsa.apply(arguments[0], arguments[1])", held, gen + 100))
+        self.wait_state("office", "on")
+        self.assertEqual(self.note("office"), "On. Restart streaming apps.")
 
     def test_tunnel_down_and_route_invalid(self):
         self.hub.tunnel = "down"
@@ -717,20 +774,24 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.assert_fits(390)
         self.shot("tunnel-down", 390, 844, "office")
         banner = b.find_element("id", "usa-banner")
-        # The network's own route off: the network TVs say so instead of claiming USA.
+        # The TV route changed in UniFi, and the network's own route with it: what the hub really sends
+        # then (netroutes core._tvs): every TV "unknown", the fixed ones included (never "off").
         self.hub.tunnel = "connected"
         self.hub.route_state = "invalid"
-        self.hub.tvs = tvs(living_room={"state": "off"})
+        self.hub.tvs = tvs(**{k: {"state": "unknown"} for k in
+                              ("living_room", "games_room", "office", "master_bedroom", "basement_master")})
+        self.hub.seq += 1
         b.execute_script("return dcUsa.refresh()")
-        self.wait_state("office", "off")
+        self.wait_state("office", "unknown")
         self.assertIn("changed in UniFi", banner.text)
         self.assertTrue(self.card("office").find_element("css selector", "[data-usa-input]").get_attribute("disabled"))
-        self.assertEqual(self.note("living_room"), "Local internet (the network\u2019s USA route is off)")
+        self.assertEqual(self.note("living_room"), "Unknown")
+        self.assertNotIn("Via USA", self.note("living_room"))
         self.assert_fits(1920)
         self.shot("route-invalid", 1920, 1080, "living_room")
         for width, height in ((390, 844),):
             b = self.open(width, height)
-            self.wait_state("office", "off")
+            self.wait_state("office", "unknown")
             self.assert_fits(width)
             self.shot("route-invalid", width, height, "living_room")
             # From the top of the TVs tab: the banner, then the TVs' own plug tiles, which a paused

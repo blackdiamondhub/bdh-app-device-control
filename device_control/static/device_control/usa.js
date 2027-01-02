@@ -93,7 +93,9 @@
         if (!el) return;
         var span = el.querySelector('[data-usa-banner-text]');
         var key = routeKey();
-        var text = key ? ROUTE_TEXT[key] : (last && last.tunnel === 'down' ? TUNNEL_DOWN : '');
+        var down = !!last && last.tunnel === 'down';
+        // The route text comes first; the tunnel warning is added, never dropped, when both apply.
+        var text = key ? ROUTE_TEXT[key] + (down ? ' ' + TUNNEL_DOWN : '') : (down ? TUNNEL_DOWN : '');
         while (span.firstChild) span.removeChild(span.firstChild);
         var bits = text.split('{s}');
         bits.forEach(function (bit, i) {
@@ -150,6 +152,12 @@
                 : tv.state === 'off' ? 'Local internet (the network\u2019s USA route is off)'
                 : 'Unknown';
             if (tv.state === 'off') tone = 'warn';
+            // The tunnel caveat stands on its own: whatever the TV route is doing (stopped, changed in
+            // UniFi), a fixed TV whose network goes via USA says so when the tunnel is down.
+            if (tv.state === 'on' && last.tunnel === 'down') {
+                text = 'Via USA (network), but the tunnel is down.';
+                tone = 'warn';
+            }
         } else if (tv.mode === 'unmapped') {
             state = 'unmapped';
             text = 'Not set up. Pick it in ' + SETTINGS + '.';
