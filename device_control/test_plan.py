@@ -23,7 +23,7 @@ from django.test import TestCase, modify_settings, override_settings, tag
 from django.urls import reverse
 
 from . import plan_views
-from .device_config import get_all_entity_ids
+from .device_config import TABS, TV_DEVICES, get_all_entity_ids
 from .models import Plan, PlanCounter, PlanMedia, PlanRevision
 from .plan import archive, imaging, schema, store
 from .plan import media as plan_media
@@ -2260,6 +2260,56 @@ class PlanTabsTests(PlanTestBase):
         keys = [t["key"] for t in plan_tabs(TABS, self.doc)]
         self.assertIn("lights", keys)
         self.assertIn("scenes", keys)
+
+
+class UsaRowsWithAPlanTests(PlanTestBase):
+    """CR3-7: a published plan that binds a TV room's last HA card drops that
+    room from the TVs tab for guests, but the admin's "Internet via USA" row
+    for it stays (the room comes back with no HA cards); guests get neither."""
+
+    BASEMENT = "switch.basement_master_tv_socket_1"
+
+    def setUp(self):
+        super().setUp()
+        from bdh_sdk import network_routes as nr
+        nr.set_backend(nr.MemoryRoutesBackend({}))
+        self.addCleanup(nr.set_backend, None)
+
+    def binding(self, entity):
+        doc = self.p.build()
+        dev = device_by(doc, self.p.dev["light"])
+        dev["entity_id"], dev["kind"] = entity, "switch"
+        return doc
+
+    @patch("device_control.views.get_entity_states", return_value={})
+    def test_the_basement_usa_row_outlives_its_last_ha_card(self, _states):
+        self.publish_doc(self.binding(self.BASEMENT))
+        self.assertNotIn("Basement Master", next(t for t in plan_reach.tabs_for(TABS, store.published().doc)
+                                                 if t["key"] == "tvs")["devices"])
+        admin_client(self)
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertEqual(html.count('class="dc-card dc-usa"'), len(TV_DEVICES))
+        self.assertIn('data-usa-tv="basement-master"', html)
+        self.assertNotIn(self.BASEMENT.replace(".", ""), html)  # the bound card stays hidden
+        self.client.logout()
+        self.client.force_login(get_user_model().objects.create_user("plan_guest", password="x"))
+        html = self.client.get(reverse("device_control")).content.decode()
+        self.assertNotIn('data-usa-tv', html)
+        self.assertNotIn('>Basement Master<', html)
+        self.assertNotIn(self.BASEMENT.replace(".", ""), html)
+
+    def test_a_tvs_tab_the_plan_removes_comes_back_for_admins_only(self):
+        from .views import plan_tabs, with_usa_rows
+        no_tvs = [t for t in plan_tabs(TABS, self.doc) if t["key"] != "tvs"]
+        out = with_usa_rows(no_tvs)
+        self.assertEqual([t["key"] for t in out], [t["key"] for t in TABS if t["key"] in
+                                                     {x["key"] for x in no_tvs} | {"tvs"}])
+        tvs = next(t for t in out if t["key"] == "tvs")
+        self.assertEqual(set(tvs["devices"]), set(TV_DEVICES))
+        self.assertTrue(all(v == [] for v in tvs["devices"].values()))
+        # A room that keeps cards keeps exactly those.
+        full = with_usa_rows(plan_tabs(TABS, None))
+        self.assertEqual(next(t for t in full if t["key"] == "tvs")["devices"], TV_DEVICES)
 
 
 class WallScreenTests(PlanTestBase):

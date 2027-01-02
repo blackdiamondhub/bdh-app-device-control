@@ -15,8 +15,8 @@ from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_POST
 
-from . import appliances
-from .device_config import TABS, get_all_entity_ids
+from . import appliances, usa
+from .device_config import TABS, USA_TV_KEYS, get_all_entity_ids, usa_tv_key
 from .ha_client import (
     HA_ERRORS,
     BrokerError,
@@ -72,6 +72,24 @@ def plan_tabs(tabs, doc):
     return plan_reach.tabs_for(tabs, doc)
 
 
+def with_usa_rows(tabs):
+    """For an admin: ``tabs`` with every TV room back on the TVs tab, so its
+    "Internet via USA" row shows even when a published plan binds all of the
+    room's HA cards (or every room's, which drops the tab). Only the rooms
+    come back, with the cards still left on them (none, if the plan binds
+    them all): the plan's cards stay hidden, and guests never get this."""
+    full = next((t for t in TABS if t["key"] == "tvs"), None)
+    if full is None:
+        return tabs
+    shown = next((t for t in tabs if t["key"] == "tvs"), None)
+    have = shown["devices"] if shown else {}
+    groups = {name: have.get(name, []) for name in full["devices"]
+              if name in have or usa_tv_key(name) in USA_TV_KEYS}
+    by_key = {t["key"]: t for t in tabs}
+    by_key["tvs"] = {**full, "devices": groups}
+    return [by_key[t["key"]] for t in TABS if t["key"] in by_key]
+
+
 def device_control_view(request):
     """Render the device control page shell with tab definitions. With a
     published floor plan the Lights tab shows the plan (plan-view.js, never
@@ -85,6 +103,9 @@ def device_control_view(request):
     pub = plan_store.published()
     shown = plan_store.ensure_draft().doc if preview else (pub.doc if pub else None)
     tabs = plan_tabs(TABS, shown)
+    usa_admin = usa.admin(request)
+    if usa_admin:
+        tabs = with_usa_rows(tabs)
     show_plan = shown is not None
     return render(request, "device_control/device_control.html", {
         "tabs": tabs,
@@ -94,6 +115,9 @@ def device_control_view(request):
         "show_plan": show_plan,
         "tabs_sig": "" if preview else _tabs_sig(pub),
         "press_ms": json.dumps(press_feedback_ms()),
+        # The TVs tab's "Internet via USA" rows (usa.py): admins only.
+        "usa_admin": usa_admin,
+        "usa_cfg": usa.page_config(request) if usa_admin else None,
     })
 
 

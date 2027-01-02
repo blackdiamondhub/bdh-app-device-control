@@ -69,6 +69,10 @@ spec = PluginSpec(
         # No ha.call:fan.*: the hub's scoped service table has no fan
         # services yet, so native fan.* devices show "needs permission"
         # (plan_views.writable). Fans on switch.* work.
+        # TVs tab, admins only: turn a TV's "Internet via USA" on or off. The hub
+        # holds the UniFi key and the route; every change needs an admin's
+        # action ticket (#82).
+        "unifi.route:tvs_via_usa",
     ),
     # Home Assistant is reached through the hub broker; nothing else is needed.
     network=NETWORK_NONE,

@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-device-control"
-version = "2.7.0b13"
+version = "2.8.0b1"
 description = "Black Diamond Hub app: lodge device controls (scenes, lights, blinds, heaters, fans) via Home Assistant"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-    "bdh-sdk[ha]>=0.66.0b3,<1",
+    "bdh-sdk[ha]>=0.69.0b1,<1",
     # Floor plan tracing photos are decoded and re-encoded (plan/media.py).
     "Pillow>=10",
 ]

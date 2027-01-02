@@ -414,3 +414,16 @@ def get_all_entity_ids():
             for dev in devices:
                 ids.add(dev["entity_id"])
     return ids
+
+
+def usa_tv_key(group):
+    """The hub's network-route key for a TVs group ("Games Room" -> "games_room"), as in the
+    hub's ``[network_routes.tvs_via_usa]`` (#82). The template makes the same key with
+    ``slugify`` and the page swaps ``-`` for ``_``."""
+    from django.utils.text import slugify
+
+    return slugify(group).replace("-", "_")
+
+
+#: The only TV keys this app ever sends to the hub for "Internet via USA".
+USA_TV_KEYS = frozenset(usa_tv_key(g) for g in TV_DEVICES)
