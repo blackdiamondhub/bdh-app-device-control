@@ -110,6 +110,32 @@ class UsaApiTests(TestCase):
         self.assertEqual(self.hub.calls, [])
         self.assertEqual(self.hub.status_calls, 0)
 
+    def test_the_hubs_signature_decides_not_the_django_user(self):
+        """In a container the hub-signed identity decides: a staff user viewing in guest mode, or a
+        signature without a literal staff: true or a uid, is refused, even though request.user is staff."""
+        from django.test import RequestFactory
+        rf = RequestFactory()
+        staff = get_user_model().objects.create_user("usa_staff", password="x", is_staff=True)
+        admin_id = {"u": "stefan", "uid": 1, "staff": True, "mode": "admin"}
+        for identity, ok in ((admin_id, True),
+                             ({**admin_id, "mode": "guest"}, False),
+                             ({**admin_id, "staff": "yes"}, False),
+                             ({k: v for k, v in admin_id.items() if k != "uid"}, False),
+                             ({}, False)):
+            for view, req in ((usa.usa_status, rf.get("/x")),
+                              (usa.usa_set, rf.post("/x", json.dumps(self.body()), content_type="application/json"))):
+                req.user = staff
+                req.bdh_identity = identity
+                req._dont_enforce_csrf_checks = True
+                with self.subTest(identity=identity, view=view.__name__):
+                    self.assertEqual(usa.admin(req), ok)
+                    if not ok:
+                        r = view(req)
+                        self.assertEqual(r.status_code, 403)
+                        self.assertEqual(json.loads(r.content)["error"], "admin_only")
+        self.assertEqual(self.hub.calls, [])
+        self.assertEqual(self.hub.status_calls, 0)
+
     def test_methods(self):
         self.admin()
         self.assertEqual(self.client.post(reverse("device_control_usa")).status_code, 405)
@@ -211,9 +237,22 @@ class UsaApiTests(TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r["Cache-Control"], "no-store")
         d = r.json()
-        self.assertEqual(set(d), {"ok", "seq", "route_state", "tunnel", "tvs"})
+        self.assertEqual(set(d), {"ok", "seq", "route_state", "tunnel", "stop_state", "tvs"})
         self.assertEqual([set(tv) for tv in d["tvs"]], [{"key", "label", "mode", "state"}] * 5)
         self.assertNotIn("aa:bb", r.content.decode())
+
+    def test_a_stop_is_passed_through(self):
+        """"Turn all TVs off and stop": the page needs stop_state to tell "stopped, route off" from
+        "stopping, not confirmed yet"."""
+        self.admin()
+        for stop_state in ("disabled", "stopping"):
+            self.hub.route_state = "stopped"
+            self.hub.stop_state = stop_state
+            d = self.client.get(reverse("device_control_usa")).json()
+            self.assertEqual((d["route_state"], d["stop_state"]), ("stopped", stop_state))
+        self.hub.refuse = "stopped"
+        r = self.post(self.body())
+        self.assertEqual((r.status_code, r.json()["error"]), (409, "stopped"))
 
     def test_status_error_is_a_502(self):
         self.admin()
@@ -326,6 +365,40 @@ class UsaBrowserTests(StaticLiveServerTestCase):
     def note(self, key):
         return self.card(key).find_element("css selector", "[data-usa-note]").text
 
+    def label(self, key):
+        return self.card(key).find_element("css selector", "[data-usa-label]").get_attribute("textContent").strip()
+
+    def toggle_top(self, key):
+        """Where the switch sits in its card, and the card's height (the page itself may scroll)."""
+        return self.browser.execute_script(
+            "const c = arguments[0].getBoundingClientRect(), t = arguments[0].querySelector('.dc-toggle').getBoundingClientRect();"
+            "return [t.top - c.top, c.height]", self.card(key))
+
+    def assert_neutral(self, key):
+        """"Not confirmed" looks like neither on nor off: no on colour, no warning, switch unchecked
+        (the track draws the knob in the middle), no On/Off label."""
+        card = self.card(key)
+        classes = card.get_attribute("class").split()
+        self.assertNotIn("usa-on", classes)
+        self.assertNotIn("is-warn", classes)
+        self.assertFalse(card.find_element("css selector", "[data-usa-input]").is_selected())
+        self.assertEqual(self.label(key), "")
+        self.assertEqual(self.note(key), "Not confirmed. Tap Check.")
+
+    def settle(self):
+        """Let the tiles' fade-in finish, so a screenshot doesn't catch them half drawn."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        try:
+            WebDriverWait(self.browser, 3).until(lambda d: d.execute_script(
+                "return document.getAnimations().every(a => a.playState !== 'running' || a.effect.getTiming().iterations === Infinity)"))
+        except Exception:
+            pass
+
+    def to_top(self):
+        """Scroll the page and every scrolling box in it back to the top (the tabs scroll inside the page)."""
+        self.browser.execute_script(
+            "window.scrollTo(0, 0); document.querySelectorAll('*').forEach(e => { if (e.scrollTop) e.scrollTop = 0; })")
+
     def shot(self, name, width, height, key="master_bedroom"):
         out = os.environ.get("DC_SHOTS")
         if not out:
@@ -333,6 +406,7 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         os.makedirs(out, exist_ok=True)
         b = self.browser
         b.execute_script("arguments[0].scrollIntoView({block: 'center'})", self.card(key))
+        self.settle()
         b.save_screenshot(os.path.join(out, f"usa-{name}-{width}.png"))
 
     def assert_fits(self, width):
@@ -368,6 +442,7 @@ class UsaBrowserTests(StaticLiveServerTestCase):
                 b = self.open(width, height)
                 self.wait_state("master_bedroom", "off")
                 self.assertEqual(self.note("master_bedroom"), "Off. Local internet.")
+                self.assertEqual(self.label("master_bedroom"), "Off")
                 # Network TVs: read-only, no switch.
                 self.wait_state("living_room", "network")
                 self.assertEqual(self.note("living_room"), "Via USA (network)")
@@ -380,13 +455,14 @@ class UsaBrowserTests(StaticLiveServerTestCase):
                                  "const f = window.bdh.actionTicket; window.bdh.actionTicket = q => window.__hold.then(() => f(q));")
                 self.card("master_bedroom").find_element("css selector", ".dc-toggle").click()
                 self.wait_state("master_bedroom", "pending")
-                self.assertEqual(self.note("master_bedroom"), "Switching to USA\u2026")
+                self.assertEqual(self.note("master_bedroom"), "Turning on\u2026")
                 self.assertEqual(self.card("master_bedroom").find_element("css selector", "[data-usa-input]").get_attribute("disabled"),
                                  "true", "locked while pending")
                 self.shot("pending", width, height)
                 b.execute_script("window.__release()")
                 self.wait_state("master_bedroom", "on")
-                self.assertEqual(self.note("master_bedroom"), "On. Restart streaming apps on this TV.")
+                self.assertEqual(self.note("master_bedroom"), "On. Restart streaming apps.")
+                self.assertEqual(self.label("master_bedroom"), "On")
                 self.assertEqual(self.hub.calls[-1]["tv"], "master_bedroom")
                 self.assertIs(self.hub.calls[-1]["on"], True)
                 tickets = b.execute_script("return window.__tickets")
@@ -401,8 +477,11 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.hub.unconfirmed = True
         self.open(1920, 1080)
         self.wait_state("office", "off")
+        top = self.toggle_top("office")
         self.card("office").find_element("css selector", ".dc-toggle").click()
         self.wait_state("office", "unconfirmed")
+        self.assert_neutral("office")
+        self.assertEqual(self.toggle_top("office"), top, "the switch moved when the note changed")
         check = self.card("office").find_element("css selector", "[data-usa-check]")
         self.assertTrue(check.is_displayed())
         self.assertGreaterEqual(check.size["height"], 48)
@@ -413,8 +492,168 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.hub.seq += 1
         check.click()
         self.wait_state("office", "on")
-        self.assertIn("Restart streaming apps", self.note("office"))
+        self.assertEqual(self.note("office"), "On. Restart streaming apps.")
         self.assertEqual(len(self.hub.calls), 1, "an unconfirmed change is never sent again")
+
+    def test_check_gets_its_own_line_on_a_phone(self):
+        self.hub.unconfirmed = True
+        self.open(390, 844)
+        self.wait_state("office", "off")
+        self.card("office").find_element("css selector", ".dc-toggle").click()
+        self.wait_state("office", "unconfirmed")
+        self.assert_neutral("office")
+        box = self.browser.execute_script("""
+            const c = arguments[0], r = e => e.getBoundingClientRect();
+            const k = r(c.querySelector('[data-usa-check]')), t = r(c.querySelector('.dc-toggle')),
+                  n = r(c.querySelector('[data-usa-note]')), b = r(c.querySelector('.dc-card-body'));
+            return {checkTop: k.top, checkH: k.height, checkW: k.width, toggleBottom: t.bottom,
+                    noteBottom: n.bottom, bodyW: b.width};""", self.card("office"))
+        self.assertGreaterEqual(box["checkTop"], max(box["toggleBottom"], box["noteBottom"]) - 0.5, box)
+        self.assertGreaterEqual(box["checkH"], 48, box)
+        self.assert_fits(390)
+
+    def test_a_lost_reply_to_a_set_is_unconfirmed_not_refused(self):
+        """A set whose reply is lost (network error, a proxy's HTML 502, JSON that isn't an answer) may
+        have reached UniFi, so it's "not confirmed", never put back as if nothing happened or sent again."""
+        b = self.open(1920, 1080)
+        for i, fake in enumerate((
+                "Promise.reject(new TypeError('Failed to fetch'))",
+                "Promise.resolve(new Response('<html>Bad Gateway</html>', {status: 502}))",
+                "Promise.resolve(new Response('{\"nope\": 1}', {status: 200}))")):
+            with self.subTest(fake=fake):
+                key = ("office", "master_bedroom", "basement_master")[i]
+                self.wait_state(key, "off")
+                b.execute_script("""
+                    const f = window.fetch, setUrl = arguments[1];
+                    window.fetch = function (url, o) {
+                      if (String(url).indexOf(setUrl) !== -1) { window.fetch = f; return %s; }
+                      return f.apply(this, arguments);
+                    };""" % fake, key, reverse("device_control_usa_set"))
+                self.card(key).find_element("css selector", ".dc-toggle").click()
+                self.wait_state(key, "unconfirmed")
+                self.assert_neutral(key)
+        self.assertEqual(self.hub.calls, [], "the fake fetch never reached the app")
+        self.assertEqual(b.execute_script("return window.__toasts"), [])
+
+    def test_a_failed_check_keeps_it_unconfirmed(self):
+        """A status read that fails, or can't see the TV, says nothing about the write: it stays
+        "not confirmed" until a read shows the TV on or off."""
+        self.hub.unconfirmed = True
+        b = self.open(1920, 1080)
+        self.wait_state("office", "off")
+        self.card("office").find_element("css selector", ".dc-toggle").click()
+        self.wait_state("office", "unconfirmed")
+        hub = self.hub
+
+        class Down(Backend):
+            def status(self, payload):
+                raise nr.RouteError("unavailable")
+
+        nr.set_backend(Down(tvs()))
+        b.execute_script("return dcUsa.refresh()")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda d: d.find_element("id", "usa-banner").is_displayed())
+        self.assertIn("Couldn\u2019t read the TV route", b.find_element("id", "usa-banner").text)
+        self.wait_state("office", "unconfirmed")
+        # UniFi unreachable: the hub answers, but the TV's state is unknown.
+        nr.set_backend(hub)
+        hub.route_state = "unreachable"
+        hub.tvs[ROUTE][4]["state"] = "unknown"
+        hub.seq += 1
+        b.execute_script("return dcUsa.refresh()")
+        WebDriverWait(b, 10).until(lambda d: "Can\u2019t reach UniFi" in d.find_element("id", "usa-banner").text)
+        self.wait_state("office", "unconfirmed")
+        self.assertEqual(b.execute_script("return window.__toasts"), [])
+        hub.route_state = "ok"
+        hub.tvs[ROUTE][4]["state"] = "on"
+        hub.seq += 1
+        self.card("office").find_element("css selector", "[data-usa-check]").click()
+        self.wait_state("office", "on")
+        self.assertEqual(len(hub.calls), 1)
+
+    def test_a_stale_failed_read_is_dropped(self):
+        """A read that started before the one shown is dropped, failures included: a slow error from
+        before can't blank the banner's answer or the TVs."""
+        b = self.open(1920, 1080)
+        self.wait_state("office", "off")
+        gen = b.execute_script("return dcUsa.state().fetchGen")
+        self.assertTrue(b.execute_script(
+            "return dcUsa.apply({seq: 50, route_state: 'ok', tunnel: 'connected', tvs: arguments[0]}, arguments[1])",
+            tvs(office={"state": "on"})[ROUTE], gen + 10))
+        self.wait_state("office", "on")
+        self.assertFalse(b.execute_script(
+            "return dcUsa.apply({route_state: 'error', tunnel: 'unknown', tvs: [], seq: null}, arguments[0])", gen + 9))
+        self.wait_state("office", "on")
+        self.assertTrue(b.find_element("id", "usa-banner").get_attribute("hidden"))
+
+    def test_the_banner_links_to_settings_inside_the_hub(self):
+        self.hub.route_state = "invalid"
+        b = self.open(1920, 1080)
+        self.wait_state("office", "off")
+        banner = b.find_element("id", "usa-banner")
+        self.assertTrue(banner.find_element("css selector", ".fa-triangle-exclamation").is_displayed())
+        # Not in the hub's shell (this test): bold text, nothing to click.
+        self.assertEqual(banner.find_element("css selector", "b").get_attribute("textContent"), "Settings\u00a0\u2192 Network\u00a0routes")
+        self.assertEqual(banner.find_elements("css selector", "a"), [])
+        # In the shell: a link the SDK's embed.js hands to the hub (data-bdh-nav).
+        b.execute_script("window.bdh.embedded = true; return dcUsa.refresh()")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda d: banner.find_elements("css selector", "a[data-bdh-nav]"))
+        link = banner.find_element("css selector", "a[data-bdh-nav]")
+        self.assertEqual(link.get_attribute("data-bdh-nav"), "netroutes_settings")
+        self.assertEqual(link.get_attribute("textContent"), "Settings\u00a0\u2192 Network\u00a0routes")
+        colour = b.execute_script("return getComputedStyle(arguments[0]).backgroundColor", banner)
+        self.assertNotIn(colour, ("rgba(0, 0, 0, 0)", "transparent"))
+
+    def test_stopped_and_stopping(self):
+        self.hub.route_state = "stopped"
+        self.hub.stop_state = "disabled"
+        b = self.open(1920, 1080)
+        self.wait_state("office", "off")
+        banner = b.find_element("id", "usa-banner")
+        self.assertIn("Changes are stopped and the TV route is off", banner.text)
+        self.assertTrue(self.card("office").find_element("css selector", "[data-usa-input]").get_attribute("disabled"))
+        self.shot("stopped", 1920, 1080, "office")
+        self.open(390, 844)
+        self.wait_state("office", "off")
+        self.assert_fits(390)
+        self.shot("stopped", 390, 844, "office")
+        out = os.environ.get("DC_SHOTS")
+        if out:  # the banner, from the top of the tab
+            self.to_top()
+            self.settle()
+            b.save_screenshot(os.path.join(out, "usa-stopped-top-390.png"))
+        self.hub.stop_state = None  # interrupted: the hub says "stopping"
+        self.hub.seq += 1
+        b.execute_script("return dcUsa.refresh()")
+        from selenium.webdriver.support.ui import WebDriverWait
+        WebDriverWait(b, 10).until(lambda d: "hasn\u2019t confirmed" in d.find_element("id", "usa-banner").text)
+        self.assertEqual(b.find_element("id", "usa-banner").get_attribute("data-usa-route"), "stopping")
+
+    def test_guests_see_no_usa_cards(self):
+        """The guest view of the TVs tab: no switches, no banner, no usa.js, and the hub isn't asked."""
+        from selenium.webdriver.support.ui import WebDriverWait
+        b = self.browser
+        self.client.logout()
+        self.client.force_login(get_user_model().objects.create_user("usa_guest", password="x"))
+        b.delete_all_cookies()
+        b.add_cookie({"name": django_settings.SESSION_COOKIE_NAME,
+                      "value": self.client.cookies[django_settings.SESSION_COOKIE_NAME].value, "path": "/"})
+        for width, height in self.WIDTHS:
+            b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 600})
+            b.get(self.live_server_url + reverse("device_control"))
+            b.execute_script("document.querySelector('.dc-tab[data-tab=\"tvs\"]').click()")
+            WebDriverWait(b, 10).until(lambda d: d.execute_script(
+                "return getComputedStyle(document.getElementById('content-tvs')).display !== 'none'"))
+            self.assertEqual(b.find_elements("css selector", ".dc-usa, #usa-banner, #usa-config"), [])
+            self.assertFalse(b.execute_script("return !!window.dcUsa"))
+            out = os.environ.get("DC_SHOTS")
+            if out:
+                os.makedirs(out, exist_ok=True)
+                self.settle()
+                b.save_screenshot(os.path.join(out, f"usa-guest-{width}.png"))
+        self.assertEqual(self.hub.status_calls, 0)
 
     def test_unconfirmed_that_didnt_land_goes_back_with_a_toast(self):
         self.hub.unconfirmed = True
@@ -468,6 +707,12 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.assertIn("may fall back to the local internet", banner.text)
         self.assertEqual(self.note("office"), "On, but the tunnel is down.")
         self.shot("tunnel-down", 1920, 1080, "office")
+        b = self.open(390, 844)
+        self.wait_state("office", "on")
+        self.assertEqual(self.note("office"), "On, but the tunnel is down.")
+        self.assert_fits(390)
+        self.shot("tunnel-down", 390, 844, "office")
+        banner = b.find_element("id", "usa-banner")
         # The network's own route off: the network TVs say so instead of claiming USA.
         self.hub.tunnel = "connected"
         self.hub.route_state = "invalid"
@@ -480,10 +725,31 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.assert_fits(1920)
         self.shot("route-invalid", 1920, 1080, "living_room")
         for width, height in ((390, 844),):
-            self.open(width, height)
+            b = self.open(width, height)
             self.wait_state("office", "off")
             self.assert_fits(width)
             self.shot("route-invalid", width, height, "living_room")
+            # From the top of the TVs tab: the banner, then the TVs' own plug tiles, which a paused
+            # route must not dim (only the USA switches are locked).
+            self.to_top()
+            from selenium.webdriver.support.ui import WebDriverWait
+            dim_js = """
+                return Array.from(document.querySelectorAll('#content-tvs .dc-card:not(.dc-usa)'))
+                  .filter(c => parseFloat(getComputedStyle(c).opacity) < 1 || c.matches(':disabled, .pending'))
+                  .map(c => c.className);"""
+            try:  # past the tiles' fade-in
+                WebDriverWait(b, 3).until(lambda d: d.execute_script(dim_js) == [])
+            except Exception:
+                pass
+            dim = b.execute_script(dim_js)
+            self.assertEqual(dim, [], "plug tiles dimmed while the route is invalid")
+            out = os.environ.get("DC_SHOTS")
+            self.assertGreaterEqual(b.execute_script("return document.getElementById('usa-banner').getBoundingClientRect().top"), 62,
+                                    "the banner is under the navbar")
+            if out:
+                self.settle()
+                b.save_screenshot(os.path.join(out, f"usa-route-invalid-top-{width}.png"))
+        self.assertIn("fa-triangle-exclamation", b.find_element("id", "usa-banner").get_attribute("innerHTML"))
 
     def test_widths_in_between(self):
         self.hub.tvs = tvs(office={"state": "on"}, basement_master={"mode": "unmapped", "state": "unknown"})

@@ -95,8 +95,8 @@ def device_control_view(request):
         "tabs_sig": "" if preview else _tabs_sig(pub),
         "press_ms": json.dumps(press_feedback_ms()),
         # The TVs tab's "Internet via USA" rows (usa.py): admins only.
-        "usa_admin": is_admin(request),
-        "usa_cfg": usa.page_config(request) if is_admin(request) else None,
+        "usa_admin": usa.admin(request),
+        "usa_cfg": usa.page_config(request) if usa.admin(request) else None,
     })
 
 

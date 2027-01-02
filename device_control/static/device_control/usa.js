@@ -4,17 +4,22 @@
  * through an admin action ticket from the hub (bdh.actionTicket) to POST api/usa/set/.
  *
  *   loading -> off | on | mixed | unknown | network | unmapped   (from a status read)
- *   toggle  -> pending ("Switching…", locked)
+ *   toggle  -> pending ("Turning on…", locked)
  *           -> settling (confirmed by the hub's read-back; locked until the next status read)
- *           -> unconfirmed ("Not confirmed" + Check; the write may or may not have landed,
- *              so it is never sent again: a later status read says what UniFi has)
- *           -> refused (back to what it was, with a toast saying why)
- *   settling/unconfirmed + a later status read -> that state, with "Restart streaming apps on
- *   this TV" when it's what was asked for.
+ *           -> unconfirmed ("Not confirmed. Tap Check."; the write may or may not have landed,
+ *              so it is never sent again: a later status read says what UniFi has). A lost,
+ *              failed or unreadable reply to the set is unconfirmed too: it may have been sent.
+ *           -> refused (the hub said no before writing: back to what it was, with a toast)
+ *   settling/unconfirmed + a later status read that shows the TV on or off -> that state, with
+ *   "Restart streaming apps." when it's what was asked for. A read that fails (or can't see the
+ *   route) leaves an unconfirmed change unconfirmed.
  *
- * Statuses carry the hub's seq: one older than the last shown (or than a change's) is dropped,
- * so a slow read from before a change can't flip the toggle back. The route (invalid, stopped,
- * unreachable, not set up) and the tunnel are shown apart from each TV's own state. */
+ * Every state is what UniFi has *configured* (read back), never where the traffic was seen to go.
+ *
+ * Statuses carry the hub's seq: one older than the last shown (or than a change's) is dropped, and
+ * a read that finished after a newer one (fetchGen) is dropped too, failures included, so a slow
+ * read from before a change can't flip the toggle back. The route (invalid, stopped, unreachable,
+ * not set up) and the tunnel are shown in the banner, apart from each TV's own state. */
 (function () {
     'use strict';
     var cfgEl = document.getElementById('usa-config');
@@ -26,17 +31,21 @@
 
     var minSeq = -1;    // the newest seq shown or written; older statuses are dropped
     var fetchGen = 0;   // bumps per status read; a change waits for a read started after it
+    var shownGen = 0;   // the newest read drawn; a read that started before it is dropped
     var local = {};     // tv key -> {phase, want, gen, until}
     var last = null;    // the last status drawn
 
+    // {s} is "Settings → Network routes": a link when the hub can take us there, else bold text.
     var ROUTE_TEXT = {
-        invalid: 'The USA route was changed in UniFi, so the USA switches are paused. Fix it in Settings, Network routes.',
-        stopped: 'USA changes are stopped in Settings, Network routes.',
+        invalid: 'The TV route was changed in UniFi, so these switches are paused. Fix it in {s}.',
+        stopped: 'Changes are stopped and the TV route is off. Allow them again in {s}.',
+        stopping: 'Changes are stopped, but UniFi hasn\u2019t confirmed the TVs are off. Check in {s}.',
         unreachable: 'Can\u2019t reach UniFi right now, so these may be out of date.',
-        not_configured: 'USA isn\u2019t set up yet. Pick each TV\u2019s UniFi client in Settings, Network routes.',
-        error: 'Couldn\u2019t read the USA settings from the hub.',
+        not_configured: 'Not set up yet. Pick each TV in {s}.',
+        error: 'Couldn\u2019t read the TV route from the hub.',
     };
-    var TUNNEL_DOWN = 'The USA tunnel is down. TVs set to USA may fall back to the local internet until it\u2019s back.';
+    var TUNNEL_DOWN = 'The tunnel to Mercer Island is down. TVs that are on may fall back to the local internet until it\u2019s back.';
+    var SETTINGS = 'Settings\u00a0\u2192 Network\u00a0routes';
 
     function cards() { return Array.prototype.slice.call(document.querySelectorAll('.dc-usa[data-usa-tv]')); }
     function keyOf(card) { return card.getAttribute('data-usa-tv').replace(/-/g, '_'); }
@@ -70,20 +79,41 @@
         t._h = setTimeout(function () { t.classList.remove('show'); }, 6000);
     }
 
+    // Only inside a hub's shell (embed.js knows the hub's origin) does a data-bdh-nav link go anywhere.
+    function canNavigate() { return !!window.bdh && window.bdh.embedded === true; }
+
+    function routeKey() {
+        if (!last || !last.route_state || last.route_state === 'ok') return '';
+        if (last.route_state === 'stopped') return last.stop_state === 'disabled' ? 'stopped' : 'stopping';
+        return ROUTE_TEXT[last.route_state] ? last.route_state : 'error';
+    }
+
     function drawBanner() {
         var el = document.getElementById('usa-banner');
         if (!el) return;
-        var text = '', bad = false;
-        if (last && last.route_state && last.route_state !== 'ok') {
-            text = ROUTE_TEXT[last.route_state] || ROUTE_TEXT.error;
-            bad = last.route_state === 'invalid' || last.route_state === 'error';
-        } else if (last && last.tunnel === 'down') {
-            text = TUNNEL_DOWN;
-        }
-        el.textContent = text;
+        var span = el.querySelector('[data-usa-banner-text]');
+        var key = routeKey();
+        var text = key ? ROUTE_TEXT[key] : (last && last.tunnel === 'down' ? TUNNEL_DOWN : '');
+        while (span.firstChild) span.removeChild(span.firstChild);
+        var bits = text.split('{s}');
+        bits.forEach(function (bit, i) {
+            if (i) {
+                var where;
+                if (canNavigate()) {
+                    where = document.createElement('a');
+                    where.href = '#';
+                    where.setAttribute('data-bdh-nav', 'netroutes_settings');
+                    where.setAttribute('data-usa-settings', '');
+                } else {
+                    where = document.createElement('b');
+                }
+                where.textContent = SETTINGS;
+                span.appendChild(where);
+            }
+            if (bit) span.appendChild(document.createTextNode(bit));
+        });
         el.hidden = !text;
-        el.classList.toggle('is-error', bad);
-        el.setAttribute('data-usa-route', last ? (last.route_state || '') : '');
+        el.setAttribute('data-usa-route', key || (last ? (last.route_state || '') : ''));
         el.setAttribute('data-usa-tunnel', last ? (last.tunnel || '') : '');
     }
 
@@ -102,12 +132,11 @@
         if (l && (l.phase === 'pending' || l.phase === 'settling')) {
             state = 'pending';
             checked = l.want;
-            text = l.phase === 'pending' ? (l.want ? 'Switching to USA\u2026' : 'Switching to local\u2026') : 'Checking\u2026';
+            text = l.phase === 'pending' ? (l.want ? 'Turning on\u2026' : 'Turning off\u2026') : 'Checking\u2026';
         } else if (l && l.phase === 'unconfirmed') {
+            // Neutral: neither on nor off until a read shows which (UX #82).
             state = 'unconfirmed';
-            checked = l.want;
-            tone = 'warn';
-            text = 'Not confirmed. UniFi may not have it yet.';
+            text = 'Not confirmed. Tap Check.';
         } else if (!last) {
             state = 'loading';
             text = 'Checking\u2026';
@@ -119,18 +148,18 @@
             showToggle = false;
             text = tv.state === 'on' ? 'Via USA (network)'
                 : tv.state === 'off' ? 'Local internet (the network\u2019s USA route is off)'
-                : 'Via USA (network), can\u2019t check now';
-            if (tv.state !== 'on') tone = 'warn';
+                : 'Unknown';
+            if (tv.state === 'off') tone = 'warn';
         } else if (tv.mode === 'unmapped') {
             state = 'unmapped';
-            text = 'Not set up. Pick its UniFi client in Settings, Network routes.';
+            text = 'Not set up. Pick it in ' + SETTINGS + '.';
         } else if (tv.state === 'on' || tv.state === 'off') {
             state = tv.state;
             checked = tv.state === 'on';
             locked = !routeOk;
-            text = checked ? 'On. Its streaming apps see the USA.' : 'Off. Local internet.';
+            text = checked ? 'On.' : 'Off. Local internet.';
+            if (checked && l && l.hint) text = 'On. Restart streaming apps.';
             if (checked && last.tunnel === 'down') { text = 'On, but the tunnel is down.'; tone = 'warn'; }
-            if (l && l.hint) text = (checked ? 'On' : 'Off') + '. Restart streaming apps on this TV.';
         } else if (tv.state === 'mixed') {
             state = 'mixed';
             locked = !routeOk;
@@ -149,15 +178,20 @@
         wrap.hidden = !showToggle;
         input.checked = checked;
         input.disabled = locked;
-        label.textContent = state === 'pending' ? '' : (checked ? 'USA' : 'Off');
-        label.classList.toggle('is-on', checked);
+        label.textContent = (state === 'pending' || state === 'unconfirmed') ? '' : (checked ? 'On' : 'Off');
+        label.classList.toggle('is-on', checked && state !== 'pending');
         check.hidden = state !== 'unconfirmed';
     }
 
     function drawAll() { drawBanner(); cards().forEach(draw); }
 
-    /* A status read (gen = the read's fetchGen). Returns false when it's older than what's shown. */
+    /* A status read (gen = the read's fetchGen). Returns false when it's older than what's shown.
+     * A failed read (no seq) still counts as shown, but never settles an unconfirmed change. */
     function apply(data, gen) {
+        if (typeof gen === 'number') {
+            if (gen < shownGen) return false;
+            shownGen = gen;
+        }
         if (typeof data.seq === 'number') {
             if (data.seq < minSeq) return false;
             minSeq = data.seq;
@@ -170,6 +204,8 @@
             var now = tv && tv.state;
             if (now === (l.want ? 'on' : 'off')) {
                 local[key] = {phase: 'done', want: l.want, hint: true, until: Date.now() + HINT_MS};
+            } else if (l.phase === 'unconfirmed' && now !== 'on' && now !== 'off' && now !== 'mixed') {
+                // The read couldn't see the TV (hub or UniFi down): still not confirmed.
             } else {
                 delete local[key];
                 var card = document.querySelector('.dc-usa[data-usa-tv="' + key.replace(/_/g, '-') + '"]');
@@ -184,13 +220,11 @@
     function refresh() {
         if (!cards().length) return Promise.resolve();
         var gen = ++fetchGen;
+        var failed = {route_state: 'error', tunnel: 'unknown', tvs: [], seq: null};
         reading = fetch(CFG.status_url, {cache: 'no-store', credentials: 'same-origin'})
             .then(function (r) { return r.json(); })
-            .then(function (d) {
-                if (d && d.ok) apply(d, gen);
-                else apply({route_state: 'error', tunnel: 'unknown', tvs: [], seq: null}, gen);
-            })
-            .catch(function () { apply({route_state: 'error', tunnel: 'unknown', tvs: [], seq: null}, gen); });
+            .then(function (d) { apply(d && d.ok ? d : failed, gen); })
+            .catch(function () { apply(failed, gen); });
         return reading;
     }
 
@@ -203,6 +237,16 @@
         return window.bdh.actionTicket({op: 'network_routes.set', args: {route: ROUTE, tv: key, on: want}, request_id: newId()});
     }
 
+    /* The set's reply: {ok: true, ...}, a refusal {code} (nothing was written), or null when it may
+     * have been sent (no reply, not JSON, or not an answer this app wrote). */
+    function readReply(r) {
+        return r.json().then(function (d) {
+            if (d && d.ok === true) return d;
+            if (d && d.ok === false && typeof d.error === 'string') return {refused: d.error};
+            return null;
+        }, function () { return null; });
+    }
+
     function change(card, want) {
         var key = keyOf(card);
         var tv = tvOf(key);
@@ -212,36 +256,36 @@
         }
         local[key] = {phase: 'pending', want: want};
         draw(card);
-        return ticketFor(key, want)
-            .then(function (t) {
-                return fetch(CFG.set_url, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': CFG.csrf},
-                    body: JSON.stringify({tv: key, on: want, request_id: t.request_id, bdh_ticket: t.ticket}),
-                }).then(function (r) { return r.json(); });
-            })
-            .then(function (d) {
-                if (!d || !d.ok) {
-                    var e = new Error((d && d.error) || 'failed');
-                    e.code = d && d.error;
-                    throw e;
-                }
+        function unconfirmed() {
+            local[key] = {phase: 'unconfirmed', want: want, gen: fetchGen};
+            draw(card);
+        }
+        function refused(code) {
+            delete local[key];
+            draw(card);
+            toast(card, message(code));
+        }
+        return ticketFor(key, want).then(function (t) {
+            // From here on the change may reach the hub: anything but a readable answer is unconfirmed.
+            return fetch(CFG.set_url, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': CFG.csrf},
+                body: JSON.stringify({tv: key, on: want, request_id: t.request_id, bdh_ticket: t.ticket}),
+            }).then(readReply, function () { return null; }).then(function (d) {
+                if (d === null) return unconfirmed();
+                if (d.refused) return refused(d.refused);
                 if (typeof d.seq === 'number' && d.seq > minSeq) minSeq = d.seq;
-                if (d.result === 'unconfirmed') {
-                    local[key] = {phase: 'unconfirmed', want: want, gen: fetchGen};
+                if (d.result === 'confirmed' || d.result === 'unchanged') {
+                    local[key] = {phase: 'settling', want: want, gen: fetchGen};
                     draw(card);
-                    return;
+                    return refresh();
                 }
-                local[key] = {phase: 'settling', want: want, gen: fetchGen};
-                draw(card);
-                return refresh();
-            })
-            .catch(function (err) {
-                delete local[key];
-                draw(card);
-                toast(card, message(err && err.code));
+                return unconfirmed();
             });
+        }, function (err) {
+            refused(err && err.code);  // no ticket: nothing was sent
+        });
     }
 
     function tvsActive() {

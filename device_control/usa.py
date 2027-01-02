@@ -15,6 +15,7 @@ import logging
 from bdh_sdk import is_admin
 from bdh_sdk import network_routes as nr
 from bdh_sdk.appliances import ticket as request_ticket
+from bdh_sdk.identity import signed_admin
 from django.http import JsonResponse
 from django.views.decorators.http import require_GET, require_POST
 
@@ -23,6 +24,17 @@ from .device_config import USA_TV_KEYS
 log = logging.getLogger(__name__)
 
 ROUTE = "tvs_via_usa"
+
+
+def admin(request):
+    """An admin, by the hub's signature when there is one: in a container every request carries the
+    hub-signed identity, and only a staff user in *admin mode* counts (a staff user viewing in guest
+    mode is not). Without the hub's middleware (dev runserver, unit tests) the Django user decides."""
+    identity = getattr(request, "bdh_identity", None)
+    if identity is not None:
+        return signed_admin(identity)
+    return is_admin(request)
+
 
 #: What the page says for a refusal (``RouteError.code``); anything else gets DEFAULT_MESSAGE.
 MESSAGES = {
@@ -33,13 +45,13 @@ MESSAGES = {
     "authority_changed": "Your sign-in or the app's access changed. Reload and try again.",
     "config_changed": "The USA settings changed. Try again.",
     "busy": "Another change is in progress. Try again in a moment.",
-    "route_invalid": "The USA route was changed in UniFi. Fix it in Settings, Network routes.",
-    "stopped": "USA changes are stopped in Settings, Network routes.",
-    "not_configured": "The USA route isn't set up yet (Settings, Network routes).",
+    "route_invalid": "The route was changed in UniFi. Fix it in Settings\u00a0\u2192 Network\u00a0routes.",
+    "stopped": "Changes are stopped in Settings\u00a0\u2192 Network\u00a0routes.",
+    "not_configured": "Not set up yet (Settings\u00a0\u2192 Network\u00a0routes).",
     "unifi_error": "UniFi didn't take the change, so nothing changed. Try again.",
     "invalid": "That TV can't be changed here.",
     # From the hub's ticket mint (bdh.actionTicket), before anything is sent.
-    "not_found": "That TV isn't set up for USA. Pick its UniFi client in Settings, Network routes.",
+    "not_found": "That TV isn't set up. Pick it in Settings\u00a0\u2192 Network\u00a0routes.",
     "not_granted": "This app isn't allowed to change the USA route. Check its permissions in Settings.",
     "rate_limited": "Too many changes at once. Wait a moment and try again.",
     "no_shell": "Open Controls on the hub to change this.",
@@ -50,7 +62,7 @@ DEFAULT_MESSAGE = "Couldn't change it. Try again."
 HTTP = {"invalid": 400, "bad_ticket": 400, "forbidden": 403, "authority_changed": 403,
         "admin_only": 403, "unifi_error": 502, "unavailable": 502}
 
-STATUS_KEYS = ("seq", "route_state", "tunnel")
+STATUS_KEYS = ("seq", "route_state", "tunnel", "stop_state")
 TV_KEYS = ("key", "label", "mode", "state")
 
 
@@ -77,7 +89,7 @@ def _public(answer):
 
 @require_GET
 def usa_status(request):
-    if not is_admin(request):
+    if not admin(request):
         return _no("admin_only", 403)
     try:
         answer = nr.status(ROUTE)
@@ -91,7 +103,7 @@ def usa_status(request):
 
 @require_POST
 def usa_set(request):
-    if not is_admin(request):
+    if not admin(request):
         return _no("admin_only", 403)
     try:
         body = json.loads(request.body or b"{}")
