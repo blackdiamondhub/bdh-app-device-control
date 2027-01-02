@@ -337,8 +337,22 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         if os.environ.get("DC_SLOW"):  # a slow CI runner, to flush out timing assumptions
             b.execute_cdp_cmd("Emulation.setCPUThrottlingRate", {"rate": int(os.environ["DC_SLOW"])})
         b.get(self.live_server_url + reverse("device_control"))
-        WebDriverWait(b, 15).until(lambda d: d.execute_script(
-            "return !!window.dcUsa && !!window.dcUsa.state().last"))
+        # The page's own readiness signal (its first status result, good or failed); 15 s is a cap.
+        b.set_script_timeout(15)
+        try:
+            b.execute_async_script("""
+                const done = arguments[arguments.length - 1];
+                (function wait() {
+                  if (window.dcUsa) window.dcUsa.ready.then(() => done(true));
+                  else setTimeout(wait, 20);
+                })();""")
+        except Exception:
+            raise AssertionError("no first status: " + json.dumps(b.execute_script("""
+                const nav = performance.getEntriesByType('navigation')[0] || {};
+                return {ready: document.readyState, dcUsa: !!window.dcUsa, now: performance.now(),
+                        dcl: nav.domContentLoadedEventEnd, load: nav.loadEventEnd,
+                        res: performance.getEntriesByType('resource').map(e => [e.name.replace(location.origin, ''),
+                             Math.round(e.startTime), Math.round(e.responseEnd)])};"""))) from None
         # A stand-in for the hub shell's ticket mint (the page isn't framed here).
         b.execute_script("""
             window.__tickets = [];
@@ -515,6 +529,42 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         self.assertGreaterEqual(box["checkTop"], max(box["toggleBottom"], box["noteBottom"]) - 0.5, box)
         self.assertGreaterEqual(box["checkH"], 48, box)
         self.assert_fits(390)
+
+    def test_a_status_read_that_never_answers_is_a_failed_read_and_is_tried_again(self):
+        """A status read that never answers (a stalled connection) mustn't leave the page with no
+        state until the next poll: after ~8 s it counts as failed (ready resolves, the banner says
+        so), and the first read is tried again within seconds, without a tab click or a Check."""
+        b = self.browser
+        hang = b.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            (function () {
+              const f = window.fetch, url = %s;
+              let hung = false;
+              window.fetch = function (u) {
+                if (!hung && String(u).indexOf(url) !== -1) {
+                  hung = true;
+                  window.__hungAt = performance.now();
+                  return new Promise(function () {});  // never answers, ignores the abort
+                }
+                return f.apply(this, arguments);
+              };
+            })();""" % json.dumps(reverse("device_control_usa"))})
+        self.addCleanup(b.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": hang["identifier"]})
+        b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+        b.get(self.live_server_url + reverse("device_control"))
+        b.set_script_timeout(15)
+        first = b.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            window.dcUsa.ready.then(s => done({route: s.route_state, seq: s.seq,
+                                                after: performance.now() - window.__hungAt}));""")
+        self.assertEqual((first["route"], first["seq"]), ("error", None), first)
+        self.assertGreaterEqual(first["after"], 7500, first)
+        self.assertEqual(self.hub.status_calls, 0, "the hung read never reached the app")
+        # The retry, on its own: no tab click, no Check.
+        self.wait_state("office", "off", timeout=6)
+        self.assertEqual(self.hub.status_calls, 1)
+        self.assertEqual(b.execute_script("return dcUsa.state().last.route_state"), "ok")
 
     def test_a_lost_reply_to_a_set_is_unconfirmed_not_refused(self):
         """A set whose reply is lost (network error, a proxy's HTML 502, JSON that isn't an answer) may

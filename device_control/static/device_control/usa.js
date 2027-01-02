@@ -224,15 +224,48 @@
         return true;
     }
 
+    /* Each status read is bounded: a read that hasn't answered in READ_MS counts as failed (the
+     * banner says so) instead of leaving the page with no state until the next poll. The first
+     * read that fails is tried again once, soon. ready resolves with the first result, good or
+     * failed (Selenium waits on it). */
+    var READ_MS = 8000;
+    var FIRST_RETRY_MS = 2000;
+    var firstRetried = false;
+    var readyDone = false, readyResolve;
+    var ready = new Promise(function (resolve) { readyResolve = resolve; });
+    function settle(data, gen) {
+        apply(data, gen);
+        if (!readyDone) {
+            readyDone = true;
+            readyResolve(last);
+        }
+        if (data.seq === null && !firstRetried) {
+            firstRetried = true;
+            setTimeout(refresh, FIRST_RETRY_MS);
+        } else if (data.seq !== null) {
+            firstRetried = true;  // a good read: later failures wait for the poll or Check
+        }
+    }
+
     var reading = null;
     function refresh() {
         if (!cards().length) return Promise.resolve();
         var gen = ++fetchGen;
         var failed = {route_state: 'error', tunnel: 'unknown', tvs: [], seq: null};
-        reading = fetch(CFG.status_url, {cache: 'no-store', credentials: 'same-origin'})
-            .then(function (r) { return r.json(); })
-            .then(function (d) { apply(d && d.ok ? d : failed, gen); })
-            .catch(function () { apply(failed, gen); });
+        var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer;
+        var timeout = new Promise(function (resolve, reject) {
+            timer = setTimeout(function () {
+                if (ctl) ctl.abort();
+                reject(new Error('timeout'));
+            }, READ_MS);
+        });
+        var read = fetch(CFG.status_url, {cache: 'no-store', credentials: 'same-origin', signal: ctl ? ctl.signal : undefined})
+            .then(function (r) { return r.json(); });
+        reading = Promise.race([read, timeout])
+            .then(function (d) { settle(d && d.ok ? d : failed, gen); },
+                  function () { settle(failed, gen); })
+            .then(function () { clearTimeout(timer); });
         return reading;
     }
 
@@ -320,6 +353,7 @@
         apply: apply,
         refresh: refresh,
         change: change,
-        state: function () { return {minSeq: minSeq, fetchGen: fetchGen, local: JSON.parse(JSON.stringify(local)), last: last}; },
+        ready: ready,
+        state: function () { return {minSeq: minSeq, fetchGen: fetchGen, local: JSON.parse(JSON.stringify(local)), last: last, ready: readyDone}; },
     };
 })();
