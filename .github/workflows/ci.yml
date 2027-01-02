@@ -10,7 +10,7 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@feat/network-routes-82
     with:
       app_id: device_control
-      # Temporary until SDK 0.69.0b1 and hub #617 land (swap both back before merge): the SDK branch's
-      # app-ci installs uvicorn, and the #617 hub has netroutes, so the real iframe tests run, not skip.
+      # Temporary until SDK 0.69.0b1 is released (swap both back to @v0 / the tag before merge): the SDK
+      # branch's app-ci installs uvicorn for the real iframe tests. They run once hub main has netroutes
+      # (#617); hub_ref can't point at #617 before then, as app-ci rejects its draft SDK archive pin.
       sdk_ref: feat/network-routes-82
-      hub_ref: feat/usa-route-82
