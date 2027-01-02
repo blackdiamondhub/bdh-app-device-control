@@ -30,6 +30,20 @@ class DeviceConfigTests(TestCase):
             self.assertIn("icon", tab)
             self.assertIn("devices", tab)
 
+    def test_sonos_tiles_use_the_tvs_power_icon(self):
+        """The Sonos tab only switches PDU outlets, so its tiles show the TVs tiles' power
+        icon; like the TVs tab, the tab strip keeps an icon for what is in it (#81)."""
+        tabs = {tab["key"]: tab for tab in TABS}
+        tv_icons = {dev["icon"] for devs in tabs["tvs"]["devices"].values() for dev in devs}
+        self.assertEqual(len(tv_icons), 1, tv_icons)
+        power_icon = tv_icons.pop()
+        self.assertEqual(tabs["tvs"]["icon"], "fa-tv")
+        self.assertEqual(tabs["sonos"]["icon"], "fa-music")
+        for devs in tabs["sonos"]["devices"].values():
+            for dev in devs:
+                self.assertTrue(dev["entity_id"].startswith("switch.pdu_"), dev["entity_id"])
+                self.assertEqual(dev["icon"], power_icon, dev["entity_id"])
+
     def test_get_all_entity_ids_returns_set(self):
         ids = get_all_entity_ids()
         self.assertIsInstance(ids, set)
