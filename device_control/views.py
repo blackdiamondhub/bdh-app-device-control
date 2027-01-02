@@ -15,7 +15,7 @@ from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_POST
 
-from . import appliances
+from . import appliances, usa
 from .device_config import TABS, get_all_entity_ids
 from .ha_client import (
     HA_ERRORS,
@@ -94,6 +94,9 @@ def device_control_view(request):
         "show_plan": show_plan,
         "tabs_sig": "" if preview else _tabs_sig(pub),
         "press_ms": json.dumps(press_feedback_ms()),
+        # The TVs tab's "Internet via USA" rows (usa.py): admins only.
+        "usa_admin": is_admin(request),
+        "usa_cfg": usa.page_config(request) if is_admin(request) else None,
     })
 
 

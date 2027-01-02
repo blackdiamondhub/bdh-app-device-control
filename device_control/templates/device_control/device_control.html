@@ -173,6 +173,24 @@
     .dc-powercycle-btn.cycling { background: rgba(255,195,107,.22); border-color: rgba(255,195,107,.45); color: var(--warm); pointer-events: none; }
     .dc-powercycle-countdown { display: inline-block; min-width: 18px; text-align: center; font-weight: 700; }
 
+    /* ── TVs: "Internet via USA" (admins only, usa.js) ── */
+    .dc-usa-banner { margin: 0 0 1rem; padding: .8rem 1rem; border-radius: 14px; border: 1px solid rgba(255,195,107,.4);
+                     background: rgba(255,195,107,.1); color: #ffe2b8; font-size: .92rem; line-height: 1.4; }
+    .dc-usa-banner.is-error { border-color: rgba(255,107,107,.5); background: rgba(255,107,107,.1); color: #ffc9c9; }
+    .dc-usa.usa-on { background: linear-gradient(150deg, rgba(124,196,255,.17), rgba(124,196,255,.04)); border-color: rgba(124,196,255,.32);
+                    box-shadow: 0 10px 30px rgba(124,196,255,.1); }
+    .dc-usa.usa-on .dc-card-icon-col { background: radial-gradient(circle, rgba(124,196,255,.4), rgba(124,196,255,.1) 70%); box-shadow: 0 0 22px rgba(124,196,255,.3); }
+    .dc-usa.usa-on .dc-card-icon { color: #eaf6ff; }
+    .dc-usa .dc-toggle input:checked + .dc-toggle-track { background: linear-gradient(160deg, #7cc4ff, #4a9eea); box-shadow: 0 0 16px rgba(124,196,255,.35); }
+    .dc-usa .dc-toggle-label.is-on { color: var(--accent); }
+    .dc-usa .dc-toggle::before { content: ''; position: absolute; inset: -8px -4px; }
+    .dc-usa-note { font-size: .8rem; line-height: 1.3; color: rgba(232,238,245,.6); }
+    .dc-usa.is-warn .dc-usa-note { color: var(--warm); }
+    .dc-usa[data-usa-state="pending"] .dc-toggle-track { opacity: .55; }
+    .dc-usa-check { min-height: 48px; min-width: 48px; padding: 0 1rem; border-radius: 999px; border: 1px solid rgba(124,196,255,.45);
+                    background: rgba(124,196,255,.14); color: #cfe8ff; font-size: .8rem; font-weight: 600; cursor: pointer; }
+    .dc-usa-check:hover { background: rgba(124,196,255,.28); color: #fff; }
+
     /* ── Scenes ── */
     .sc-msg { text-align: center; padding: 3rem 1rem; color: rgba(232,238,245,.55); }
     .sc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 1rem; }
@@ -287,6 +305,9 @@
             <p>Loading devices...</p>
         </div>
         <div id="content-{{ tab.key }}" style="display:none;">
+            {% if tab.key == "tvs" and usa_admin %}
+            <div class="dc-usa-banner" id="usa-banner" role="status" hidden></div>
+            {% endif %}
             {% for group_name, devices in tab.devices.items %}
             <div class="dc-group-panel{% if tab.key == "lights" %} dc-group-rooms{% endif %}">
             <div class="dc-group-header">{{ group_name }}</div>
@@ -398,6 +419,30 @@
                         </div>
                     </div>
                     {% endfor %}
+                    {% if tab.key == "tvs" and usa_admin %}
+                    {# Admins only: this TV's internet through the USA (usa.js, #82) #}
+                    <div class="dc-card dc-usa" data-usa-tv="{{ group_name|slugify }}" data-usa-name="{{ group_name }}" data-usa-state="loading">
+                        <div class="dc-card-icon-col">
+                            <i class="fas fa-flag-usa dc-card-icon"></i>
+                        </div>
+                        <div class="dc-card-body">
+                            <div class="dc-card-title">
+                                <span class="dc-card-name">Internet via USA</span>
+                                <span class="dc-usa-note" data-usa-note aria-live="polite">Checking…</span>
+                            </div>
+                            <div class="dc-actions">
+                                <div class="dc-toggle-wrapper" data-usa-toggle>
+                                    <span class="dc-toggle-label" data-usa-label>Off</span>
+                                    <label class="dc-toggle">
+                                        <input type="checkbox" data-usa-input disabled aria-label="{{ group_name }} TV: internet via USA">
+                                        <span class="dc-toggle-track"></span>
+                                    </label>
+                                </div>
+                                <button type="button" class="dc-usa-check" data-usa-check hidden>Check</button>
+                            </div>
+                        </div>
+                    </div>
+                    {% endif %}
                 </div>
             {% endif %}
             </div>{# /dc-group-panel #}
@@ -1181,6 +1226,10 @@
         });
     }
 </script>
+{% if usa_admin %}
+{{ usa_cfg|json_script:"usa-config" }}
+<script src="{% static 'device_control/usa.js' %}"></script>
+{% endif %}
 {% if show_plan %}
 <link rel="stylesheet" href="{% static 'device_control/plan/plan-view.css' %}">
 <script src="{% static 'device_control/plan/plan-icons.js' %}"></script>
