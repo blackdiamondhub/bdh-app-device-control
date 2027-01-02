@@ -683,6 +683,17 @@ class UsaBrowserTests(StaticLiveServerTestCase):
         from selenium.webdriver.support.ui import WebDriverWait
         WebDriverWait(b, 10).until(lambda d: "hasn\u2019t confirmed" in d.find_element("id", "usa-banner").text)
         self.assertEqual(b.find_element("id", "usa-banner").get_attribute("data-usa-route"), "stopping")
+        # Round 3 item 4: a stored "stopped" record but a fresh read that shows the route on. The hub
+        # answers "unconfirmed", and the page never calls that off.
+        self.hub.stop_state = "disabled"
+        self.hub.seq += 1
+        b.execute_script("return dcUsa.refresh()")
+        WebDriverWait(b, 10).until(lambda d: d.find_element("id", "usa-banner").get_attribute("data-usa-route") == "stopped")
+        self.hub.stop_state = "unconfirmed"
+        self.hub.seq += 1
+        b.execute_script("return dcUsa.refresh()")
+        WebDriverWait(b, 10).until(lambda d: "hasn\u2019t confirmed" in d.find_element("id", "usa-banner").text)
+        self.assertNotIn("route is off", b.find_element("id", "usa-banner").text)
 
     def test_fixed_tvs_keep_the_tunnel_warning_whatever_the_tv_route_does(self):
         """CR3-5: the TV route stopped (or changed in UniFi) and the tunnel down: the fixed TVs' notes and the

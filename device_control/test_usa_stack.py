@@ -116,14 +116,19 @@ class FrontDoor:
 
 @tag("selenium")
 @unittest.skipUnless(HUB, "needs the hub's netroutes app and Selenium helpers (BlackDiamondHub #617)")
-@unittest.skipUnless(UVICORN, "needs uvicorn (the SDK runtime's server)")
-@unittest.skipUnless(shutil.which("chromedriver"), "needs chromedriver")
-@unittest.skipUnless(connection.vendor == "postgresql", "the hub's route lock needs Postgres")
 class UsaThroughTheHubShellTests(Setup, SeleniumTestCase):
+    """Skipped only on an older hub without netroutes. On a hub that has it, anything else missing fails
+    the run loudly instead of skipping it (round 3 item 6): Chrome's driver comes from Selenium Manager
+    as in every hub Selenium test, and uvicorn and Postgres must be there."""
     FRAME = ("id", "bdh-app-frame")
 
     @classmethod
     def setUpClass(cls):
+        missing = [what for what, ok in (
+            ("uvicorn (pip install 'bdh-sdk[runtime]' or uvicorn; the SDK's app-ci installs it)", UVICORN),
+            ("Postgres (the hub's route lock)", connection.vendor == "postgresql")) if not ok]
+        if missing:
+            raise AssertionError("the real iframe tests can't run on this hub without: " + "; ".join(missing))
         cls.app_port, cls.broker_port = free_port(), free_port()
         # In app CI the hub also loads this app in-process; here the hub must run it as a container app
         # (it ignores an install that clashes with an in-process plugin of the same id).
@@ -349,6 +354,39 @@ class UsaThroughTheHubShellTests(Setup, SeleniumTestCase):
                                       args: {route: 'tvs_via_usa', tv: 'office', on: true}, request_id: 'g2'})})
               .then(r => r.text().then(t => done([r.status, t])), e => done([0, String(e)]));""")
         self.assertIn(minted[0], (403, 404), minted)
+
+    def test_a_stalled_tunnel_check_still_shows_the_tvs(self):
+        """Round 3 item 5, stacked: UniFi answers the route but its VPN-health endpoint hangs on every read.
+        The hub cuts the health read at its own bound and still answers the TV states inside the page's
+        8 s, so the first status read draws them (no failed read, no retry) with the tunnel unknown."""
+        from netroutes import core
+        from netroutes.tests import fixtures as fx
+        from netroutes.unifi import UnifiError
+
+        route = self.fake.route()  # Office on, as a confirmed toggle leaves it
+        route["enabled"], route["target_devices"] = True, [{"client_mac": fx.OFFICE, "type": "CLIENT"}]
+        fake = self.fake
+
+        def stalled():
+            time.sleep(max(0.0, (fake.deadline or time.monotonic()) - time.monotonic()))
+            raise UnifiError("unifi_timeout")
+        fake.vpn_connections = stalled  # every read, not just the first
+        self.assertLess(core.STATUS_ROUTES_S + core.STATUS_HEALTH_S, 8.0 - 1.0)
+        login_via_browser(self.browser, self.live_server_url, "stefan")
+        b = self.open_tvs()
+        b.set_script_timeout(20)
+        first = b.execute_async_script("""
+            const done = arguments[0];
+            dcUsa.ready.then(() => done(dcUsa.state()), e => done({error: String(e)}));""")
+        self.assertTrue(first.get("ready"), first)
+        # The first result was a status, not a failed read (a failed read leaves ``last`` empty).
+        self.assertEqual((first["last"] or {}).get("route_state"), "ok", first)
+        self.assertEqual(first["last"]["tunnel"], "unknown")
+        self.wait_state("office", "on", timeout=3)
+        self.assertEqual(self.note("office"), "On.")
+        self.assertEqual(self.card("master_bedroom").get_attribute("data-usa-state"), "off")
+        banner = b.find_element("id", "usa-banner")
+        self.assertEqual(banner.get_attribute("data-usa-tunnel"), "unknown")
 
     def fake_mac(self):
         from netroutes.tests import fixtures as fx
