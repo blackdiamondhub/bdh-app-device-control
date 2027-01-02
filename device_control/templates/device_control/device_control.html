@@ -273,7 +273,8 @@
              data-plan-url="{% url 'device_control_plan' %}"
              data-states-url="{% url 'device_control_plan_states' %}"
              data-action-url="{% url 'device_control_plan_action' %}"
-             data-floor-off-url="{% url 'device_control_plan_floor_off' %}">
+             data-floor-off-url="{% url 'device_control_plan_floor_off' %}"
+             data-press-ms="{{ press_ms }}">
             <div class="dcp-msg" id="dcp-msg"><i class="fas fa-spinner fa-spin"></i> Loading the plan…</div>
         </div>
         {% endif %}

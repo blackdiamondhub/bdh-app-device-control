@@ -180,6 +180,35 @@
     cursor: pointer; padding: 0 18px;
 }
 .dcp-panel-btn:active, .dcp-floor-off:active { background: #22324f; }
+/* A cover's Up / Stop / Down (#80). The button is the hit target and never
+   changes size; its face carries the look (and the .97 press scale). */
+.dcp-panel.dcp-panel-cover { width: 200px; }
+.dcp-panel-btn.dcp-cmd, .dcp-panel-btn.dcp-cmd:active {
+    display: flex; padding: 0; background: none; border: 0; border-radius: 10px;
+}
+.dcp-cmd-face {
+    flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px;
+    min-height: 52px; padding: 0 10px; border-radius: 10px; white-space: nowrap;
+    background: #172238; color: var(--dcp-text); border: 1px solid rgba(200, 215, 240, .3);
+    transition: transform .08s;
+}
+/* The press repaints the face: its insides never take the pointer, so the
+   press and the release both land on the button and the click fires. */
+.dcp-cmd-face, .dcp-cmd-face * { pointer-events: none; }
+.dcp-cmd-face svg { flex: none; }
+.dcp-sr {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+.dcp-cmd[data-phase] .dcp-cmd-face { color: #fff; }
+.dcp-cmd[data-phase="pressed"] .dcp-cmd-face { background: #1d6fc0; border-color: #1d6fc0; transform: scale(.97); }
+.dcp-cmd[data-phase="sent"] .dcp-cmd-face { background: #15803d; border-color: #15803d; }
+.dcp-cmd[data-phase="notsent"] .dcp-cmd-face { background: #b91c1c; border-color: #b91c1c; }
+.dcp-cmd[data-phase="unconfirmed"] .dcp-cmd-face { background: #b45309; border-color: #b45309; }
+@media (prefers-reduced-motion: reduce) {
+    .dcp-cmd-face { transition: none; }
+    .dcp-cmd[data-phase="pressed"] .dcp-cmd-face { transform: none; }
+}
 
 /* side column */
 .dcp-side { display: flex; flex-direction: column; gap: 20px; min-height: 0; overflow-y: auto; }
@@ -340,6 +369,7 @@
     .dcp-room-name { font-size: 13px; }
     .dcp-zoomed .dcp-room-name { font-size: 16px; }
     .dcp-panel { width: 160px; }
+    .dcp-panel.dcp-panel-cover { width: auto; }
     /* A zoomed plan is too short for the dimmer: the panel becomes a sheet
        along the bottom of the screen; the ring on the pin marks which one. */
     .dcp-panel { position: fixed; left: 12px !important; right: 12px; top: auto !important; bottom: 12px;
